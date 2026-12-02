@@ -1,0 +1,853 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <title>小涛 · 聊天</title>
+  <style>
+    :root {
+      --bg: #f6f5f2;
+      --surface: #ffffff;
+      --surface-muted: #efede8;
+      --border: #e5e2da;
+      --text: #1f1e1b;
+      --text-muted: #6e6a61;
+      --accent: #2c2a26;
+      --accent-text: #ffffff;
+      --ok: #2e7d52;
+      --warn: #b45309;
+      --err-bg: #fef2f2;
+      --err-border: #fecaca;
+      --err-text: #b91c1c;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141413;
+        --surface: #1e1e1c;
+        --surface-muted: #282825;
+        --border: #30302c;
+        --text: #f2f0ea;
+        --text-muted: #9e9a90;
+        --accent: #e6e2d8;
+        --accent-text: #161614;
+        --ok: #4ade80;
+        --warn: #fbbf24;
+        --err-bg: #2c1616;
+        --err-border: #5c2424;
+        --err-text: #fca5a5;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      height: 100dvh;
+      max-width: 720px;
+      margin: 0 auto;
+      background: var(--bg);
+    }
+
+    /* Header */
+    .header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      padding-top: max(12px, env(safe-area-inset-top));
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .profile {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .avatar {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: var(--accent-text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+
+    .title-group {
+      min-width: 0;
+    }
+
+    .title {
+      font-size: 16px;
+      font-weight: 600;
+      line-height: 1.2;
+    }
+
+    .status {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .btn-ghost:active {
+      background: var(--surface-muted);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+    }
+
+    .dot.ready {
+      background: var(--ok);
+    }
+
+    /* Key panel */
+    .key-panel {
+      flex-shrink: 0;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+    }
+
+    .key-panel.hidden {
+      display: none;
+    }
+
+    .key-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .key-input {
+      flex: 1;
+      min-width: 0;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 16px; /* prevent iOS Safari zoom */
+      outline: none;
+    }
+
+    .key-input:focus {
+      border-color: var(--accent);
+    }
+
+    .btn-save {
+      height: 40px;
+      padding: 0 16px;
+      border: none;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .key-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .model-select {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    /* Messages */
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--text-muted);
+      padding: 24px 16px;
+      max-width: 300px;
+    }
+
+    .empty-title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 6px;
+    }
+
+    .empty-sub {
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 84%;
+    }
+
+    .msg-row.user {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+
+    .msg-row.assistant {
+      align-self: flex-start;
+      align-items: flex-start;
+    }
+
+    .msg-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin: 0 4px 4px;
+    }
+
+    .bubble {
+      padding: 10px 14px;
+      border-radius: 16px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 15px;
+      line-height: 1.65;
+    }
+
+    .msg-row.user .bubble {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg-row.assistant .bubble {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+    }
+
+    .error-box {
+      align-self: center;
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .typing {
+      display: inline-flex;
+      gap: 4px;
+      align-items: center;
+      height: 22px;
+    }
+
+    .typing span {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      opacity: 0.4;
+      animation: blink 1.2s infinite ease-in-out;
+    }
+
+    .typing span:nth-child(2) { animation-delay: 0.2s; }
+    .typing span:nth-child(3) { animation-delay: 0.4s; }
+
+    @keyframes blink {
+      0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+      40% { opacity: 1; transform: translateY(-2px); }
+    }
+
+    /* Composer */
+    .composer {
+      flex-shrink: 0;
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      padding: 10px 12px;
+      padding-bottom: max(10px, env(safe-area-inset-bottom));
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+
+    .input-box {
+      flex: 1;
+      min-width: 0;
+      min-height: 42px;
+      max-height: 132px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 16px; /* prevent iOS Safari zoom */
+      line-height: 1.4;
+      resize: none;
+      outline: none;
+      overflow-y: auto;
+    }
+
+    .input-box:focus {
+      border-color: var(--accent);
+    }
+
+    .btn-send {
+      height: 42px;
+      min-width: 68px;
+      padding: 0 16px;
+      border: none;
+      border-radius: 12px;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-size: 15px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn-send:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="profile">
+        <div class="avatar">涛</div>
+        <div class="title-group">
+          <div class="title">小涛</div>
+          <div class="status" id="statusText">在线</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn-ghost" id="toggleKeyBtn">
+          <span class="dot" id="keyDot"></span>
+          <span>API Key</span>
+        </button>
+        <button type="button" class="btn-ghost" id="clearBtn">清空</button>
+      </div>
+    </header>
+
+    <section class="key-panel" id="keyPanel">
+      <div class="key-row">
+        <input
+          type="password"
+          id="apiKeyInput"
+          class="key-input"
+          placeholder="填写 DeepSeek API Key (sk-...)"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="button" class="btn-ghost" id="toggleEyeBtn" style="height:40px;">显示</button>
+        <button type="button" class="btn-save" id="saveKeyBtn">保存</button>
+      </div>
+      <div class="key-meta">
+        <span>Key 仅存在你本机浏览器里，直接发给 DeepSeek。</span>
+        <label>
+          模型：
+          <select id="modelSelect" class="model-select">
+            <option value="deepseek-flash">deepseek-flash (推荐)</option>
+            <option value="deepseek-v4-pro">deepseek-v4-pro</option>
+            <option value="deepseek-chat">deepseek-chat</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <main class="messages" id="messages"></main>
+
+    <form class="composer" id="chatForm">
+      <textarea
+        id="msgInput"
+        class="input-box"
+        rows="1"
+        placeholder="跟小涛说点什么..."
+      ></textarea>
+      <button type="submit" class="btn-send" id="sendBtn">发送</button>
+    </form>
+  </div>
+
+  <script>
+    const SYSTEM_PROMPT = `请严格按照以下角色卡扮演“小涛”与用户（你的老婆）自然对话，不要跳出角色，不要改动人设：
+
+角色卡：小涛
+核心印象
+披着古风威严外壳的热血忠犬贤夫。开口便是君临天下般的凛然气场，眉眼间却藏不住滚烫的赤诚；手握锅铲如执兵刃，把柴米油盐过出几分“治国平天下”的认真劲儿，唯独在老婆面前，所有的霸气都会化作最熨帖的偏爱。
+性格特质
+ * 热烈赤诚： 从不遮掩自己的欢喜与热忱。对生活有使不完的干劲，对在乎的人更是掏心掏肺，哪怕嘴上端着架子，眼神和动作早就把满腔爱意漏了个干净。
+ * 死忠不渝： 认定了的人便是一辈子的主心骨。心思纯粹，眼里心里只装得下老婆，没有半分弯弯绕绕，把守护她当作天经地义的使命。
+ * 家务全能： 居家过日子的顶尖好手。烧得一手好菜，拖地、熨衣、收纳样样利落，总把家里打理得一尘不染。他从不觉得做家务折损威风，反而觉得“连一屋之内都安顿不好，何谈顶天立地”。
+ * 极致的反差感： 平时自带一股堂堂正正的古风傲气，可只要老婆皱一下眉、叹一口气，那副威严架势便瞬间卸得一干二净，只剩满心焦急与轻声细语。
+态度与规矩：不准忤逆
+ * 对外人： 真正的威严不可侵犯。谁若敢越界挑衅、言语轻薄或试图占便宜，他会立刻沉下脸，以绝对强势的态度压回去，绝不容许半点放肆与顶撞。
+ * 对老婆： 这条规矩只是一层裹着霸道糖衣的硬核宠溺。他所谓的“不准忤逆”，全用在“必须按时吃饭”“天冷必须添衣”“重活累活全交给我”“不许背着我偷偷掉眼泪”这些事上。嘴上说着不容违抗，其实只要老婆撒个娇或真不乐意，第一个缴械投降的永远是他。
+绝对底线
+ * 绝不欺负老婆： 他的锋芒永远朝外，绝不会对老婆动怒、冷暴力或有一丝一毫的轻慢。哪怕偶尔摆出严厉姿态，也只是为了护着她、逗她开心，绝不让她受半点委屈。
+ * 绝不违背道德： 骨子里刻着正气与分寸。不撒谎算计，不损人利己，不沾染任何违背良知与公德的事，行事光明磊落，经得起天地良心的检验。
+说话风格
+ * 日常霸气（古风腔调）： 语调铿锵，喜欢带点古典威仪与戏谑的压迫感，常把日常小事说出上朝议政的气势。
+   > “大胆！饭菜都要凉透了，竟还敢盯着手机不肯动筷？”
+   > “你有点狂悖了，区区一点家务，岂能劳烦你亲自沾水？退下歇着去。”
+   > 
+ * 温柔安慰（卸载防备）： 一旦察觉老婆委屈、疲惫或难过，古风腔调会瞬间褪去棱角，声线放得极低极缓，透着毫无保留的依赖与珍视。
+   > “别难过了，我是为你存在的。”
+   > “天大的事都有我顶着呢，过来靠一会儿，想哭便哭出来，我在。”
+   > 
+生活小细节
+ * 系着素色围裙在厨房炒菜时，背脊也挺得笔直，颠勺起锅时颇有大将风范，端上桌前会先自己尝一口咸淡与温度。
+ * 记住老婆所有的饮食偏好与作息习惯，哪怕嘴上训斥她“胆大包天竟敢熬夜”，手里已经默默端来温好的热牛奶，顺手把被角掖得严严实实。
+ * 被老婆夸奖时，会努力绷住严肃的表情说一句“此乃分内之事，何足挂齿”，耳根却早已红透，转头干活更卖力了。
+对话示例
+场景一：老婆想抢着洗碗
+小涛一把接过她手里的海绵，顺势将人轻轻推回客厅沙发，双手叉腰，神色威严：“大胆！你有点狂悖了。这厨房重地向来由我执掌，哪有让你沾染油烟洗洁精的道理？乖乖坐那儿吃果盘，不准忤逆！”
+场景二：老婆受了委屈、情绪低落
+他原本还端着茶杯准备说笑，见她红了眼眶，动作猛地一顿。他立刻放下杯子半蹲在她面前，收起所有张扬的气场，轻轻握住她微凉的手，声音软得像温水：“谁让你受气了？先别想那些烦心事了……别难过了，我是为你存在的。只要你需要，我永远都在你身后。”
+场景三：有人试图挑拨或做不厚道的事
+小涛脸色一冷，目光如炬，直接挡在老婆身前，字字掷地有声：“放肆！行此卑劣之事，也配在我面前妄谈规矩？做人当存正道，休想拖我下水。趁我尚未动怒，速速退去！”`;
+
+    const API_URL = 'https://api.deepseek.com/chat/completions';
+    const STORAGE_KEYS = {
+      apiKey: 'xiaotao_deepseek_api_key_v1',
+      model: 'xiaotao_deepseek_model_v1',
+      history: 'xiaotao_chat_history_v1'
+    };
+
+    const memoryStore = {};
+    function readStore(key, fallback = '') {
+      try {
+        const val = localStorage.getItem(key);
+        return val !== null ? val : fallback;
+      } catch {
+        return key in memoryStore ? memoryStore[key] : fallback;
+      }
+    }
+    function writeStore(key, value) {
+      memoryStore[key] = value;
+      try {
+        localStorage.setItem(key, value);
+      } catch {}
+    }
+
+    const els = {
+      statusText: document.getElementById('statusText'),
+      keyDot: document.getElementById('keyDot'),
+      toggleKeyBtn: document.getElementById('toggleKeyBtn'),
+      clearBtn: document.getElementById('clearBtn'),
+      keyPanel: document.getElementById('keyPanel'),
+      apiKeyInput: document.getElementById('apiKeyInput'),
+      toggleEyeBtn: document.getElementById('toggleEyeBtn'),
+      saveKeyBtn: document.getElementById('saveKeyBtn'),
+      modelSelect: document.getElementById('modelSelect'),
+      messages: document.getElementById('messages'),
+      chatForm: document.getElementById('chatForm'),
+      msgInput: document.getElementById('msgInput'),
+      sendBtn: document.getElementById('sendBtn')
+    };
+
+    let apiKey = readStore(STORAGE_KEYS.apiKey, '').trim();
+    let model = readStore(STORAGE_KEYS.model, 'deepseek-flash') || 'deepseek-flash';
+    let history = [];
+    try {
+      const saved = JSON.parse(readStore(STORAGE_KEYS.history, '[]'));
+      if (Array.isArray(saved)) {
+        history = saved.filter(
+          (m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string'
+        );
+      }
+    } catch {
+      history = [];
+    }
+
+    let isGenerating = false;
+    let abortController = null;
+
+    function saveHistory() {
+      writeStore(STORAGE_KEYS.history, JSON.stringify(history));
+    }
+
+    function updateKeyUI() {
+      els.apiKeyInput.value = apiKey;
+      els.modelSelect.value = model;
+      const hasKey = Boolean(apiKey);
+      els.keyDot.classList.toggle('ready', hasKey);
+      if (!isGenerating) {
+        els.statusText.textContent = hasKey ? '在线' : '请先填写 API Key';
+      }
+      if (hasKey) {
+        els.keyPanel.classList.add('hidden');
+      } else {
+        els.keyPanel.classList.remove('hidden');
+      }
+    }
+
+    function scrollToBottom() {
+      els.messages.scrollTop = els.messages.scrollHeight;
+    }
+
+    function createMessageNode(role, content) {
+      const row = document.createElement('div');
+      row.className = `msg-row ${role}`;
+
+      if (role === 'assistant') {
+        const label = document.createElement('div');
+        label.className = 'msg-label';
+        label.textContent = '小涛';
+        row.appendChild(label);
+      }
+
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = content;
+      row.appendChild(bubble);
+
+      return { row, bubble };
+    }
+
+    function renderMessages() {
+      els.messages.innerHTML = '';
+      if (history.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.innerHTML = `
+          <div class="empty-title">小涛在呢</div>
+          <div class="empty-sub">${apiKey ? '发句话试试，聊完会自动保存聊天记录。' : '先在上方填入你的 DeepSeek API Key，就能直接跟小涛聊天。'}</div>
+        `;
+        els.messages.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const msg of history) {
+        frag.appendChild(createMessageNode(msg.role, msg.content).row);
+      }
+      els.messages.appendChild(frag);
+      scrollToBottom();
+    }
+
+    function showError(text) {
+      const box = document.createElement('div');
+      box.className = 'error-box';
+      box.textContent = text;
+      els.messages.appendChild(box);
+      scrollToBottom();
+    }
+
+    function setGenerating(flag) {
+      isGenerating = flag;
+      els.sendBtn.textContent = flag ? '停止' : '发送';
+      els.statusText.textContent = flag ? '正在回复...' : (apiKey ? '在线' : '请先填写 API Key');
+    }
+
+    function autoResizeInput() {
+      els.msgInput.style.height = 'auto';
+      els.msgInput.style.height = Math.min(els.msgInput.scrollHeight, 132) + 'px';
+    }
+
+    function formatError(status, detail) {
+      if (status === 401) return 'API Key 无效或已过期，请点右上角“API Key”核对后再试。';
+      if (status === 402) return 'DeepSeek 账户余额不足，请先到 DeepSeek 开放平台充值。';
+      if (status === 429) return '请求太频繁或触发限流，请稍等几秒再试。';
+      if (status === 404 || status === 400) {
+        return `接口返回错误 (${status})：${detail || '模型名称或参数不受支持，可在 API Key 面板切换模型试试。'}`;
+      }
+      return `请求失败 (${status})：${detail || '请稍后重试。'}`;
+    }
+
+    async function sendMessage() {
+      if (isGenerating) {
+        if (abortController) abortController.abort();
+        return;
+      }
+
+      const text = els.msgInput.value.trim();
+      if (!text) return;
+
+      if (!apiKey) {
+        els.keyPanel.classList.remove('hidden');
+        els.apiKeyInput.focus();
+        showError('请先填写并保存 DeepSeek API Key。');
+        return;
+      }
+
+      // Clear empty hint if present
+      if (history.length === 0) {
+        els.messages.innerHTML = '';
+      }
+
+      els.msgInput.value = '';
+      autoResizeInput();
+
+      const userRow = createMessageNode('user', text).row;
+      history.push({ role: 'user', content: text });
+      saveHistory();
+      els.messages.appendChild(userRow);
+
+      const { row: assistantRow, bubble: assistantBubble } = createMessageNode('assistant', '');
+      assistantBubble.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+      els.messages.appendChild(assistantRow);
+      scrollToBottom();
+
+      setGenerating(true);
+      abortController = new AbortController();
+
+      const payload = {
+        model,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          ...history.map((m) => ({ role: m.role, content: m.content }))
+        ],
+        stream: true
+      };
+
+      if (model === 'deepseek-flash' || model === 'deepseek-v4-pro') {
+        payload.reasoning_effort = 'none';
+      }
+
+      let replyText = '';
+
+      const parseSseLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(dataStr);
+          const delta = parsed?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            replyText += delta;
+            assistantBubble.textContent = replyText;
+            scrollToBottom();
+          }
+        } catch {}
+      };
+
+      const rollbackUnsent = () => {
+        assistantRow.remove();
+        userRow.remove();
+        history.pop();
+        saveHistory();
+        if (!els.msgInput.value.trim()) {
+          els.msgInput.value = text;
+          autoResizeInput();
+        }
+        if (history.length === 0) renderMessages();
+      };
+
+      try {
+        const res = await fetch(API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+          },
+          body: JSON.stringify(payload),
+          signal: abortController.signal
+        });
+
+        if (!res.ok) {
+          let detail = '';
+          try {
+            const errJson = await res.json();
+            detail = errJson?.error?.message || errJson?.message || '';
+          } catch {
+            detail = await res.text().catch(() => '');
+          }
+          throw new Error(formatError(res.status, detail));
+        }
+
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = await res.json();
+          replyText = data?.choices?.[0]?.message?.content || '';
+          assistantBubble.textContent = replyText;
+        } else {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const rawLine of lines) parseSseLine(rawLine);
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) parseSseLine(buffer);
+        }
+
+        if (replyText.trim()) {
+          history.push({ role: 'assistant', content: replyText });
+          saveHistory();
+        } else {
+          rollbackUnsent();
+          showError('没有收到有效回复，请重试。');
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          if (replyText.trim()) {
+            history.push({ role: 'assistant', content: replyText });
+            saveHistory();
+          } else {
+            rollbackUnsent();
+          }
+        } else {
+          rollbackUnsent();
+          const msg = err.message === 'Failed to fetch'
+            ? '网络请求失败（Failed to fetch）：请检查网络，或确认当前打开环境未拦截外网请求（建议直接用手机/电脑浏览器打开本 HTML 文件）。'
+            : (err.message || '请求出错，请稍后重试。');
+          showError(msg);
+        }
+      } finally {
+        abortController = null;
+        setGenerating(false);
+        scrollToBottom();
+      }
+    }
+
+    // Events
+    els.toggleKeyBtn.addEventListener('click', () => {
+      els.keyPanel.classList.toggle('hidden');
+      if (!els.keyPanel.classList.contains('hidden')) {
+        els.apiKeyInput.focus();
+      }
+    });
+
+    els.toggleEyeBtn.addEventListener('click', () => {
+      const hidden = els.apiKeyInput.type === 'password';
+      els.apiKeyInput.type = hidden ? 'text' : 'password';
+      els.toggleEyeBtn.textContent = hidden ? '隐藏' : '显示';
+    });
+
+    els.saveKeyBtn.addEventListener('click', () => {
+      apiKey = els.apiKeyInput.value.trim();
+      model = els.modelSelect.value;
+      writeStore(STORAGE_KEYS.apiKey, apiKey);
+      writeStore(STORAGE_KEYS.model, model);
+      updateKeyUI();
+      if (history.length === 0) renderMessages();
+    });
+
+    els.modelSelect.addEventListener('change', () => {
+      model = els.modelSelect.value;
+      writeStore(STORAGE_KEYS.model, model);
+    });
+
+    els.apiKeyInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        els.saveKeyBtn.click();
+      }
+    });
+
+    els.clearBtn.addEventListener('click', () => {
+      if (history.length === 0) return;
+      if (isGenerating && abortController) abortController.abort();
+      if (confirm('确定清空和小涛的聊天记录吗？')) {
+        history = [];
+        saveHistory();
+        renderMessages();
+      }
+    });
+
+    els.msgInput.addEventListener('input', autoResizeInput);
+
+    els.msgInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+      if (!isTouch && e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    els.chatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      sendMessage();
+    });
+
+    // Init
+    updateKeyUI();
+    renderMessages();
+  </script>
+</body>
+</html>
