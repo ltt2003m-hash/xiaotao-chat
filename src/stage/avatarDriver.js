@@ -54,11 +54,24 @@ export function createAvatarDriverManager({
     }
   }
 
+  function normalizeVisemes(visemes = {}) {
+    const open = clamp(visemes?.open ?? 0, 0, 1);
+    return {
+      open,
+      aa: clamp(visemes?.aa ?? 0, 0, 1),
+      ih: clamp(visemes?.ih ?? 0, 0, 1),
+      ou: clamp(visemes?.ou ?? 0, 0, 1),
+      ee: clamp(visemes?.ee ?? 0, 0, 1),
+      oh: clamp(visemes?.oh ?? 0, 0, 1)
+    };
+  }
+
   const state = {
     mode: registry.has(initialMode) ? initialMode : fallbackMode,
     pose: 'towel',
     expression: 'proud',
     mouthOpen: 0,
+    visemes: { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
     gaze: { x: 0, y: 0 },
     isWatching: false,
     nightAmbience: false,
@@ -87,7 +100,11 @@ export function createAvatarDriverManager({
     try {
       driver.setPose?.(state.pose);
       driver.setExpression?.(state.expression);
-      driver.setMouthOpen?.(state.mouthOpen);
+      if (typeof driver.setVisemes === 'function') {
+        driver.setVisemes({ ...state.visemes });
+      } else {
+        driver.setMouthOpen?.(state.mouthOpen);
+      }
       driver.setGaze?.(state.gaze);
       driver.setWatching?.(state.isWatching);
       driver.setNightAmbience?.(state.nightAmbience);
@@ -241,9 +258,27 @@ export function createAvatarDriverManager({
     } catch {}
   }
 
+  function setVisemes(visemes = {}) {
+    const normalized = normalizeVisemes(visemes);
+    state.visemes = normalized;
+    state.mouthOpen = normalized.open;
+    try {
+      if (typeof activeDriver?.setVisemes === 'function') {
+        activeDriver.setVisemes({ ...normalized });
+      } else {
+        activeDriver?.setMouthOpen?.(normalized.open);
+      }
+    } catch {}
+  }
+
   function setMouthOpen(value0to1) {
+    if (value0to1 && typeof value0to1 === 'object') {
+      setVisemes(value0to1);
+      return;
+    }
     const clamped = clamp(value0to1, 0, 1);
     state.mouthOpen = clamped;
+    state.visemes = { open: clamped, aa: clamped, ih: 0, ou: 0, ee: 0, oh: 0 };
     try {
       activeDriver?.setMouthOpen?.(clamped);
     } catch {}
@@ -342,6 +377,7 @@ export function createAvatarDriverManager({
   function getState() {
     return {
       ...state,
+      visemes: { ...state.visemes },
       gaze: { ...state.gaze }
     };
   }
@@ -365,6 +401,7 @@ export function createAvatarDriverManager({
     setPose,
     setExpression,
     setMouthOpen,
+    setVisemes,
     setGaze,
     playMotion,
     setWatching,

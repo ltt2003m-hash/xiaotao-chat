@@ -14,12 +14,28 @@ import unittest
 import wave
 from typing import Any
 
+from unittest.mock import AsyncMock, patch
+
 from server.app import create_app
-from server.asr_provider import FasterWhisperASRProvider, NoneASRProvider
+from server.asr_provider import (
+    ASRResult,
+    BaseASRProvider,
+    FasterWhisperASRProvider,
+    NoneASRProvider,
+    SenseVoiceASRProvider,
+    SenseVoiceHTTPASRProvider,
+    parse_sensevoice_output,
+)
 from server.llm_provider import MockLLMProvider, OpenAICompatLLMProvider
 from server.protocol import EVENT_TYPES, map_mood_to_action
 from server.sentence_splitter import StreamingSentenceSplitter, infer_fallback_mood
-from server.tts_provider import MockTTSProvider
+from server.tts_provider import (
+    CosyVoiceHTTPTTSProvider,
+    MockTTSProvider,
+    Qwen3TTSHTTPTTSProvider,
+    TTSChunk,
+    build_tts_instruct,
+)
 
 
 async def asgi_http_get(
@@ -484,7 +500,225 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["type"], EVENT_TYPES.ASR_RESULT)
             self.assertFalse(res["payload"]["ok"])
             self.assertEqual(res["payload"]["fallback"], "browser_asr")
+            self.assertTrue(res["payload"]["fallbackToBrowserAsr"])
             self.assertIn("faster-whisper", res["payload"]["message"])
+
+    def test_7_parse_sensevoice_output_emotions_and_events(self) -> None:
+        sad_res = parse_sensevoice_output("<|zh|><|SAD|><|Sigh|>今天好累啊")
+        self.assertEqual(sad_res["text"], "今天好累啊")
+        self.assertEqual(sad_res["language"], "zh")
+        self.assertEqual(sad_res["emotion"], "sad")
+        self.assertEqual(sad_res["events"], ["sigh"])
+        self.assertIsNotNone(sad_res["emotionHint"])
+        self.assertIn("安抚", sad_res["emotionHint"])
+
+        angry_res = parse_sensevoice_output("<|zh|><|ANGRY|><|Speech|>气死我了！")
+        self.assertEqual(angry_res["text"], "气死我了！")
+        self.assertEqual(angry_res["emotion"], "angry")
+        self.assertEqual(angry_res["events"], [])
+        self.assertIn("顺毛", angry_res["emotionHint"])
+
+        happy_res = parse_sensevoice_output("<|zh|><|HAPPY|><|Laughter|>哈哈哈太好了")
+        self.assertEqual(happy_res["text"], "哈哈哈太好了")
+        self.assertEqual(happy_res["emotion"], "happy")
+        self.assertEqual(happy_res["events"], ["laughter"])
+        self.assertIn("开心", happy_res["emotionHint"])
+
+        neutral_res = parse_sensevoice_output("<|zh|><|NEUTRAL|><|Speech|><|withitn|>今晚吃什么")
+        self.assertEqual(neutral_res["text"], "今晚吃什么")
+        self.assertEqual(neutral_res["emotion"], "neutral")
+        self.assertEqual(neutral_res["events"], [])
+        self.assertIsNone(neutral_res["emotionHint"])
+
+    async def test_8_build_tts_instruct_and_mood_routing_to_tts(self) -> None:
+        towel_inst = build_tts_instruct("towel")
+        soft_inst = build_tts_instruct("soft")
+        idle_inst = build_tts_instruct("idle")
+
+        self.assertIn("古风", towel_inst)
+        self.assertIn("温柔", soft_inst)
+        self.assertIn("温和", idle_inst)
+        self.assertEqual(build_tts_instruct(None), idle_inst)
+        self.assertEqual(build_tts_instruct("unknown"), idle_inst)
+
+        # Verify CosyVoiceHTTPTTSProvider & Qwen3TTSHTTPTTSProvider send `instruct`
+        captured_calls: list[dict[str, Any]] = []
+
+        async def fake_http_post_bytes(
+            url: str,
+            *,
+            json_body: dict[str, Any] | None = None,
+            timeout_sec: float = 15.0,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[bytes, str]:
+            captured_calls.append({"url": url, "json_body": json_body, "headers": headers})
+            return b"RIFF0000WAVE", "audio/wav"
+
+        with patch("server.tts_provider._http_post_bytes", new=AsyncMock(side_effect=fake_http_post_bytes)):
+            cosy = CosyVoiceHTTPTTSProvider()
+            c_chunk = await cosy.synthesize("别难过。", mood="soft")
+            self.assertIsNotNone(c_chunk)
+            self.assertEqual(captured_calls[-1]["json_body"]["instruct"], soft_inst)
+            self.assertEqual(captured_calls[-1]["json_body"]["tts_text"], "别难过。")
+
+            qwen_tts = Qwen3TTSHTTPTTSProvider(default_voice="xiaotao_v1", response_format="wav")
+            q_chunk = await qwen_tts.synthesize("先把头发擦干！", mood="towel")
+            self.assertIsNotNone(q_chunk)
+            self.assertEqual(captured_calls[-1]["json_body"]["text"], "先把头发擦干！")
+            self.assertEqual(captured_calls[-1]["json_body"]["voice"], "xiaotao_v1")
+            self.assertEqual(captured_calls[-1]["json_body"]["instruct"], towel_inst)
+            self.assertEqual(captured_calls[-1]["json_body"]["response_format"], "wav")
+
+        # Verify end-to-end WS pipeline forwards detected mood into tts.synthesize(..., mood=...)
+        recorded_moods: list[str | None] = []
+
+        class RecordingMockTTS(MockTTSProvider):
+            async def synthesize(
+                self,
+                text: str,
+                *,
+                voice: str | None = None,
+                mood: str | None = None,
+            ) -> TTSChunk | None:
+                recorded_moods.append(mood)
+                return await super().synthesize(text, voice=voice, mood=mood)
+
+        app = create_app(
+            llm_provider=MockLLMProvider(chunk_delay_ms=1, chunk_size=6),
+            tts_provider=RecordingMockTTS(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+
+        async with ASGIWebSocketSession(app) as ws:
+            _cap = await ws.recv_json()
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": "sess_mood_tts",
+                    "turnId": 1,
+                    "runId": "run_mood_tts",
+                    "sceneRevision": 1,
+                    "enableTts": True,
+                    "messages": [{"role": "user", "content": "我今天好委屈有点难过"}],
+                }
+            )
+            while True:
+                evt = await ws.recv_json(timeout=3.0)
+                if evt["type"] == EVENT_TYPES.MODEL_DONE:
+                    break
+
+        self.assertGreaterEqual(len(recorded_moods), 1)
+        self.assertTrue(all(m == "soft" for m in recorded_moods), f"Expected all soft moods, got {recorded_moods}")
+
+    async def test_9_ws_audio_input_sensevoice_emotion_and_fallback(self) -> None:
+        # Part A: Mock emotion-aware SenseVoice ASR returns full emotion payload + capabilities
+        class MockSenseVoiceASR(BaseASRProvider):
+            name = "sensevoice"
+
+            @property
+            def enabled(self) -> bool:
+                return True
+
+            @property
+            def supports_emotion_asr(self) -> bool:
+                return True
+
+            async def transcribe(
+                self,
+                audio_base64: str,
+                *,
+                mime_type: str = "audio/webm",
+                language: str = "zh",
+            ) -> ASRResult:
+                parsed = parse_sensevoice_output("<|zh|><|SAD|><|Sigh|>今天好累啊")
+                return ASRResult(
+                    ok=True,
+                    text=parsed["text"],
+                    provider=self.name,
+                    language=parsed["language"] or language,
+                    emotion=parsed["emotion"],
+                    events=parsed["events"],
+                    emotion_hint=parsed["emotionHint"],
+                    fallback_to_browser_asr=False,
+                )
+
+        app_mock_sv = create_app(
+            llm_provider=MockLLMProvider(chunk_delay_ms=1),
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=MockSenseVoiceASR(),
+        )
+
+        status_h, _hh, body_h = await asgi_http_get(app_mock_sv, "/health")
+        self.assertEqual(status_h, 200)
+        health = json.loads(body_h.decode("utf-8"))
+        self.assertEqual(health["asrProvider"], "sensevoice")
+        self.assertEqual(health["ttsProvider"], "mock")
+        self.assertTrue(health["supportsEmotionAsr"])
+
+        status_c, _hc, body_c = await asgi_http_get(app_mock_sv, "/api/capabilities")
+        self.assertEqual(status_c, 200)
+        caps = json.loads(body_c.decode("utf-8"))
+        self.assertEqual(caps["asrProvider"], "sensevoice")
+        self.assertEqual(caps["ttsProvider"], "mock")
+        self.assertTrue(caps["supportsEmotionAsr"])
+
+        dummy_audio = base64.b64encode(b"RIFF0000WAVE").decode("ascii")
+        async with ASGIWebSocketSession(app_mock_sv) as ws:
+            cap_evt = await ws.recv_json()
+            self.assertTrue(cap_evt["payload"]["supportsEmotionAsr"])
+
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.AUDIO_INPUT,
+                    "sessionId": "sess_sv",
+                    "turnId": 1,
+                    "sceneRevision": 1,
+                    "audioBase64": dummy_audio,
+                    "mimeType": "audio/wav",
+                }
+            )
+            res = await ws.recv_json(timeout=2.0)
+            self.assertEqual(res["type"], EVENT_TYPES.ASR_RESULT)
+            p = res["payload"]
+            self.assertTrue(p["ok"])
+            self.assertEqual(p["text"], "今天好累啊")
+            self.assertEqual(p["emotion"], "sad")
+            self.assertEqual(p["events"], ["sigh"])
+            self.assertIn("安抚", p["emotionHint"])
+            self.assertFalse(p["fallbackToBrowserAsr"])
+
+        # Part B: Real SenseVoiceASRProvider gracefully falls back when funasr is absent
+        app_real_sv = create_app(
+            llm_provider=MockLLMProvider(chunk_delay_ms=1),
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=SenseVoiceASRProvider(device="cuda:0"),
+        )
+        async with ASGIWebSocketSession(app_real_sv) as ws:
+            _cap = await ws.recv_json()
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.AUDIO_INPUT,
+                    "sessionId": "sess_sv_fallback",
+                    "turnId": 1,
+                    "sceneRevision": 1,
+                    "audioBase64": dummy_audio,
+                    "mimeType": "audio/wav",
+                }
+            )
+            res_fb = await ws.recv_json(timeout=2.0)
+            self.assertEqual(res_fb["type"], EVENT_TYPES.ASR_RESULT)
+            p_fb = res_fb["payload"]
+            self.assertFalse(p_fb["ok"])
+            self.assertIn("emotion", p_fb)
+            self.assertIn("events", p_fb)
+            self.assertIn("emotionHint", p_fb)
+            self.assertTrue(p_fb["fallbackToBrowserAsr"])
+            self.assertEqual(p_fb["fallback"], "browser_asr")
+            self.assertIn("funasr", p_fb["message"])
+
+        # Part C: SenseVoiceHTTPASRProvider also advertises supports_emotion_asr=True
+        sv_http = SenseVoiceHTTPASRProvider()
+        self.assertTrue(sv_http.supports_emotion_asr)
 
 
 if __name__ == "__main__":

@@ -195,6 +195,11 @@ export function createChibi25dDriver({
     }
   }
 
+  function setVisemes(visemes = {}) {
+    const open = visemes && typeof visemes === 'object' ? visemes.open : visemes;
+    setMouthOpen(open ?? 0);
+  }
+
   function setGaze(coords = {}) {
     targetGaze = {
       x: clamp(coords?.x ?? 0, -1, 1),
@@ -252,6 +257,7 @@ export function createChibi25dDriver({
     setPose,
     setExpression,
     setMouthOpen,
+    setVisemes,
     setGaze,
     playMotion,
     setWatching,

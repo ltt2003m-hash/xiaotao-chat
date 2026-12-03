@@ -10,3 +10,9 @@ python-dotenv>=1.0.0
 # Optional local/open-source voice backends (install only what you need):
 # edge-tts>=6.1.12
 # faster-whisper>=1.0.3
+#
+# FunASR SenseVoice-Small (emotion + paralinguistic event ASR):
+# NOTE for RTX 5060 Ti 16GB (Blackwell / sm_120): install PyTorch cu128 FIRST before funasr!
+#   pip install --pre torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+# funasr>=1.2.0
+# modelscope>=1.20.0

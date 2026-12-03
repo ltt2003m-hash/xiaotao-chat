@@ -162,10 +162,15 @@ export function createVrmDriver({
   let mounted = false;
   let disposed = false;
 
+  const VISEME_KEYS = ['aa', 'ih', 'ou', 'ee', 'oh'];
+
   let currentPose = 'towel';
   let currentExpression = 'proud';
   let targetMouth = 0;
   let smoothMouth = 0;
+  let targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+  let smoothVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+  let hasExplicitVisemes = false;
   let targetGaze = { x: 0, y: 0 };
   let smoothGaze = { x: 0, y: 0 };
   let isWatching = false;
@@ -303,8 +308,19 @@ export function createVrmDriver({
   function updateVrmProcedural(dt, nowSec) {
     if (!currentVrm) return;
 
-    smoothMouth += (targetMouth - smoothMouth) * Math.min(1, dt * 18);
+    const mouthLerp = Math.min(1, dt * 18);
+    smoothMouth += (targetMouth - smoothMouth) * mouthLerp;
     if (smoothMouth < 0.004 && targetMouth === 0) smoothMouth = 0;
+
+    const visemeLerp = Math.min(1, dt * 20);
+    smoothVisemes.open += (targetVisemes.open - smoothVisemes.open) * visemeLerp;
+    if (smoothVisemes.open < 0.004 && targetVisemes.open === 0) smoothVisemes.open = 0;
+    for (const key of VISEME_KEYS) {
+      smoothVisemes[key] += (targetVisemes[key] - smoothVisemes[key]) * visemeLerp;
+      if (smoothVisemes[key] < 0.004 && targetVisemes[key] === 0) {
+        smoothVisemes[key] = 0;
+      }
+    }
 
     smoothGaze.x += (targetGaze.x - smoothGaze.x) * Math.min(1, dt * 7);
     smoothGaze.y += (targetGaze.y - smoothGaze.y) * Math.min(1, dt * 7);
@@ -345,7 +361,7 @@ export function createVrmDriver({
       }
     }
 
-    // 2. Expressions + real-time LipSync + auto-blink
+    // 2. Expressions + real-time 5-vowel LipSync + auto-blink
     const exprMgr = currentVrm.expressionManager;
     if (exprMgr && typeof exprMgr.setValue === 'function') {
       const weights = getExpressionPresetWeights(currentExpression);
@@ -355,10 +371,35 @@ export function createVrmDriver({
         } catch {}
       }
 
-      // LipSync mouth open
+      // LipSync: 5-vowel visemes (aa/ih/ou/ee/oh) with automatic aa-only model fallback
       try {
-        exprMgr.setValue('aa', clamp(smoothMouth * 0.92, 0, 1));
-        exprMgr.setValue('oh', clamp(smoothMouth * 0.22, 0, 0.35));
+        if (hasExplicitVisemes) {
+          const canCheckExpr = typeof exprMgr.getExpression === 'function';
+          const supportsMultiVowel =
+            !canCheckExpr ||
+            Boolean(
+              exprMgr.getExpression('ih') ||
+              exprMgr.getExpression('ou') ||
+              exprMgr.getExpression('ee') ||
+              exprMgr.getExpression('oh')
+            );
+
+          if (supportsMultiVowel) {
+            exprMgr.setValue('aa', clamp(smoothVisemes.aa, 0, 1));
+            exprMgr.setValue('ih', clamp(smoothVisemes.ih, 0, 1));
+            exprMgr.setValue('ou', clamp(smoothVisemes.ou, 0, 1));
+            exprMgr.setValue('ee', clamp(smoothVisemes.ee, 0, 1));
+            exprMgr.setValue('oh', clamp(smoothVisemes.oh, 0, 1));
+          } else {
+            exprMgr.setValue('aa', clamp(smoothVisemes.open * 0.92, 0, 1));
+          }
+        } else {
+          exprMgr.setValue('aa', clamp(smoothMouth * 0.92, 0, 1));
+          exprMgr.setValue('oh', clamp(smoothMouth * 0.22, 0, 0.35));
+          exprMgr.setValue('ih', 0);
+          exprMgr.setValue('ou', 0);
+          exprMgr.setValue('ee', 0);
+        }
       } catch {}
 
       // Auto-blink curve
@@ -585,16 +626,54 @@ export function createVrmDriver({
     currentExpression = typeof exprId === 'string' && exprId ? exprId : 'neutral';
   }
 
-  function setMouthOpen(value0to1) {
-    targetMouth = clamp(value0to1, 0, 1);
-    if (targetMouth === 0) {
-      smoothMouth = 0;
-      if (currentVrm?.expressionManager) {
+  function zeroAllVrmVisemes() {
+    targetMouth = 0;
+    smoothMouth = 0;
+    targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    smoothVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    if (currentVrm?.expressionManager && typeof currentVrm.expressionManager.setValue === 'function') {
+      for (const key of VISEME_KEYS) {
         try {
-          currentVrm.expressionManager.setValue('aa', 0);
-          currentVrm.expressionManager.setValue('oh', 0);
+          currentVrm.expressionManager.setValue(key, 0);
         } catch {}
       }
+    }
+  }
+
+  function setMouthOpen(value0to1) {
+    hasExplicitVisemes = false;
+    const clamped = clamp(value0to1, 0, 1);
+    targetMouth = clamped;
+    if (clamped === 0) {
+      zeroAllVrmVisemes();
+    }
+  }
+
+  function setVisemes(visemes = {}) {
+    if (!visemes || typeof visemes !== 'object') {
+      setMouthOpen(visemes ?? 0);
+      return;
+    }
+    const next = {
+      open: clamp(visemes.open ?? 0, 0, 1),
+      aa: clamp(visemes.aa ?? 0, 0, 1),
+      ih: clamp(visemes.ih ?? 0, 0, 1),
+      ou: clamp(visemes.ou ?? 0, 0, 1),
+      ee: clamp(visemes.ee ?? 0, 0, 1),
+      oh: clamp(visemes.oh ?? 0, 0, 1)
+    };
+    hasExplicitVisemes = true;
+    targetVisemes = next;
+    targetMouth = next.open;
+    const isAllZero =
+      next.open === 0 &&
+      next.aa === 0 &&
+      next.ih === 0 &&
+      next.ou === 0 &&
+      next.ee === 0 &&
+      next.oh === 0;
+    if (isAllZero) {
+      zeroAllVrmVisemes();
     }
   }
 
@@ -656,6 +735,9 @@ export function createVrmDriver({
     ambientLight = null;
     targetMouth = 0;
     smoothMouth = 0;
+    targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    smoothVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    hasExplicitVisemes = false;
     nextBlinkAt = 0;
     blinkElapsed = -1;
   }
@@ -667,6 +749,7 @@ export function createVrmDriver({
     setPose,
     setExpression,
     setMouthOpen,
+    setVisemes,
     setGaze,
     playMotion,
     setWatching,

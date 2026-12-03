@@ -139,6 +139,7 @@ export function createWsBackendAdapter({
   let state = 'disconnected'; // 'disconnected' | 'connecting' | 'connected' | 'error'
   let connectPromise = null;
   let activeTurn = null;
+  let pendingAsr = null;
 
   function setState(nextState, detail = '') {
     if (state === nextState && !detail) return;
@@ -270,8 +271,19 @@ export function createWsBackendAdapter({
     }
   }
 
+  function settlePendingAsr(result) {
+    const req = pendingAsr;
+    if (!req || req.settled) return;
+    req.settled = true;
+    pendingAsr = null;
+    if (req.timer) {
+      clearTimeout(req.timer);
+      req.timer = null;
+    }
+    req.resolve(result);
+  }
+
   function handleIncomingMessage(rawData) {
-    if (!activeTurn || activeTurn.settled) return;
     let msg = null;
     try {
       msg = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
@@ -288,12 +300,49 @@ export function createWsBackendAdapter({
       return;
     }
 
+    const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
+
+    // Handle SenseVoice / server ASR result independently of activeTurn
+    if (type === 'asr_result') {
+      if (!pendingAsr || pendingAsr.settled) return;
+      if (msg.runId && pendingAsr.runId && msg.runId !== pendingAsr.runId) {
+        return;
+      }
+      const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+      const ok = Boolean(payload.ok);
+      const emotion = payload.emotion ?? null;
+      const events = Array.isArray(payload.events) ? payload.events : [];
+      const emotionHint =
+        typeof payload.emotionHint === 'string'
+          ? payload.emotionHint
+          : typeof payload.emotion_hint === 'string'
+            ? payload.emotion_hint
+            : '';
+      const fallbackToBrowserAsr = Boolean(
+        payload.fallbackToBrowserAsr ??
+          payload.fallback_to_browser_asr ??
+          (payload.fallback === 'browser_web_speech')
+      );
+      const message = typeof payload.message === 'string' ? payload.message : '';
+      settlePendingAsr({
+        ok,
+        text,
+        emotion,
+        events,
+        emotionHint,
+        fallbackToBrowserAsr,
+        message
+      });
+      return;
+    }
+
+    if (!activeTurn || activeTurn.settled) return;
+
     const turn = activeTurn;
     const msgRunId = msg.runId !== undefined ? msg.runId : turn.runId;
     const msgSceneRev = typeof msg.sceneRevision === 'number' ? msg.sceneRevision : turn.sceneRevision;
     const msgSessionId = msg.sessionId || turn.sessionId;
     const msgTurnId = typeof msg.turnId === 'number' ? msg.turnId : turn.turnId;
-    const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
 
     if (type === EVENT_TYPES.MODEL_ACTION || type === 'action') {
       const mood = payload.mood || null;
@@ -515,6 +564,18 @@ export function createWsBackendAdapter({
       prev.onclose = null;
     }
     setState('disconnected', reason);
+
+    if (pendingAsr && !pendingAsr.settled) {
+      settlePendingAsr({
+        ok: false,
+        text: '',
+        emotion: null,
+        events: [],
+        emotionHint: '',
+        fallbackToBrowserAsr: true,
+        message: '本地语音后端连接已断开，已自动切换为浏览器语音识别。'
+      });
+    }
 
     if (activeTurn && !activeTurn.settled) {
       const errMsg = '本地语音后端连接已断开，可点击「API Key」检查后端或一键切回浏览器直连 DeepSeek。';
@@ -803,7 +864,124 @@ export function createWsBackendAdapter({
     });
   }
 
+  async function sendAudioInput({
+    audioBase64 = '',
+    mimeType = 'audio/webm',
+    language = 'zh',
+    sessionId = 'default_session',
+    turnId = 0,
+    runId = null,
+    sceneRevision = 1,
+    timeoutMs = 15000
+  } = {}) {
+    const cleanAudio = typeof audioBase64 === 'string' ? audioBase64.trim() : '';
+    if (!cleanAudio) {
+      return {
+        ok: false,
+        text: '',
+        emotion: null,
+        events: [],
+        emotionHint: '',
+        fallbackToBrowserAsr: true,
+        message: '未采集到有效语音数据'
+      };
+    }
+
+    const conn = await connect(configuredUrl);
+    if (!conn.ok) {
+      return {
+        ok: false,
+        text: '',
+        emotion: null,
+        events: [],
+        emotionHint: '',
+        fallbackToBrowserAsr: true,
+        message: conn.error || '本地语音后端未连接，已切换浏览器语音识别'
+      };
+    }
+
+    if (pendingAsr && !pendingAsr.settled) {
+      settlePendingAsr({
+        ok: false,
+        text: '',
+        emotion: null,
+        events: [],
+        emotionHint: '',
+        fallbackToBrowserAsr: false,
+        message: '已被新的语音输入取代'
+      });
+    }
+
+    const reqRunId = runId || `asr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const safeTimeoutMs = Math.max(1000, Number(timeoutMs) || 15000);
+
+    return new Promise((resolve) => {
+      const req = {
+        runId: reqRunId,
+        settled: false,
+        timer: null,
+        resolve
+      };
+
+      req.timer = setTimeout(() => {
+        if (pendingAsr === req && !req.settled) {
+          settlePendingAsr({
+            ok: false,
+            text: '',
+            emotion: null,
+            events: [],
+            emotionHint: '',
+            fallbackToBrowserAsr: true,
+            message: '本地语音识别超时，已切换为浏览器语音识别。'
+          });
+        }
+      }, safeTimeoutMs);
+
+      pendingAsr = req;
+
+      const sent = sendJson({
+        type: 'audio_input',
+        sessionId,
+        turnId,
+        runId: reqRunId,
+        sceneRevision,
+        ts: Date.now(),
+        audioBase64: cleanAudio,
+        mimeType: mimeType || 'audio/webm',
+        language: language || 'zh',
+        payload: {
+          audioBase64: cleanAudio,
+          mimeType: mimeType || 'audio/webm',
+          language: language || 'zh'
+        }
+      });
+
+      if (!sent) {
+        settlePendingAsr({
+          ok: false,
+          text: '',
+          emotion: null,
+          events: [],
+          emotionHint: '',
+          fallbackToBrowserAsr: true,
+          message: '语音数据发送失败，已切换为浏览器语音识别。'
+        });
+      }
+    });
+  }
+
   function dispose() {
+    if (pendingAsr && !pendingAsr.settled) {
+      settlePendingAsr({
+        ok: false,
+        text: '',
+        emotion: null,
+        events: [],
+        emotionHint: '',
+        fallbackToBrowserAsr: true,
+        message: '语音连接已关闭'
+      });
+    }
     disconnect('dispose');
   }
 
@@ -817,6 +995,7 @@ export function createWsBackendAdapter({
     connect,
     disconnect,
     sendInterrupt,
+    sendAudioInput,
     streamTurn,
     dispose
   };

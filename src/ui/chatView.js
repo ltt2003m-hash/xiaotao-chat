@@ -26,6 +26,7 @@ export function createChatView({
   messagesEl,
   formEl,
   inputEl,
+  voiceBtnEl = null,
   sendBtnEl,
   outboundSummaryEl,
   rememberModalEl,
@@ -36,6 +37,7 @@ export function createChatView({
   rememberCloseBtnEl,
   onSend = () => {},
   onStop = () => {},
+  onVoiceToggle = () => {},
   onRememberConfirm = async () => {},
   onDraftWatchChange = () => {}
 } = {}) {
@@ -45,6 +47,8 @@ export function createChatView({
 
   let isGenerating = false;
   let isOfflineReadOnly = false;
+  let voiceState = 'idle'; // 'idle' | 'recording' | 'processing'
+  let voiceCustomLabel = '';
   let pendingRememberSource = null;
 
   // Map<runId, { userRow, assistantRow, assistantBubble, assistantFoot }>
@@ -223,6 +227,30 @@ export function createChatView({
     scrollToBottom();
   }
 
+  function syncVoiceButton() {
+    if (!voiceBtnEl) return;
+    const labelEl = voiceBtnEl.querySelector('.voice-label');
+    if (isOfflineReadOnly) {
+      voiceBtnEl.disabled = true;
+      voiceBtnEl.setAttribute('aria-pressed', 'false');
+      voiceBtnEl.classList.remove('is-recording', 'is-processing');
+      if (labelEl) labelEl.textContent = '语音';
+      return;
+    }
+    const isRecording = voiceState === 'recording';
+    const isProcessing = voiceState === 'processing';
+    voiceBtnEl.disabled = isProcessing;
+    voiceBtnEl.setAttribute('aria-pressed', String(isRecording));
+    voiceBtnEl.classList.toggle('is-recording', isRecording);
+    voiceBtnEl.classList.toggle('is-processing', isProcessing);
+    const defaultLabel = isRecording ? '说完' : isProcessing ? '识别中' : '语音';
+    if (labelEl) {
+      labelEl.textContent = voiceCustomLabel || defaultLabel;
+    } else {
+      voiceBtnEl.textContent = voiceCustomLabel || defaultLabel;
+    }
+  }
+
   function syncComposerState() {
     if (isOfflineReadOnly) {
       inputEl.disabled = true;
@@ -230,6 +258,7 @@ export function createChatView({
       sendBtnEl.disabled = true;
       sendBtnEl.textContent = '只读';
       sendBtnEl.classList.remove('is-stop');
+      syncVoiceButton();
       return;
     }
 
@@ -238,6 +267,15 @@ export function createChatView({
     sendBtnEl.disabled = false;
     sendBtnEl.textContent = isGenerating ? '停止' : '发送';
     sendBtnEl.classList.toggle('is-stop', isGenerating);
+    syncVoiceButton();
+  }
+
+  function setVoiceState(nextState = 'idle', { label = '' } = {}) {
+    const normalized =
+      nextState === 'recording' || nextState === 'processing' ? nextState : 'idle';
+    voiceState = normalized;
+    voiceCustomLabel = typeof label === 'string' ? label : '';
+    syncVoiceButton();
   }
 
   function setGenerating(flag) {
@@ -251,6 +289,8 @@ export function createChatView({
   function setOfflineReadOnly(flag) {
     isOfflineReadOnly = Boolean(flag);
     if (isOfflineReadOnly) {
+      voiceState = 'idle';
+      voiceCustomLabel = '';
       resetDraftWatch();
       closeRememberModal();
     }
@@ -352,6 +392,13 @@ export function createChatView({
     }
   });
 
+  if (voiceBtnEl) {
+    voiceBtnEl.addEventListener('click', () => {
+      if (isOfflineReadOnly || voiceState === 'processing') return;
+      onVoiceToggle();
+    });
+  }
+
   // Remember modal events
   if (rememberConfirmBtnEl && rememberTextEl) {
     rememberConfirmBtnEl.addEventListener('click', async () => {
@@ -395,6 +442,7 @@ export function createChatView({
     removeStreamingTurn,
     showError,
     setGenerating,
+    setVoiceState,
     setOfflineReadOnly,
     setOutboundSummary,
     getInputValue,

@@ -116,6 +116,17 @@
               placeholder="跟小涛说点什么..."
               aria-label="输入消息"
             ></textarea>
+            <button
+              type="button"
+              class="btn-voice"
+              id="voiceRecordBtn"
+              aria-pressed="false"
+              aria-label="语音输入"
+              title="点击开始说话，再点结束并发送"
+            >
+              <span class="voice-dot" aria-hidden="true"></span>
+              <span class="voice-label">语音</span>
+            </button>
             <button type="submit" class="btn-send" id="sendBtn">发送</button>
           </form>
           <div class="composer-foot">

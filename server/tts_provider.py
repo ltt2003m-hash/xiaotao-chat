@@ -5,7 +5,8 @@ Supports (`XIAOTAO_TTS_PROVIDER`):
   WAV chime in pure Python stdlib (`wave` + `math`) so frontend playback & LipSync work out of the box.
 - `edge_tts`: Microsoft Edge neural TTS via `edge-tts` package (lazy imported).
 - `kokoro_http`: OpenAI-compatible `/v1/audio/speech` endpoint (e.g., Kokoro-FastAPI).
-- `cosyvoice_http`: Local CosyVoice HTTP synthesis service.
+- `cosyvoice_http`: Local Fun-CosyVoice 3.0 / CosyVoice2-0.5B HTTP synthesis service with `instruct` emotion control.
+- `qwen3_tts_http`: Local Qwen3-TTS HTTP synthesis service with `instruct` emotion control.
 - `gptsovits_http`: Local GPT-SoVITS HTTP synthesis service.
 - `none`: Text-only mode (no audio frames emitted).
 
@@ -32,6 +33,19 @@ from typing import Any
 from .llm_provider import load_env_file
 
 logger = logging.getLogger("xiaotao.tts")
+
+MOOD_TO_TTS_INSTRUCT: dict[str, str] = {
+    "towel": "语气沉稳带点古风威严，嘴硬心软地叮嘱关心，语速适中",
+    "soft": "放低声音，语速放缓，语气极其温柔轻缓地安抚",
+    "idle": "语气温和自然，带着赤诚与从容的日常口吻",
+}
+
+
+def build_tts_instruct(mood: str | None) -> str:
+    """Map Xiaotao mood (`towel` / `soft` / `idle`) to a natural-language TTS emotion instruct."""
+    if not isinstance(mood, str):
+        return MOOD_TO_TTS_INSTRUCT["idle"]
+    return MOOD_TO_TTS_INSTRUCT.get(mood.strip().lower(), MOOD_TO_TTS_INSTRUCT["idle"])
 
 
 @dataclass
@@ -129,7 +143,13 @@ class BaseTTSProvider(ABC):
         return True
 
     @abstractmethod
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         raise NotImplementedError
 
     async def safe_synthesize(
@@ -137,6 +157,7 @@ class BaseTTSProvider(ABC):
         text: str,
         *,
         voice: str | None = None,
+        mood: str | None = None,
         timeout_sec: float = 15.0,
     ) -> tuple[TTSChunk | None, str | None]:
         """Synthesize with timeout and graceful degradation. Never blocks text stream."""
@@ -144,7 +165,10 @@ class BaseTTSProvider(ABC):
         if not clean or not self.enabled:
             return None, None
         try:
-            chunk = await asyncio.wait_for(self.synthesize(clean, voice=voice), timeout=timeout_sec)
+            chunk = await asyncio.wait_for(
+                self.synthesize(clean, voice=voice, mood=mood),
+                timeout=timeout_sec,
+            )
             return chunk, None
         except asyncio.CancelledError:
             raise
@@ -165,7 +189,13 @@ class NoneTTSProvider(BaseTTSProvider):
     def enabled(self) -> bool:
         return False
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         return None
 
 
@@ -177,7 +207,13 @@ class MockTTSProvider(BaseTTSProvider):
     def __init__(self, *, delay_ms: float = 5.0) -> None:
         self._delay_sec = max(0.0, float(delay_ms) / 1000.0)
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         if self._delay_sec > 0:
             await asyncio.sleep(self._delay_sec)
         # Scale duration slightly by text length (120ms ~ 260ms) while keeping payload tiny
@@ -202,7 +238,13 @@ class EdgeTTSProvider(BaseTTSProvider):
         self._default_voice = default_voice
         self._rate = rate
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         try:
             import edge_tts  # type: ignore
         except ImportError as exc:
@@ -248,7 +290,13 @@ class KokoroHTTPTTSProvider(BaseTTSProvider):
         self._response_format = response_format
         self._timeout_sec = timeout_sec
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         payload = {
             "model": self._model,
             "input": text,
@@ -271,26 +319,39 @@ class KokoroHTTPTTSProvider(BaseTTSProvider):
 
 
 class CosyVoiceHTTPTTSProvider(BaseTTSProvider):
-    """Local CosyVoice HTTP synthesis adapter."""
+    """Local Fun-CosyVoice 3.0 / CosyVoice2-0.5B HTTP synthesis adapter with emotion `instruct`."""
 
     name = "cosyvoice_http"
 
     def __init__(
         self,
         *,
-        base_url: str = "http://127.0.0.1:50000/inference_sft",
+        base_url: str = "http://127.0.0.1:50000/inference_instruct2",
         default_speaker: str = "中文男",
+        prompt_wav: str = "",
         timeout_sec: float = 20.0,
     ) -> None:
         self._base_url = base_url
         self._default_speaker = default_speaker
+        self._prompt_wav = prompt_wav.strip()
         self._timeout_sec = timeout_sec
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
-        payload = {
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
+        instruct = build_tts_instruct(mood)
+        payload: dict[str, Any] = {
             "tts_text": text,
             "spk_id": (voice or "").strip() or self._default_speaker,
+            "instruct": instruct,
         }
+        if self._prompt_wav:
+            payload["prompt_wav"] = self._prompt_wav
+
         audio_bytes, mime_type = await _http_post_bytes(
             self._base_url,
             json_body=payload,
@@ -301,6 +362,57 @@ class CosyVoiceHTTPTTSProvider(BaseTTSProvider):
         return TTSChunk(
             audio_base64=base64.b64encode(audio_bytes).decode("ascii"),
             mime_type=mime_type or "audio/wav",
+            text=text,
+            duration_ms=max(200, len(text) * 180),
+        )
+
+
+class Qwen3TTSHTTPTTSProvider(BaseTTSProvider):
+    """Local Qwen3-TTS HTTP synthesis adapter with natural-language `instruct` emotion control."""
+
+    name = "qwen3_tts_http"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://127.0.0.1:8890/v1/audio/speech",
+        default_voice: str = "xiaotao",
+        response_format: str = "wav",
+        api_key: str = "",
+        timeout_sec: float = 20.0,
+    ) -> None:
+        self._base_url = base_url
+        self._default_voice = default_voice
+        self._response_format = response_format
+        self._api_key = api_key.strip()
+        self._timeout_sec = timeout_sec
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
+        payload: dict[str, Any] = {
+            "text": text,
+            "voice": (voice or "").strip() or self._default_voice,
+            "instruct": build_tts_instruct(mood),
+            "response_format": self._response_format,
+        }
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+        audio_bytes, mime_type = await _http_post_bytes(
+            self._base_url,
+            json_body=payload,
+            timeout_sec=self._timeout_sec,
+            headers=headers,
+        )
+        if not audio_bytes:
+            return None
+        fallback_mime = "audio/mpeg" if self._response_format.lower() == "mp3" else "audio/wav"
+        return TTSChunk(
+            audio_base64=base64.b64encode(audio_bytes).decode("ascii"),
+            mime_type=mime_type or fallback_mime,
             text=text,
             duration_ms=max(200, len(text) * 180),
         )
@@ -328,7 +440,13 @@ class GPTSoVITSHTTPTTSProvider(BaseTTSProvider):
         self._prompt_lang = prompt_lang
         self._timeout_sec = timeout_sec
 
-    async def synthesize(self, text: str, *, voice: str | None = None) -> TTSChunk | None:
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        mood: str | None = None,
+    ) -> TTSChunk | None:
         payload: dict[str, Any] = {
             "text": text,
             "text_lang": self._text_lang,
@@ -376,8 +494,16 @@ def create_tts_provider_from_env() -> BaseTTSProvider:
         )
     if provider_name == "cosyvoice_http":
         return CosyVoiceHTTPTTSProvider(
-            base_url=os.getenv("XIAOTAO_COSYVOICE_URL", "http://127.0.0.1:50000/inference_sft"),
+            base_url=os.getenv("XIAOTAO_COSYVOICE_URL", "http://127.0.0.1:50000/inference_instruct2"),
             default_speaker=os.getenv("XIAOTAO_COSYVOICE_SPEAKER", "中文男"),
+            prompt_wav=os.getenv("XIAOTAO_COSYVOICE_PROMPT_WAV", ""),
+        )
+    if provider_name == "qwen3_tts_http":
+        return Qwen3TTSHTTPTTSProvider(
+            base_url=os.getenv("XIAOTAO_QWEN3_TTS_URL", "http://127.0.0.1:8890/v1/audio/speech"),
+            default_voice=os.getenv("XIAOTAO_QWEN3_TTS_VOICE", "xiaotao"),
+            response_format=os.getenv("XIAOTAO_QWEN3_TTS_FORMAT", "wav"),
+            api_key=os.getenv("XIAOTAO_QWEN3_TTS_API_KEY", ""),
         )
     if provider_name == "gptsovits_http":
         return GPTSoVITSHTTPTTSProvider(

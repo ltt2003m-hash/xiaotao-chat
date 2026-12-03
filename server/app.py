@@ -196,6 +196,7 @@ def create_app(
             "ttsProvider": tts.name,
             "asrEnabled": asr.enabled,
             "asrProvider": asr.name,
+            "supportsEmotionAsr": bool(asr.supports_emotion_asr),
             "managedLlm": llm.is_configured,
             "llmProvider": llm.name,
             "defaultModel": llm.default_model,
@@ -208,6 +209,9 @@ def create_app(
             "status": "ok",
             "service": "xiaotao-v3-gateway",
             "version": GATEWAY_VERSION,
+            "asrProvider": asr.name,
+            "ttsProvider": tts.name,
+            "supportsEmotionAsr": bool(asr.supports_emotion_asr),
             "providers": {
                 "llm": llm.name,
                 "tts": tts.name,
@@ -233,7 +237,7 @@ def create_app(
         audio_seq = 0
 
         use_tts = bool(msg.enableTts and tts.enabled)
-        tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        tts_queue: asyncio.Queue[tuple[str, str | None] | None] = asyncio.Queue()
 
         async def emit_action(mood: str) -> None:
             nonlocal action_emitted, detected_mood, detected_action_id
@@ -259,10 +263,16 @@ def create_app(
         async def tts_worker() -> None:
             nonlocal audio_seq
             while True:
-                sentence = await tts_queue.get()
-                if sentence is None:
+                item = await tts_queue.get()
+                if item is None:
                     return
-                chunk, warning = await tts.safe_synthesize(sentence, voice=msg.voice)
+                sentence, sentence_mood = item
+                active_mood = sentence_mood or detected_mood or "idle"
+                chunk, warning = await tts.safe_synthesize(
+                    sentence,
+                    voice=msg.voice,
+                    mood=active_mood,
+                )
                 if warning:
                     tts_warnings.append(warning)
                 if chunk is None:
@@ -327,8 +337,9 @@ def create_app(
                             await emit_action(inferred)
 
                 if use_tts and res.sentences:
+                    active_mood = detected_mood or infer_fallback_mood(splitter.full_text)
                     for sentence in res.sentences:
-                        tts_queue.put_nowait(sentence)
+                        tts_queue.put_nowait((sentence, active_mood))
 
             # Flush trailing buffers
             tail = splitter.flush()
@@ -352,10 +363,6 @@ def create_app(
                 if not sent:
                     return
 
-            if use_tts and tail.sentences:
-                for sentence in tail.sentences:
-                    tts_queue.put_nowait(sentence)
-
             if not splitter.full_text.strip():
                 raise LLMProviderError(
                     "没有收到有效回复，请重试。",
@@ -367,6 +374,11 @@ def create_app(
                 inferred = infer_fallback_mood(splitter.full_text)
                 if inferred:
                     await emit_action(inferred)
+
+            if use_tts and tail.sentences:
+                active_mood = detected_mood or infer_fallback_mood(splitter.full_text)
+                for sentence in tail.sentences:
+                    tts_queue.put_nowait((sentence, active_mood))
 
             if tts_task is not None:
                 tts_queue.put_nowait(None)

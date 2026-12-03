@@ -42,6 +42,7 @@ import { createPlaybackEngine } from './runtime/playbackEngine.js';
 import { createDiagnostics } from './runtime/diagnostics.js';
 import { createAmbientAudio } from './runtime/ambientAudio.js';
 import { createVadDetector } from './runtime/vadDetector.js';
+import { createVoiceRecorder } from './runtime/voiceRecorder.js';
 import { createLipSyncController } from './stage/lipSync.js';
 import {
   clearSavedWeatherCity,
@@ -303,6 +304,7 @@ async function bootstrap() {
     messages: document.getElementById('messages'),
     chatForm: document.getElementById('chatForm'),
     msgInput: document.getElementById('msgInput'),
+    voiceRecordBtn: document.getElementById('voiceRecordBtn'),
     sendBtn: document.getElementById('sendBtn'),
     outboundSummary: document.getElementById('outboundSummary'),
     rememberModal: document.getElementById('rememberModal'),
@@ -419,8 +421,29 @@ async function bootstrap() {
   let drawerView = null;
 
   const lipSync = createLipSyncController({
-    onMouthOpen: (value) => {
-      stageView?.setMouthOpen(value);
+    onViseme: (visemes) => {
+      stageView?.setMouthOpen(visemes);
+    }
+  });
+
+  let voiceProcessing = false;
+
+  const voiceRecorder = createVoiceRecorder({
+    maxDurationMs: 30000,
+    onStateChange: ({ mode }) => {
+      if (voiceProcessing) return;
+      if (mode === 'recording_backend') {
+        chatView?.setVoiceState('recording', { label: '说完' });
+      } else if (mode === 'recognizing_browser') {
+        chatView?.setVoiceState('recording', { label: '聆听中' });
+      } else {
+        chatView?.setVoiceState('idle');
+      }
+    },
+    onAutoStop: (result) => {
+      if (offlineState.active) return;
+      showToast('已达 30 秒录音上限，正在识别发送...');
+      processBackendRecording(result).catch(() => {});
     }
   });
 
@@ -729,7 +752,11 @@ async function bootstrap() {
 
     const partialText = typeof turn.replyText === 'string' ? turn.replyText : '';
 
-    if (reason === 'user_stop' || reason === 'vad_interrupt') {
+    if (
+      reason === 'user_stop' ||
+      reason === 'vad_interrupt' ||
+      reason === 'voice_input_interrupt'
+    ) {
       if (partialText.trim()) {
         const assistantMsg = {
           id: createId('msg'),
@@ -743,7 +770,9 @@ async function bootstrap() {
         persistSessionSafe({ eventId: createId('stop_save') }).catch(() => {});
       } else {
         chatView.removeStreamingTurn(turn.runId);
-        chatView.restoreUnsentTextIfEmpty(turn.userText);
+        if (reason !== 'voice_input_interrupt') {
+          chatView.restoreUnsentTextIfEmpty(turn.userText);
+        }
       }
     } else {
       chatView.removeStreamingTurn(turn.runId);
@@ -757,7 +786,7 @@ async function bootstrap() {
   }
 
   // Send a user turn with bounded context and strict runId/sceneRevision protection
-  async function handleSend(rawText) {
+  async function handleSend(rawText, { emotionHint = '' } = {}) {
     if (offlineState.active) return;
     if (activeTurn && !activeTurn.settled) {
       stopActiveTurn('user_stop');
@@ -796,6 +825,19 @@ async function bootstrap() {
       maxTurns: MAX_BOUNDED_TURNS
     });
 
+    // Ephemeral per-turn voice emotion hint: never mutates userMsg or confirmed_memories
+    const cleanEmotionHint = typeof emotionHint === 'string' ? emotionHint.trim() : '';
+    const outboundMessages = cleanEmotionHint
+      ? [
+          ...bounded.messages.slice(0, -1),
+          {
+            role: 'system',
+            content: `[本轮语音语气提示（仅作本轮回应参考，勿提及系统提示，勿写入长期记忆）] ${cleanEmotionHint}`
+          },
+          ...bounded.messages.slice(-1)
+        ]
+      : bounded.messages;
+
     const turnMeta = kernel.startTurn();
     const { runId, turnId, sceneRevision } = turnMeta;
     const abortController = new AbortController();
@@ -826,7 +868,7 @@ async function bootstrap() {
     try {
       const result = useWs
         ? await wsBackend.streamTurn({
-            messages: bounded.messages,
+            messages: outboundMessages,
             userText: text,
             sceneState: preTurnSnap,
             confirmedMemories: prioritizedMemories,
@@ -849,7 +891,7 @@ async function bootstrap() {
         : await deepseekAdapter.streamTurn({
             apiKey,
             model: getModel(),
-            messages: bounded.messages,
+            messages: outboundMessages,
             runId,
             sceneRevision,
             sessionId: SESSION_ID,
@@ -959,6 +1001,171 @@ async function bootstrap() {
     }
   }
 
+  // Hands-free voice input: local Python SenseVoice ASR -> automatic browser SpeechRecognition fallback
+  function startBrowserVoiceFallback({ notice = '' } = {}) {
+    if (offlineState.active) return;
+    if (notice) {
+      showToast(notice, 3200);
+    }
+    const res = voiceRecorder.startBrowserRecognition({
+      lang: 'zh-CN',
+      interimResults: true,
+      onInterim: (interimText) => {
+        if (!offlineState.active && interimText) {
+          chatView?.setInputValue(interimText);
+        }
+      },
+      onTranscript: (finalText) => {
+        if (offlineState.active) return;
+        const cleaned = typeof finalText === 'string' ? finalText.trim() : '';
+        if (!cleaned) return;
+        chatView?.setInputValue(cleaned);
+        handleSend(cleaned).catch(() => {});
+      },
+      onError: ({ message }) => {
+        if (message) {
+          showToast(message, 3200);
+        }
+      },
+      onEnd: () => {
+        if (!voiceProcessing) {
+          chatView?.setVoiceState('idle');
+        }
+      }
+    });
+
+    if (!res.ok) {
+      chatView?.setVoiceState('idle');
+      showToast(
+        res.message || '当前浏览器不支持原生中文语音识别，可开启本地语音后端或直接打字。',
+        3400
+      );
+      return;
+    }
+
+    chatView?.setVoiceState('recording', { label: '聆听中' });
+    if (!notice) {
+      showToast('正在听你说话，说完自动发送...');
+    }
+  }
+
+  async function processBackendRecording(rec) {
+    if (offlineState.active) {
+      voiceProcessing = false;
+      chatView?.setVoiceState('idle');
+      return;
+    }
+    if (!rec || rec.cancelled) {
+      voiceProcessing = false;
+      chatView?.setVoiceState('idle');
+      return;
+    }
+    if (!rec.ok || !rec.audioBase64) {
+      voiceProcessing = false;
+      chatView?.setVoiceState('idle');
+      showToast(rec.message || '没有录到清晰声音，可以再试一次。');
+      return;
+    }
+
+    voiceProcessing = true;
+    chatView?.setVoiceState('processing', { label: '识别中' });
+
+    try {
+      const snap = kernel.getSnapshot();
+      const asrRes = await wsBackend.sendAudioInput({
+        audioBase64: rec.audioBase64,
+        mimeType: rec.mimeType || 'audio/webm',
+        sessionId: SESSION_ID,
+        turnId: snap.turnCounter,
+        sceneRevision: snap.sceneRevision,
+        timeoutMs: 15000
+      });
+
+      if (offlineState.active) {
+        return;
+      }
+
+      if (asrRes.ok && asrRes.text) {
+        voiceProcessing = false;
+        chatView?.setVoiceState('idle');
+        await handleSend(asrRes.text, {
+          emotionHint: asrRes.emotionHint || ''
+        });
+        return;
+      }
+
+      voiceProcessing = false;
+      chatView?.setVoiceState('idle');
+
+      if (asrRes.fallbackToBrowserAsr) {
+        startBrowserVoiceFallback({
+          notice:
+            asrRes.message ||
+            '本地语音识别暂不可用，已切到浏览器语音识别，请再说一次'
+        });
+        return;
+      }
+
+      showToast(asrRes.message || '没听清刚才那句话，可以再试一次。', 3000);
+    } catch {
+      voiceProcessing = false;
+      chatView?.setVoiceState('idle');
+      startBrowserVoiceFallback({
+        notice: '本地语音识别异常，已切到浏览器语音识别，请再说一次'
+      });
+    } finally {
+      if (voiceProcessing) {
+        voiceProcessing = false;
+        chatView?.setVoiceState('idle');
+      }
+    }
+  }
+
+  async function handleVoiceToggle() {
+    if (offlineState.active || voiceProcessing) return;
+
+    const currentMode = voiceRecorder.getMode();
+    if (currentMode === 'recording_backend') {
+      const rec = await voiceRecorder.stopBackendRecording();
+      await processBackendRecording(rec);
+      return;
+    }
+
+    if (currentMode === 'recognizing_browser') {
+      voiceRecorder.stopBrowserRecognition();
+      chatView?.setVoiceState('idle');
+      return;
+    }
+
+    // Interrupt active generation or playing audio immediately before listening
+    if (activeTurn && !activeTurn.settled) {
+      stopActiveTurn('voice_input_interrupt');
+    } else if (lipSync.isSpeaking()) {
+      playbackEngine.stopLocal({ reason: 'voice_input_interrupt' });
+    }
+
+    if (isWsModeActive()) {
+      const startRes = await voiceRecorder.startBackendRecording();
+      if (startRes.ok) {
+        chatView?.setVoiceState('recording', { label: '说完' });
+        showToast('正在录音，说完再点一次即可发送');
+        return;
+      }
+      if (startRes.reason === 'permission_denied' || startRes.reason === 'device_not_found') {
+        showToast(startRes.message || '无法访问麦克风，请检查浏览器权限。', 3400);
+        return;
+      }
+      // MediaRecorder unavailable -> gracefully fall back to browser SpeechRecognition
+      startBrowserVoiceFallback({
+        notice: startRes.message || '已切换浏览器原生中文语音识别'
+      });
+      return;
+    }
+
+    // Local Python backend not enabled -> directly use browser native Chinese SpeechRecognition
+    startBrowserVoiceFallback();
+  }
+
   // Offline Read-Only Mode Transitions
   function enterOfflineReadOnly({
     sourceLabel = '本机当前快照',
@@ -971,6 +1178,8 @@ async function bootstrap() {
     if (activeTurn && !activeTurn.settled) {
       stopActiveTurn('offline_enter');
     }
+    voiceProcessing = false;
+    voiceRecorder.dispose();
 
     const snap = kernel.getSnapshot();
     offlineState = {
@@ -1107,6 +1316,7 @@ async function bootstrap() {
     messagesEl: els.messages,
     formEl: els.chatForm,
     inputEl: els.msgInput,
+    voiceBtnEl: els.voiceRecordBtn,
     sendBtnEl: els.sendBtn,
     outboundSummaryEl: els.outboundSummary,
     rememberModalEl: els.rememberModal,
@@ -1120,6 +1330,9 @@ async function bootstrap() {
     },
     onStop: () => {
       stopActiveTurn('user_stop');
+    },
+    onVoiceToggle: () => {
+      handleVoiceToggle().catch(() => {});
     },
     onRememberConfirm: async ({ text, tags, sourceTurnId }) => {
       if (offlineState.active) return;
@@ -1435,6 +1648,8 @@ async function bootstrap() {
       wsBackend.disconnect('clear_all');
       lipSync.stopAll();
       vadDetector.stop();
+      voiceProcessing = false;
+      voiceRecorder.dispose();
       clearSavedWeatherCity();
       weatherCity = '';
       latestWeather = null;
@@ -1745,6 +1960,7 @@ async function bootstrap() {
     ambientAudio.dispose();
     lipSync.dispose();
     vadDetector.dispose();
+    voiceRecorder.dispose();
     wsBackend.dispose();
     stageView?.dispose?.();
   });
