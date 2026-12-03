@@ -63,11 +63,34 @@
         </div>
       </div>
 
+      <div class="ws-backend-box" aria-label="本地 Python 具身语音后端设置">
+        <div class="ws-backend-head">
+          <span class="ws-backend-title">本地 Python 具身语音后端（可选）</span>
+          <span class="ws-status-badge" id="wsStatusText">未启用 · 浏览器直连</span>
+        </div>
+        <div class="key-row ws-row">
+          <input
+            type="text"
+            id="wsUrlInput"
+            class="key-input ws-input"
+            placeholder="留空走浏览器直连，如 ws://127.0.0.1:8000/ws/chat"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="btn-ghost btn-tall" id="testWsBtn">连通测试</button>
+          <button type="button" class="btn-save" id="saveWsBtn">保存</button>
+        </div>
+        <div class="ws-meta">
+          <label class="remember-row ws-enable-row">
+            <input type="checkbox" id="wsEnabledCheckbox" />
+            <span>优先走本地语音后端（仅存 WS 地址，不存 API Key；断连可一键切回直连）</span>
+          </label>
+          <button type="button" class="btn-subtle btn-danger-text" id="clearWsBtn">清除地址</button>
+        </div>
+      </div>
+
       <div class="key-notice hidden" id="keyPanelNotice" role="status" aria-live="polite"></div>
     </section>
-
-    <!-- 顶部极简轻舞台 -->
-    <section class="stage-shell" id="stageContainer" aria-label="场景轻舞台"></section>
 
     <!-- 离线只读横幅（仅在离线只读查看模式展示） -->
     <div class="offline-banner hidden" id="offlineBanner" role="status">
@@ -75,26 +98,32 @@
       <button type="button" class="btn-inline" id="exitOfflineQuickBtn">退出只读</button>
     </div>
 
-    <!-- 消息区与输入区挂载点 -->
-    <div class="chat-shell" id="chatContainer">
-      <main class="messages" id="messages" aria-live="polite"></main>
+    <!-- 主工作区：手机端纵向堆叠 / 桌面宽屏 >= 960px 左舞台右对话双栏 -->
+    <div class="workspace-grid" id="workspaceGrid">
+      <!-- 具身轻舞台（Q版 2.5D / 3D VRM） -->
+      <section class="stage-shell" id="stageContainer" aria-label="场景轻舞台"></section>
 
-      <footer class="composer-wrap">
-        <form class="composer" id="chatForm">
-          <textarea
-            id="msgInput"
-            class="input-box"
-            rows="1"
-            placeholder="跟小涛说点什么..."
-            aria-label="输入消息"
-          ></textarea>
-          <button type="submit" class="btn-send" id="sendBtn">发送</button>
-        </form>
-        <div class="composer-foot">
-          <span class="outbound-summary" id="outboundSummary">本轮发送：角色设定 + 0条已确认记忆 + 最近0轮对话（草稿不上传）</span>
-          <span class="safety-hint">AI 角色模拟 · 随时可清空退出</span>
-        </div>
-      </footer>
+      <!-- 消息区与输入区挂载点 -->
+      <div class="chat-shell" id="chatContainer">
+        <main class="messages" id="messages" aria-live="polite"></main>
+
+        <footer class="composer-wrap">
+          <form class="composer" id="chatForm">
+            <textarea
+              id="msgInput"
+              class="input-box"
+              rows="1"
+              placeholder="跟小涛说点什么..."
+              aria-label="输入消息"
+            ></textarea>
+            <button type="submit" class="btn-send" id="sendBtn">发送</button>
+          </form>
+          <div class="composer-foot">
+            <span class="outbound-summary" id="outboundSummary">本轮发送：角色设定 + 0条已确认记忆 + 最近0轮对话（草稿不上传）</span>
+            <span class="safety-hint">AI 角色模拟 · 随时可清空退出</span>
+          </div>
+        </footer>
+      </div>
     </div>
   </div>
 

@@ -1,9 +1,13 @@
-// Compact stage view for Episode 1 (雨夜归家) — H3 Route A upgrade.
-// Renders official 3-pose Q-version Xiaotao portraits (idle / towel / soft) with
-// GPU-accelerated gentle breathing, opt-in rain audio toggle (default muted),
-// night ambience toggle, local draft watch, and next-open catchup note card.
+// Embodied Stage View for Episode 1 (雨夜归家) — V3 Upgrade.
+// Supports one-click switching between Tier 1 ("Q版 2.5D" with 60fps audio bounce/glow)
+// and Tier 2 ("3D 具身(VRM)" with lazy-loaded Three.js + @pixiv/three-vrm, local .vrm drop/load,
+// and automatic silent fallback to 2.5D on WebGL/network failure).
+// Desktop >= 960px uses AIRI-inspired 2-column layout (embodied stage left + chat right).
 
 import { STAGE_POSES } from '../config/scenes.js';
+import { AVATAR_MODES, createAvatarDriverManager } from '../stage/avatarDriver.js';
+import { buildChibiPictureMarkup, createChibi25dDriver } from '../stage/chibi25dDriver.js';
+import { createVrmDriver } from '../stage/vrmDriver.js';
 
 const POSE_SHORT = Object.freeze({
   idle: '待机',
@@ -13,22 +17,16 @@ const POSE_SHORT = Object.freeze({
 
 const POSE_ORDER = Object.freeze(['idle', 'towel', 'soft']);
 
-function buildPortraitMarkup(poseKey) {
-  const pose = STAGE_POSES[poseKey] || STAGE_POSES.idle;
-  const alt = `小涛 · ${pose.label}`;
-  return `<picture class="stage-portrait-picture" data-pose-pic="${poseKey}">
-    <source srcset="${pose.imageWebp}" type="image/webp" />
-    <img class="stage-portrait-img" src="${pose.imageJpg}" alt="${alt}" width="56" height="56" decoding="async" />
-  </picture>`;
-}
-
 export function createStageView({
   container,
   onToggleNightAmbience = () => {},
   onToggleRainAudio = () => {},
   onToggleDraftWatch = () => {},
+  onToggleVad = () => {},
   onPoseRendered = () => {},
-  onSaveWeatherCity = () => {}
+  onSaveWeatherCity = () => {},
+  onAvatarModeChange = () => {},
+  onStageNotice = () => {}
 } = {}) {
   if (!container) {
     throw new Error('createStageView requires a container element');
@@ -41,7 +39,9 @@ export function createStageView({
     rainAudioEnabled: false,
     draftWatchEnabled: true,
     isWatchingDraft: false,
-    catchupCard: null, // { id, tag, actionBeat, noteText, weatherBadge } or legacy string via catchupHint
+    vadListening: false,
+    avatarMode: AVATAR_MODES.CHIBI_25D,
+    catchupCard: null,
     catchupDismissed: false,
     weatherCity: ''
   };
@@ -49,20 +49,21 @@ export function createStageView({
   let lastRenderedPose = null;
   let cityFormOpen = false;
   let portraitZoomOpen = false;
-
-  // Preload all 3 pose portraits so switching has zero flicker on mobile
-  if (typeof Image !== 'undefined') {
-    for (const key of POSE_ORDER) {
-      const preload = new Image();
-      preload.src = STAGE_POSES[key].imageWebp;
-    }
-  }
+  let vrmStatusText = '';
 
   container.innerHTML = `
     <div class="stage-rain-layer" aria-hidden="true"></div>
     <div class="stage-top">
       <div class="stage-scene-tag" data-role="scene-title"></div>
       <div class="stage-toggles">
+        <div class="stage-mode-switch" role="group" aria-label="舞台形态切换">
+          <button type="button" class="mode-btn active" data-role="mode-25d" aria-pressed="true">Q版2.5D</button>
+          <button type="button" class="mode-btn" data-role="mode-vrm" aria-pressed="false">3D具身</button>
+        </div>
+        <button type="button" class="pill-toggle" data-role="vad-toggle" aria-pressed="false" title="开启后可用说话声音随时打断小涛播报（默认关闭，不会自动申请麦克风）">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span>语音打断</span>
+        </button>
         <button type="button" class="pill-toggle" data-role="rain-toggle" aria-pressed="false" title="点击开启或关闭窗外轻雨与交互短音效（默认静音）">
           <span class="pill-dot" aria-hidden="true"></span>
           <span>轻雨声</span>
@@ -77,15 +78,23 @@ export function createStageView({
         </button>
       </div>
     </div>
-    <div class="stage-card" data-role="stage-card" data-pose="towel">
-      <button
-        type="button"
-        class="stage-portrait-slot"
-        data-slot="xiaotao-portrait"
-        data-pose="towel"
-        aria-label="查看小涛当前立绘"
-        title="点击查看大图"
-      ></button>
+
+    <div class="stage-card" data-role="stage-card" data-pose="towel" data-avatar-mode="chibi25d">
+      <div class="stage-avatar-host" data-role="avatar-host"></div>
+
+      <div class="stage-vrm-overlay hidden" data-role="vrm-overlay">
+        <div class="stage-vrm-status" data-role="vrm-status">3D 具身</div>
+        <div class="stage-vrm-actions">
+          <button type="button" class="vrm-load-btn" data-role="vrm-load-btn" title="载入本地 .vrm 模型文件，也可直接拖拽到画布">载入本地 .vrm</button>
+          <input type="file" accept=".vrm" class="hidden" data-role="vrm-file-input" />
+        </div>
+      </div>
+
+      <div class="stage-vrm-loading hidden" data-role="vrm-loading" aria-live="polite">
+        <span class="vrm-spinner" aria-hidden="true"></span>
+        <span data-role="vrm-loading-text">正在载入 3D 具身模型...</span>
+      </div>
+
       <div class="stage-info">
         <div class="stage-pose-row">
           <span class="stage-pose-badge" data-role="pose-label"></span>
@@ -96,10 +105,12 @@ export function createStageView({
         <div class="stage-caption" data-role="pose-caption"></div>
       </div>
     </div>
+
     <div class="stage-watch-line hidden" data-role="watch-line" aria-live="polite">
       <span class="stage-watch-dot" aria-hidden="true"></span>
       <span>小涛正看着你：慢慢说，我在听（草稿仅留本机）</span>
     </div>
+
     <div class="stage-catchup hidden" data-role="catchup-box">
       <div class="stage-catchup-main">
         <div class="stage-catchup-head">
@@ -123,6 +134,7 @@ export function createStageView({
       </div>
       <button type="button" class="stage-catchup-close" data-role="catchup-close" aria-label="收起纸条">×</button>
     </div>
+
     <div class="portrait-zoom-backdrop hidden" data-role="portrait-zoom" role="dialog" aria-modal="true" aria-label="小涛立绘大图">
       <div class="portrait-zoom-card">
         <div class="portrait-zoom-img-wrap" data-role="portrait-zoom-img"></div>
@@ -133,11 +145,20 @@ export function createStageView({
 
   const els = {
     sceneTitle: container.querySelector('[data-role="scene-title"]'),
+    mode25dBtn: container.querySelector('[data-role="mode-25d"]'),
+    modeVrmBtn: container.querySelector('[data-role="mode-vrm"]'),
+    vadToggle: container.querySelector('[data-role="vad-toggle"]'),
     rainToggle: container.querySelector('[data-role="rain-toggle"]'),
     nightToggle: container.querySelector('[data-role="night-toggle"]'),
     watchToggle: container.querySelector('[data-role="watch-toggle"]'),
     stageCard: container.querySelector('[data-role="stage-card"]'),
-    portraitSlot: container.querySelector('[data-slot="xiaotao-portrait"]'),
+    avatarHost: container.querySelector('[data-role="avatar-host"]'),
+    vrmOverlay: container.querySelector('[data-role="vrm-overlay"]'),
+    vrmStatus: container.querySelector('[data-role="vrm-status"]'),
+    vrmLoadBtn: container.querySelector('[data-role="vrm-load-btn"]'),
+    vrmFileInput: container.querySelector('[data-role="vrm-file-input"]'),
+    vrmLoading: container.querySelector('[data-role="vrm-loading"]'),
+    vrmLoadingText: container.querySelector('[data-role="vrm-loading-text"]'),
     poseLabel: container.querySelector('[data-role="pose-label"]'),
     poseCaption: container.querySelector('[data-role="pose-caption"]'),
     poseChips: Array.from(container.querySelectorAll('[data-pose-chip]')),
@@ -156,6 +177,81 @@ export function createStageView({
     portraitZoomCaption: container.querySelector('[data-role="portrait-zoom-caption"]')
   };
 
+  function renderPortraitZoom(poseKey, poseInfo) {
+    if (!portraitZoomOpen) return;
+    els.portraitZoomImg.innerHTML = buildChibiPictureMarkup(poseKey);
+    els.portraitZoomCaption.textContent = `${poseInfo.label} · ${poseInfo.caption}`;
+  }
+
+  function openPortraitZoom(poseKey) {
+    portraitZoomOpen = true;
+    const key = Object.prototype.hasOwnProperty.call(STAGE_POSES, poseKey) ? poseKey : 'towel';
+    renderPortraitZoom(key, STAGE_POSES[key] || STAGE_POSES.towel);
+    els.portraitZoom.classList.remove('hidden');
+  }
+
+  const chibiDriver = createChibi25dDriver({
+    onClickPortrait: (poseKey) => openPortraitZoom(poseKey),
+    onPoseRendered: (nextPose, prevPose) => {
+      onPoseRendered(nextPose, prevPose);
+    }
+  });
+
+  const vrmDriver = createVrmDriver({
+    onModelLoaded: ({ label }) => {
+      vrmStatusText = `3D 具身 · ${label}`;
+      if (els.vrmStatus) {
+        els.vrmStatus.textContent = vrmStatusText;
+      }
+    }
+  });
+
+  const avatarManager = createAvatarDriverManager({
+    drivers: {
+      [AVATAR_MODES.CHIBI_25D]: chibiDriver,
+      [AVATAR_MODES.VRM_3D]: vrmDriver
+    },
+    initialMode: AVATAR_MODES.CHIBI_25D,
+    fallbackMode: AVATAR_MODES.CHIBI_25D,
+    onModeChange: ({ mode }) => {
+      currentState.avatarMode = mode;
+      renderModeChrome();
+      onAvatarModeChange(mode);
+    },
+    onStatusChange: ({ mode, status, message }) => {
+      const isLoadingVrm = mode === AVATAR_MODES.VRM_3D && status === 'loading';
+      els.vrmLoading?.classList.toggle('hidden', !isLoadingVrm);
+      if (isLoadingVrm && els.vrmLoadingText) {
+        els.vrmLoadingText.textContent = message || '正在载入 3D 具身模型...';
+      }
+      if (status === 'ready' && mode === AVATAR_MODES.VRM_3D && message && els.vrmStatus) {
+        vrmStatusText = message;
+        els.vrmStatus.textContent = message;
+      }
+    },
+    onFallback: ({ userMessage }) => {
+      currentState.avatarMode = AVATAR_MODES.CHIBI_25D;
+      renderModeChrome();
+      onStageNotice(userMessage || '3D 占位模型加载失败，已自动切回 Q 版立绘，也可直接导入本地 .vrm');
+    }
+  });
+
+  function renderModeChrome() {
+    const isVrm = currentState.avatarMode === AVATAR_MODES.VRM_3D;
+    els.stageCard.dataset.avatarMode = currentState.avatarMode;
+    container.dataset.avatarMode = currentState.avatarMode;
+
+    els.mode25dBtn.classList.toggle('active', !isVrm);
+    els.mode25dBtn.setAttribute('aria-pressed', String(!isVrm));
+    els.modeVrmBtn.classList.toggle('active', isVrm);
+    els.modeVrmBtn.setAttribute('aria-pressed', String(isVrm));
+
+    els.vrmOverlay.classList.toggle('hidden', !isVrm);
+    if (isVrm && els.vrmStatus) {
+      els.vrmStatus.textContent = vrmStatusText || '3D 具身 · VRM';
+    }
+  }
+
   function applyAmbience(enabled) {
     if (typeof document === 'undefined' || !document.documentElement) return;
     if (enabled) {
@@ -163,12 +259,6 @@ export function createStageView({
     } else {
       delete document.documentElement.dataset.ambience;
     }
-  }
-
-  function renderPortraitZoom(poseKey, poseInfo) {
-    if (!portraitZoomOpen) return;
-    els.portraitZoomImg.innerHTML = buildPortraitMarkup(poseKey);
-    els.portraitZoomCaption.textContent = `${poseInfo.label} · ${poseInfo.caption}`;
   }
 
   function render() {
@@ -185,6 +275,8 @@ export function createStageView({
       ? `${currentState.sceneTitle || '第一集 · 雨夜归家'} · 暖灯夜雨`
       : (currentState.sceneTitle || '第一集 · 雨夜归家');
 
+    els.vadToggle.setAttribute('aria-pressed', String(Boolean(currentState.vadListening)));
+    els.vadToggle.classList.toggle('is-vad-active', Boolean(currentState.vadListening));
     els.rainToggle.setAttribute('aria-pressed', String(Boolean(currentState.rainAudioEnabled)));
     els.nightToggle.setAttribute('aria-pressed', String(Boolean(currentState.nightAmbience)));
     els.watchToggle.setAttribute('aria-pressed', String(Boolean(currentState.draftWatchEnabled)));
@@ -192,15 +284,16 @@ export function createStageView({
     els.stageCard.dataset.pose = displayPoseKey;
     els.stageCard.classList.toggle('is-watching', showWatch);
 
+    renderModeChrome();
+
+    avatarManager.setWatching(showWatch);
+    avatarManager.setNightAmbience(Boolean(currentState.nightAmbience));
+    avatarManager.setPose(poseKey);
+
     if (lastRenderedPose !== displayPoseKey) {
       const prevPose = lastRenderedPose;
-      els.portraitSlot.dataset.pose = displayPoseKey;
-      els.portraitSlot.innerHTML = buildPortraitMarkup(displayPoseKey);
-      els.stageCard.classList.remove('pose-pop');
-      void els.stageCard.offsetWidth;
-      els.stageCard.classList.add('pose-pop');
       lastRenderedPose = displayPoseKey;
-      if (prevPose !== null) {
+      if (prevPose !== null && currentState.avatarMode === AVATAR_MODES.VRM_3D) {
         onPoseRendered(displayPoseKey, prevPose);
       }
     }
@@ -242,13 +335,97 @@ export function createStageView({
       els.catchupText.textContent = card.noteText;
       els.cityBtn.textContent = currentState.weatherCity ? `城市：${currentState.weatherCity}` : '可选天气';
       els.cityForm.classList.toggle('hidden', !cityFormOpen);
-      if (cityFormOpen && document.activeElement !== els.cityInput) {
+      if (cityFormOpen && typeof document !== 'undefined' && document.activeElement !== els.cityInput) {
         els.cityInput.value = currentState.weatherCity || '';
       }
     }
 
     applyAmbience(Boolean(currentState.nightAmbience));
   }
+
+  async function setAvatarMode(mode) {
+    const target = mode === AVATAR_MODES.VRM_3D ? AVATAR_MODES.VRM_3D : AVATAR_MODES.CHIBI_25D;
+    currentState.avatarMode = target;
+    renderModeChrome();
+    const res = await avatarManager.setMode(target);
+    if (res.ok && target === AVATAR_MODES.VRM_3D) {
+      avatarManager.resize();
+      onStageNotice('已切换到 3D 具身舞台（支持拖拽或点击导入本地 .vrm）');
+    }
+    return res;
+  }
+
+  async function handleVrmFile(file) {
+    if (!file) return;
+    if (file.name && !/\.vrm$/i.test(file.name)) {
+      onStageNotice('请选择 .vrm 格式的 3D 模型文件');
+      return;
+    }
+    currentState.avatarMode = AVATAR_MODES.VRM_3D;
+    renderModeChrome();
+    const res = await avatarManager.loadCustomVrm(file);
+    if (res.ok) {
+      onStageNotice(`已载入本地模型：${file.name || 'VRM'}`);
+    } else {
+      onStageNotice(res.userMessage || '本地 .vrm 载入失败');
+    }
+  }
+
+  // Event bindings
+  els.mode25dBtn.addEventListener('click', () => {
+    setAvatarMode(AVATAR_MODES.CHIBI_25D).catch(() => {});
+  });
+
+  els.modeVrmBtn.addEventListener('click', () => {
+    setAvatarMode(AVATAR_MODES.VRM_3D).catch(() => {});
+  });
+
+  els.vrmLoadBtn.addEventListener('click', () => {
+    els.vrmFileInput.value = '';
+    els.vrmFileInput.click();
+  });
+
+  els.vrmFileInput.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    if (file) {
+      handleVrmFile(file).catch(() => {});
+    }
+  });
+
+  // Drag & drop local .vrm onto stageCard
+  els.stageCard.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.stageCard.classList.add('is-dragover');
+  });
+  els.stageCard.addEventListener('dragleave', () => {
+    els.stageCard.classList.remove('is-dragover');
+  });
+  els.stageCard.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.stageCard.classList.remove('is-dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file && /\.vrm$/i.test(file.name || '')) {
+      handleVrmFile(file).catch(() => {});
+    }
+  });
+
+  // Gentle pointer gaze tracking on stage
+  const onPointerMove = (e) => {
+    const rect = els.stageCard.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+    avatarManager.setGaze({ x: nx, y: ny });
+  };
+  const onPointerLeave = () => {
+    avatarManager.setGaze({ x: 0, y: 0 });
+  };
+  els.stageCard.addEventListener('pointermove', onPointerMove);
+  els.stageCard.addEventListener('pointerleave', onPointerLeave);
+
+  els.vadToggle.addEventListener('click', () => {
+    onToggleVad(!currentState.vadListening);
+  });
 
   els.rainToggle.addEventListener('click', () => {
     onToggleRainAudio(!currentState.rainAudioEnabled);
@@ -290,25 +467,19 @@ export function createStageView({
     onSaveWeatherCity(city);
   });
 
-  els.portraitSlot.addEventListener('click', () => {
-    portraitZoomOpen = true;
-    const poseKey = lastRenderedPose || currentState.pose || 'towel';
-    renderPortraitZoom(poseKey, STAGE_POSES[poseKey] || STAGE_POSES.towel);
-    els.portraitZoom.classList.remove('hidden');
-  });
-
   els.portraitZoom.addEventListener('click', () => {
     portraitZoomOpen = false;
     els.portraitZoom.classList.add('hidden');
   });
 
+  const onEscKey = (e) => {
+    if (e.key === 'Escape' && portraitZoomOpen) {
+      portraitZoomOpen = false;
+      els.portraitZoom.classList.add('hidden');
+    }
+  };
   if (typeof document !== 'undefined') {
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && portraitZoomOpen) {
-        portraitZoomOpen = false;
-        els.portraitZoom.classList.add('hidden');
-      }
-    });
+    document.addEventListener('keydown', onEscKey);
   }
 
   function update(patch = {}) {
@@ -323,6 +494,9 @@ export function createStageView({
     }
     if (typeof patch.rainAudioEnabled === 'boolean') {
       currentState.rainAudioEnabled = patch.rainAudioEnabled;
+    }
+    if (typeof patch.vadListening === 'boolean') {
+      currentState.vadListening = patch.vadListening;
     }
     if (typeof patch.draftWatchEnabled === 'boolean') {
       currentState.draftWatchEnabled = patch.draftWatchEnabled;
@@ -361,15 +535,59 @@ export function createStageView({
     render();
   }
 
-  function getPortraitSlot() {
-    return els.portraitSlot;
+  function setMouthOpen(value0to1) {
+    avatarManager.setMouthOpen(value0to1);
   }
 
+  function setExpression(exprId) {
+    avatarManager.setExpression(exprId);
+  }
+
+  function playMotion(actionId) {
+    avatarManager.playMotion(actionId);
+  }
+
+  function setGaze(coords) {
+    avatarManager.setGaze(coords);
+  }
+
+  function setVadListening(flag) {
+    currentState.vadListening = Boolean(flag);
+    render();
+  }
+
+  function getAvatarMode() {
+    return avatarManager.getMode();
+  }
+
+  function getPortraitSlot() {
+    return chibiDriver.getPortraitSlot();
+  }
+
+  function dispose() {
+    els.stageCard.removeEventListener('pointermove', onPointerMove);
+    els.stageCard.removeEventListener('pointerleave', onPointerLeave);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', onEscKey);
+    }
+    avatarManager.dispose();
+  }
+
+  // Initial mount with Tier 1 (2.5D chibi) — zero external CDN cost on first paint
+  avatarManager.mount(els.avatarHost, AVATAR_MODES.CHIBI_25D);
   render();
 
   return {
     update,
     setDraftWatching,
-    getPortraitSlot
+    setAvatarMode,
+    getAvatarMode,
+    setMouthOpen,
+    setExpression,
+    playMotion,
+    setGaze,
+    setVadListening,
+    getPortraitSlot,
+    dispose
   };
 }

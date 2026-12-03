@@ -29,9 +29,20 @@ import {
 } from './adapters/modelAdapter.js';
 import { createDeepSeekTextAdapter } from './adapters/deepseekText.js';
 import { createRealtimeVoiceAdapter } from './adapters/realtimeVoice.js';
+import {
+  clearSavedWsUrl,
+  createWsBackendAdapter,
+  getSavedWsUrl,
+  getWsBackendEnabled,
+  normalizeWsUrl,
+  setSavedWsUrl,
+  setWsBackendEnabled
+} from './adapters/wsBackend.js';
 import { createPlaybackEngine } from './runtime/playbackEngine.js';
 import { createDiagnostics } from './runtime/diagnostics.js';
 import { createAmbientAudio } from './runtime/ambientAudio.js';
+import { createVadDetector } from './runtime/vadDetector.js';
+import { createLipSyncController } from './stage/lipSync.js';
 import {
   clearSavedWeatherCity,
   fetchOptionalCityWeather,
@@ -278,6 +289,12 @@ async function bootstrap() {
     modelSelect: document.getElementById('modelSelect'),
     voiceEntryBtn: document.getElementById('voiceEntryBtn'),
     clearKeyBtn: document.getElementById('clearKeyBtn'),
+    wsUrlInput: document.getElementById('wsUrlInput'),
+    wsEnabledCheckbox: document.getElementById('wsEnabledCheckbox'),
+    testWsBtn: document.getElementById('testWsBtn'),
+    saveWsBtn: document.getElementById('saveWsBtn'),
+    clearWsBtn: document.getElementById('clearWsBtn'),
+    wsStatusText: document.getElementById('wsStatusText'),
     keyPanelNotice: document.getElementById('keyPanelNotice'),
     stageContainer: document.getElementById('stageContainer'),
     offlineBanner: document.getElementById('offlineBanner'),
@@ -371,6 +388,18 @@ async function bootstrap() {
     diagnostics
   });
 
+  let wsBackendUrl = getSavedWsUrl();
+  let wsBackendEnabled = getWsBackendEnabled();
+  let wsConnectionState = 'disconnected';
+
+  const wsBackend = createWsBackendAdapter({
+    wsUrl: wsBackendUrl,
+    onConnectionChange: ({ state }) => {
+      wsConnectionState = state;
+      syncHeaderAndKeyUI();
+    }
+  });
+
   // Runtime coordination state
   let sessionEpoch = 1;
   let activeTurn = null;
@@ -389,6 +418,34 @@ async function bootstrap() {
   let chatView = null;
   let drawerView = null;
 
+  const lipSync = createLipSyncController({
+    onMouthOpen: (value) => {
+      stageView?.setMouthOpen(value);
+    }
+  });
+
+  const vadDetector = createVadDetector({
+    onSpeechStart: () => {
+      if (offlineState.active) return;
+      const isTurnRunning = Boolean(activeTurn && !activeTurn.settled);
+      const isAudioPlaying = lipSync.isSpeaking();
+      if (isTurnRunning) {
+        stopActiveTurn('vad_interrupt');
+        showToast('检测到你开口，小涛已停下倾听');
+      } else if (isAudioPlaying) {
+        playbackEngine.stopLocal({ reason: 'vad_interrupt' });
+        showToast('检测到你开口，已立即停止播报');
+      }
+    },
+    onStateChange: ({ listening }) => {
+      stageView?.setVadListening(listening);
+    }
+  });
+
+  function isWsModeActive() {
+    return Boolean(wsBackendEnabled && wsBackend.getUrl());
+  }
+
   const playbackEngine = createPlaybackEngine({
     kernel,
     diagnostics,
@@ -402,15 +459,34 @@ async function bootstrap() {
       }
       chatView?.updateStreamingText(evt.runId, fullText);
     },
+    onAudioRender: (evt) => {
+      if (!evt || !evt.payload) return;
+      lipSync.enqueueAudio(evt.payload);
+    },
     onActionRender: (_evt, actionRecord) => {
       const snap = kernel.getSnapshot();
       stageView?.update({
         sceneTitle: snap.sceneTitle,
         pose: actionRecord?.pose || snap.pose
       });
+      if (actionRecord?.action) {
+        stageView?.playMotion(actionRecord.action);
+      }
     },
-    onAudioStop: () => {
-      realtimeVoice.interrupt('local_stop');
+    onAudioStop: ({ reason = 'local_stop', runId = null } = {}) => {
+      lipSync.stopAll();
+      stageView?.setMouthOpen(0);
+      realtimeVoice.interrupt(reason);
+      if (wsBackend.isOpen()) {
+        const snap = kernel.getSnapshot();
+        wsBackend.sendInterrupt({
+          sessionId: SESSION_ID,
+          turnId: snap.turnCounter,
+          runId,
+          sceneRevision: snap.sceneRevision,
+          reason
+        });
+      }
     },
     onPlaybackStateChange: () => {
       syncDrawerData();
@@ -446,6 +522,8 @@ async function bootstrap() {
     const model = getModel();
     const remember = getRememberKeyFlag();
     const hasKey = Boolean(apiKey);
+    const useWs = isWsModeActive();
+    const isReady = hasKey || useWs;
 
     if (els.apiKeyInput && document.activeElement !== els.apiKeyInput) {
       els.apiKeyInput.value = apiKey;
@@ -456,19 +534,49 @@ async function bootstrap() {
     if (els.rememberKeyCheckbox) {
       els.rememberKeyCheckbox.checked = remember;
     }
+    if (els.wsUrlInput && document.activeElement !== els.wsUrlInput) {
+      els.wsUrlInput.value = wsBackendUrl;
+    }
+    if (els.wsEnabledCheckbox) {
+      els.wsEnabledCheckbox.checked = wsBackendEnabled;
+      els.wsEnabledCheckbox.disabled = !wsBackendUrl;
+    }
+    if (els.wsStatusText) {
+      if (!wsBackendUrl) {
+        els.wsStatusText.textContent = '未配置 · 浏览器直连';
+        els.wsStatusText.dataset.state = 'idle';
+      } else if (!wsBackendEnabled) {
+        els.wsStatusText.textContent = '已保存 · 当前走浏览器直连';
+        els.wsStatusText.dataset.state = 'idle';
+      } else if (wsConnectionState === 'connected') {
+        els.wsStatusText.textContent = '已连接 · 本地语音后端';
+        els.wsStatusText.dataset.state = 'connected';
+      } else if (wsConnectionState === 'connecting') {
+        els.wsStatusText.textContent = '连接中...';
+        els.wsStatusText.dataset.state = 'connecting';
+      } else if (wsConnectionState === 'error') {
+        els.wsStatusText.textContent = '连接异常 · 可切回直连';
+        els.wsStatusText.dataset.state = 'error';
+      } else {
+        els.wsStatusText.textContent = '已启用 · 待发消息连接';
+        els.wsStatusText.dataset.state = 'ready';
+      }
+    }
     if (els.keyDot) {
-      els.keyDot.classList.toggle('ready', hasKey);
+      els.keyDot.classList.toggle('ready', isReady);
     }
 
     if (els.statusText) {
       if (offlineState.active) {
         els.statusText.textContent = '离线只读查看';
       } else if (activeTurn && !activeTurn.settled) {
-        els.statusText.textContent = '正在回复...';
+        els.statusText.textContent = useWs ? '语音后端回复中...' : '正在回复...';
+      } else if (useWs) {
+        els.statusText.textContent = wsConnectionState === 'connected' ? '在线 · 本地语音后端' : '本地语音后端已启用';
       } else if (hasKey) {
         els.statusText.textContent = '在线';
       } else {
-        els.statusText.textContent = '请填写 API Key';
+        els.statusText.textContent = '请填写 API Key 或本地后端';
       }
     }
 
@@ -484,7 +592,7 @@ async function bootstrap() {
     }
 
     if (autoTogglePanel && els.keyPanel) {
-      const shouldOpen = !hasKey && !offlineState.active;
+      const shouldOpen = !isReady && !offlineState.active;
       els.keyPanel.classList.toggle('hidden', !shouldOpen);
       els.toggleKeyBtn?.setAttribute('aria-expanded', String(shouldOpen));
     }
@@ -621,7 +729,7 @@ async function bootstrap() {
 
     const partialText = typeof turn.replyText === 'string' ? turn.replyText : '';
 
-    if (reason === 'user_stop') {
+    if (reason === 'user_stop' || reason === 'vad_interrupt') {
       if (partialText.trim()) {
         const assistantMsg = {
           id: createId('msg'),
@@ -659,12 +767,13 @@ async function bootstrap() {
     const text = typeof rawText === 'string' ? rawText.trim() : '';
     if (!text) return;
 
+    const useWs = isWsModeActive();
     const apiKey = getApiKey();
-    if (!apiKey) {
+    if (!useWs && !apiKey) {
       els.keyPanel?.classList.remove('hidden');
       els.toggleKeyBtn?.setAttribute('aria-expanded', 'true');
       els.apiKeyInput?.focus();
-      chatView.showError('请先填写并保存 DeepSeek API Key。');
+      chatView.showError('请先填写并保存 DeepSeek API Key，或配置本地 Python 具身语音后端。');
       return;
     }
 
@@ -715,22 +824,44 @@ async function bootstrap() {
     syncHeaderAndKeyUI();
 
     try {
-      const result = await deepseekAdapter.streamTurn({
-        apiKey,
-        model: getModel(),
-        messages: bounded.messages,
-        runId,
-        sceneRevision,
-        sessionId: SESSION_ID,
-        turnId,
-        signal: abortController.signal,
-        onAction: (actionEvt) => {
-          playbackEngine.enqueueAction(actionEvt);
-        },
-        onChunk: (chunkEvt) => {
-          playbackEngine.enqueueTextDelta(chunkEvt);
-        }
-      });
+      const result = useWs
+        ? await wsBackend.streamTurn({
+            messages: bounded.messages,
+            userText: text,
+            sceneState: preTurnSnap,
+            confirmedMemories: prioritizedMemories,
+            model: getModel(),
+            runId,
+            sceneRevision,
+            sessionId: SESSION_ID,
+            turnId,
+            signal: abortController.signal,
+            onAction: (actionEvt) => {
+              playbackEngine.enqueueAction(actionEvt);
+            },
+            onChunk: (chunkEvt) => {
+              playbackEngine.enqueueTextDelta(chunkEvt);
+            },
+            onAudioChunk: (audioEvt) => {
+              playbackEngine.enqueueAudioChunk(audioEvt);
+            }
+          })
+        : await deepseekAdapter.streamTurn({
+            apiKey,
+            model: getModel(),
+            messages: bounded.messages,
+            runId,
+            sceneRevision,
+            sessionId: SESSION_ID,
+            turnId,
+            signal: abortController.signal,
+            onAction: (actionEvt) => {
+              playbackEngine.enqueueAction(actionEvt);
+            },
+            onChunk: (chunkEvt) => {
+              playbackEngine.enqueueTextDelta(chunkEvt);
+            }
+          });
 
       // Ignore any stale resolution after stopLocal, scene reset, archive import, or clearAll
       if (turnContext.settled || turnEpoch !== sessionEpoch || offlineState.active) {
@@ -795,7 +926,21 @@ async function bootstrap() {
       turnContext.settled = true;
       chatView.removeStreamingTurn(runId);
       chatView.restoreUnsentTextIfEmpty(text);
-      chatView.showError(result.error || '请求失败，请稍后重试。');
+      if (useWs && result.disconnected) {
+        const hasDirectKey = Boolean(getApiKey());
+        if (hasDirectKey) {
+          wsBackendEnabled = setWsBackendEnabled(false);
+          syncHeaderAndKeyUI();
+          chatView.showError('本地语音后端连接已断开，已自动切回「浏览器直连 DeepSeek」，可直接再次发送。');
+          showToast('语音后端断连，已自动切回浏览器直连', 3200);
+        } else {
+          els.keyPanel?.classList.remove('hidden');
+          els.toggleKeyBtn?.setAttribute('aria-expanded', 'true');
+          chatView.showError(result.error || '本地语音后端连接失败，请检查后端服务或填写 DeepSeek API Key 切回直连。');
+        }
+      } else {
+        chatView.showError(result.error || '请求失败，请稍后重试。');
+      }
     } catch (err) {
       if (turnContext.settled || turnEpoch !== sessionEpoch) return;
       kernel.finishTurn({ runId, sceneRevision });
@@ -923,8 +1068,27 @@ async function bootstrap() {
       }
       persistSessionSafe({ eventId: createId('pref_watch') }).catch(() => {});
     },
+    onToggleVad: async (enabled) => {
+      if (!enabled) {
+        vadDetector.stop();
+        stageView.setVadListening(false);
+        showToast('已关闭语音打断监听');
+        return;
+      }
+      const res = await vadDetector.start();
+      if (res.ok) {
+        stageView.setVadListening(true);
+        showToast('已开启语音打断监听：你开口说话小涛会立刻停下');
+      } else {
+        stageView.setVadListening(false);
+        showToast(res.error || '无法开启麦克风语音打断', 3200);
+      }
+    },
     onPoseRendered: () => {
       ambientAudio.playCue('pose');
+    },
+    onStageNotice: (msg) => {
+      if (msg) showToast(msg, 3400);
     },
     onSaveWeatherCity: async (city) => {
       weatherCity = setSavedWeatherCity(city);
@@ -1264,6 +1428,13 @@ async function bootstrap() {
 
       await memoryStore.clearAllData();
       clearApiKey();
+      clearSavedWsUrl();
+      wsBackendUrl = '';
+      wsBackendEnabled = false;
+      wsBackend.setUrl('');
+      wsBackend.disconnect('clear_all');
+      lipSync.stopAll();
+      vadDetector.stop();
       clearSavedWeatherCity();
       weatherCity = '';
       latestWeather = null;
@@ -1432,6 +1603,99 @@ async function bootstrap() {
     showToast('API Key 已清除');
   });
 
+  els.saveWsBtn?.addEventListener('click', () => {
+    const raw = els.wsUrlInput ? els.wsUrlInput.value.trim() : '';
+    if (!raw) {
+      clearSavedWsUrl();
+      wsBackendUrl = '';
+      wsBackendEnabled = false;
+      wsBackend.setUrl('');
+      wsBackend.disconnect('cleared');
+      showKeyNotice('已清空本地语音后端地址，当前走浏览器直连 DeepSeek。');
+      syncHeaderAndKeyUI();
+      showToast('已切换为浏览器直连模式');
+      return;
+    }
+    const normalized = normalizeWsUrl(raw);
+    if (!normalized) {
+      showKeyNotice('WS 地址格式不正确，请填写如 ws://127.0.0.1:8000/ws/chat');
+      return;
+    }
+    wsBackendUrl = setSavedWsUrl(normalized);
+    wsBackend.setUrl(wsBackendUrl);
+    wsBackendEnabled = setWsBackendEnabled(true);
+    if (els.wsUrlInput) els.wsUrlInput.value = wsBackendUrl;
+    showKeyNotice(`已保存本地语音后端：${wsBackendUrl}（仅保存地址，不含 API Key）。`);
+    syncHeaderAndKeyUI();
+    showToast('本地语音后端地址已保存并启用');
+  });
+
+  els.wsUrlInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      els.saveWsBtn?.click();
+    }
+  });
+
+  els.testWsBtn?.addEventListener('click', async () => {
+    const raw = (els.wsUrlInput?.value || wsBackendUrl || '').trim();
+    if (!raw) {
+      showKeyNotice('请先填写本地 Python 语音后端 WS 地址，例如 ws://127.0.0.1:8000/ws/chat');
+      els.wsUrlInput?.focus();
+      return;
+    }
+    if (els.testWsBtn) {
+      els.testWsBtn.disabled = true;
+      els.testWsBtn.textContent = '测试中...';
+    }
+    try {
+      const res = await wsBackend.checkHealth(raw);
+      if (res.ok) {
+        showKeyNotice(`本地语音后端连通正常（耗时 ${res.latencyMs ?? 0}ms）：${res.url}`);
+        showToast('本地语音后端连通正常');
+      } else {
+        showKeyNotice(res.error || '本地语音后端连通失败，请确认 Python 服务已启动。');
+        showToast('本地语音后端连通失败', 3000);
+      }
+    } finally {
+      if (els.testWsBtn) {
+        els.testWsBtn.disabled = false;
+        els.testWsBtn.textContent = '连通测试';
+      }
+    }
+  });
+
+  els.wsEnabledCheckbox?.addEventListener('change', () => {
+    const wantEnable = Boolean(els.wsEnabledCheckbox.checked);
+    if (wantEnable && !wsBackendUrl) {
+      els.wsEnabledCheckbox.checked = false;
+      showKeyNotice('请先填写并保存本地语音后端 WS 地址。');
+      return;
+    }
+    wsBackendEnabled = setWsBackendEnabled(wantEnable);
+    if (!wantEnable) {
+      wsBackend.disconnect('user_disabled');
+      showKeyNotice('已切回浏览器直连 DeepSeek 模式。');
+      showToast('已切回浏览器直连');
+    } else {
+      showKeyNotice(`已优先启用本地语音后端：${wsBackendUrl}`);
+      showToast('已启用本地语音后端');
+    }
+    syncHeaderAndKeyUI();
+  });
+
+  els.clearWsBtn?.addEventListener('click', () => {
+    clearSavedWsUrl();
+    wsBackendUrl = '';
+    wsBackendEnabled = false;
+    wsBackend.setUrl('');
+    wsBackend.disconnect('user_clear');
+    if (els.wsUrlInput) els.wsUrlInput.value = '';
+    showKeyNotice('已清除本地语音后端地址，当前走浏览器直连 DeepSeek。');
+    syncHeaderAndKeyUI();
+    showToast('已清除本地后端地址');
+  });
+
   els.voiceEntryBtn?.addEventListener('click', async () => {
     const snap = kernel.getSnapshot();
     const res = await realtimeVoice.connect({
@@ -1463,6 +1727,7 @@ async function bootstrap() {
     pose: initialCatchup?.poseHint || entryResult.state.pose,
     nightAmbience: entryResult.state.nightAmbience,
     rainAudioEnabled: false,
+    vadListening: false,
     draftWatchEnabled: entryResult.state.draftWatchEnabled,
     weatherCity,
     catchupCard: initialCatchup
@@ -1478,6 +1743,10 @@ async function bootstrap() {
 
   window.addEventListener('beforeunload', () => {
     ambientAudio.dispose();
+    lipSync.dispose();
+    vadDetector.dispose();
+    wsBackend.dispose();
+    stageView?.dispose?.();
   });
 
   if (!loadedSession || !Array.isArray(loadedSession.messages) || loadedSession.messages.length === 0) {

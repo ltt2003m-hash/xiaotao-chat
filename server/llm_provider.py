@@ -1,0 +1,455 @@
+"""Pluggable streaming LLM providers for Xiaotao V3 gateway.
+
+Supports:
+- `openai_compat` (default): DeepSeek API (`https://api.deepseek.com/chat/completions`),
+  local Ollama (`http://127.0.0.1:11434/v1/chat/completions`), or any OpenAI-compatible SSE endpoint.
+  Automatically sets `reasoning_effort: "none"` for `deepseek-flash` and `deepseek-v4-pro`.
+- `ollama`: Convenience preset for local Ollama OpenAI-compatible endpoint.
+- `mock`: Deterministic streaming mock with configurable delay and `[mood:towel]`/`[mood:soft]`/`[mood:idle]` outputs.
+
+All providers strictly respect `asyncio.CancelledError` for millisecond-level barge-in interruption.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEFAULT_OLLAMA_API_URL = "http://127.0.0.1:11434/v1/chat/completions"
+DEFAULT_MODEL = "deepseek-flash"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+
+REASONING_EFFORT_NONE_MODELS = frozenset({"deepseek-flash", "deepseek-v4-pro"})
+
+
+def load_env_file(env_path: Path | None = None) -> None:
+    """Load key=value pairs from `server/.env` without overwriting existing env vars."""
+    target = env_path or (Path(__file__).resolve().parent / ".env")
+    if not target.is_file():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+
+        load_dotenv(dotenv_path=target, override=False)
+        return
+    except ImportError:
+        pass
+
+    try:
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+class LLMProviderError(RuntimeError):
+    """Structured error raised by LLM providers."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        code: str = "model_error",
+        reason: str = "request_failed",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+        self.reason = reason
+
+
+def format_http_error(status: int, detail: str = "") -> str:
+    clean = detail.strip()
+    if status == 401:
+        return "服务端 LLM API Key 无效或已过期，请检查 .env 中的配置。"
+    if status == 402:
+        return "模型账户余额不足，请先充值或切换本地 Ollama。"
+    if status == 429:
+        return "请求过于频繁或触发限流，请稍等几秒再试。"
+    if status in (400, 404):
+        return f"接口返回错误 ({status})：{clean or '模型名称或参数不受支持。'}"
+    return f"模型请求失败 ({status})：{clean or '请稍后重试。'}"
+
+
+def _is_local_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        return host in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+    except Exception:
+        return False
+
+
+def _extract_sse_delta(raw_line: str) -> str | None:
+    line = raw_line.strip()
+    if not line or not line.startswith("data:"):
+        return None
+    data_str = line[5:].strip()
+    if not data_str or data_str == "[DONE]":
+        return None
+    try:
+        parsed = json.loads(data_str)
+        choices = parsed.get("choices")
+        if isinstance(choices, list) and choices:
+            delta = choices[0].get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                return content
+    except json.JSONDecodeError:
+        return None
+    return None
+
+
+class BaseLLMProvider(ABC):
+    name: str = "base"
+
+    @property
+    @abstractmethod
+    def default_model(self) -> str:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def is_configured(self) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+    ) -> AsyncIterator[str]:
+        raise NotImplementedError
+
+
+class OpenAICompatLLMProvider(BaseLLMProvider):
+    """OpenAI-compatible SSE streaming provider (DeepSeek API, local Ollama, vLLM, etc.)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_DEEPSEEK_API_URL,
+        api_key: str = "",
+        default_model: str = DEFAULT_MODEL,
+        timeout_sec: float = 45.0,
+        provider_name: str = "openai_compat",
+    ) -> None:
+        self.name = provider_name
+        self._base_url = base_url.strip() or DEFAULT_DEEPSEEK_API_URL
+        self._api_key = api_key.strip()
+        self._default_model = default_model.strip() or DEFAULT_MODEL
+        self._timeout_sec = max(5.0, float(timeout_sec))
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._api_key) or _is_local_url(self._base_url)
+
+    def _build_payload(self, messages: list[dict[str, str]], model: str | None) -> dict[str, Any]:
+        resolved_model = (model or "").strip() or self._default_model
+        payload: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": messages,
+            "stream": True,
+        }
+        if resolved_model in REASONING_EFFORT_NONE_MODELS:
+            payload["reasoning_effort"] = "none"
+        return payload
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+    ) -> AsyncIterator[str]:
+        if not self.is_configured:
+            raise LLMProviderError(
+                "服务端未配置 LLM API Key（请在 server/.env 中设置 XIAOTAO_LLM_API_KEY 或切换本地 Ollama / mock 模式）。",
+                status=401,
+                code="missing_api_key",
+                reason="missing_api_key",
+            )
+
+        payload = self._build_payload(messages, model)
+        headers = self._build_headers()
+
+        try:
+            import httpx  # type: ignore
+
+            async for delta in self._stream_via_httpx(httpx, payload, headers):
+                yield delta
+            return
+        except ImportError:
+            pass
+
+        async for delta in self._stream_via_urllib(payload, headers):
+            yield delta
+
+    async def _stream_via_httpx(
+        self,
+        httpx_mod: Any,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> AsyncIterator[str]:
+        timeout = httpx_mod.Timeout(self._timeout_sec, connect=10.0)
+        try:
+            async with httpx_mod.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", self._base_url, headers=headers, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        body_bytes = await resp.aread()
+                        detail = self._parse_error_detail(body_bytes)
+                        raise LLMProviderError(
+                            format_http_error(resp.status_code, detail),
+                            status=resp.status_code,
+                            code=f"http_{resp.status_code}",
+                            reason="http_error",
+                        )
+
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in content_type:
+                        data = json.loads((await resp.aread()).decode("utf-8", errors="replace"))
+                        content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+                        if content:
+                            yield content
+                        return
+
+                    async for line in resp.aiter_lines():
+                        delta = _extract_sse_delta(line)
+                        if delta:
+                            yield delta
+        except asyncio.CancelledError:
+            raise
+        except LLMProviderError:
+            raise
+        except Exception as exc:
+            raise LLMProviderError(
+                f"连接上游模型服务失败：{exc}",
+                code="network_error",
+                reason="network_error",
+            ) from exc
+
+    async def _stream_via_urllib(
+        self,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> AsyncIterator[str]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        stop_event = threading.Event()
+        response_holder: dict[str, Any] = {"resp": None}
+
+        def _worker() -> None:
+            req = urllib.request.Request(
+                self._base_url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=self._timeout_sec)
+                response_holder["resp"] = resp
+                with resp:
+                    content_type = (resp.headers.get("Content-Type") or "").lower()
+                    if "application/json" in content_type:
+                        raw_body = resp.read().decode("utf-8", errors="replace")
+                        data = json.loads(raw_body)
+                        content = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+                        if content and not stop_event.is_set():
+                            loop.call_soon_threadsafe(queue.put_nowait, ("chunk", content))
+                    else:
+                        while not stop_event.is_set():
+                            raw_line = resp.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace")
+                            delta = _extract_sse_delta(line)
+                            if delta and not stop_event.is_set():
+                                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", delta))
+                if not stop_event.is_set():
+                    loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+            except urllib.error.HTTPError as exc:
+                if stop_event.is_set():
+                    return
+                try:
+                    detail = self._parse_error_detail(exc.read())
+                except Exception:
+                    detail = str(exc.reason)
+                err = LLMProviderError(
+                    format_http_error(exc.code, detail),
+                    status=exc.code,
+                    code=f"http_{exc.code}",
+                    reason="http_error",
+                )
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", err))
+            except Exception as exc:
+                if stop_event.is_set():
+                    return
+                err = LLMProviderError(
+                    f"连接上游模型服务失败：{exc}",
+                    code="network_error",
+                    reason="network_error",
+                )
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", err))
+
+        thread = threading.Thread(target=_worker, name="xiaotao-llm-sse", daemon=True)
+        thread.start()
+
+        try:
+            while True:
+                kind, value = await queue.get()
+                if kind == "chunk":
+                    yield value
+                elif kind == "done":
+                    break
+                elif kind == "error":
+                    raise value
+        except asyncio.CancelledError:
+            stop_event.set()
+            resp = response_holder.get("resp")
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            raise
+        finally:
+            stop_event.set()
+
+    @staticmethod
+    def _parse_error_detail(body_bytes: bytes) -> str:
+        text = body_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            return ""
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    return str(err["message"])
+                if parsed.get("message"):
+                    return str(parsed["message"])
+        except json.JSONDecodeError:
+            pass
+        return text[:200]
+
+
+class MockLLMProvider(BaseLLMProvider):
+    """Deterministic streaming mock provider for offline demos and automated tests."""
+
+    name = "mock"
+
+    def __init__(self, *, chunk_delay_ms: float = 25.0, chunk_size: int = 4) -> None:
+        self._chunk_delay_sec = max(0.0, float(chunk_delay_ms) / 1000.0)
+        self._chunk_size = max(1, int(chunk_size))
+
+    @property
+    def default_model(self) -> str:
+        return "xiaotao-mock-v3"
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    def _pick_script(self, messages: list[dict[str, str]]) -> str:
+        last_user = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                last_user = str(msg.get("content") or "")
+                break
+
+        if any(k in last_user for k in ("难过", "委屈", "累", "受气", "想哭", "烦", "压力")):
+            return (
+                "[mood:soft] 好啦，别自己硬撑着了，先坐过来靠一会儿。"
+                "今天受的委屈慢慢说给本尊听，我一直都在。"
+            )
+        if any(k in last_user for k in ("慢一点", "长回复", "测试中断", "interrupt")):
+            return (
+                "[mood:towel] 站着别动，先把头发擦干了再说话。"
+                "雨这么大也不知道早点打伞，锅里的姜汤已经给你温好了，"
+                "喝完这一碗暖暖身子，剩下的事交给我就行。"
+            )
+        return (
+            "[mood:towel] 怎么淋成这样才回来？先把这条烘热的干毛巾盖头上擦擦！"
+            "厨房里温着排骨姜汤，换好拖鞋就过来喝。"
+        )
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+    ) -> AsyncIterator[str]:
+        script = self._pick_script(messages)
+        for i in range(0, len(script), self._chunk_size):
+            if self._chunk_delay_sec > 0:
+                await asyncio.sleep(self._chunk_delay_sec)
+            yield script[i : i + self._chunk_size]
+
+
+def create_llm_provider_from_env() -> BaseLLMProvider:
+    """Instantiate LLM provider according to environment variables."""
+    load_env_file()
+    provider_name = os.getenv("XIAOTAO_LLM_PROVIDER", "openai_compat").strip().lower()
+
+    if provider_name == "mock":
+        delay_ms = float(os.getenv("XIAOTAO_MOCK_DELAY_MS", "25"))
+        chunk_size = int(os.getenv("XIAOTAO_MOCK_CHUNK_SIZE", "4"))
+        return MockLLMProvider(chunk_delay_ms=delay_ms, chunk_size=chunk_size)
+
+    if provider_name == "ollama":
+        base_url = os.getenv("XIAOTAO_LLM_BASE_URL", DEFAULT_OLLAMA_API_URL)
+        model = os.getenv("XIAOTAO_LLM_MODEL", DEFAULT_OLLAMA_MODEL)
+        api_key = os.getenv("XIAOTAO_LLM_API_KEY", "")
+        timeout = float(os.getenv("XIAOTAO_LLM_TIMEOUT_SEC", "60"))
+        return OpenAICompatLLMProvider(
+            base_url=base_url,
+            api_key=api_key,
+            default_model=model,
+            timeout_sec=timeout,
+            provider_name="ollama",
+        )
+
+    base_url = os.getenv("XIAOTAO_LLM_BASE_URL", DEFAULT_DEEPSEEK_API_URL)
+    api_key = os.getenv("XIAOTAO_LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
+    model = os.getenv("XIAOTAO_LLM_MODEL", DEFAULT_MODEL)
+    timeout = float(os.getenv("XIAOTAO_LLM_TIMEOUT_SEC", "45"))
+    return OpenAICompatLLMProvider(
+        base_url=base_url,
+        api_key=api_key,
+        default_model=model,
+        timeout_sec=timeout,
+        provider_name="openai_compat",
+    )

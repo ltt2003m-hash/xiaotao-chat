@@ -1550,3 +1550,401 @@ textarea {
     display: none;
   }
 }
+
+/* ==========================================================================
+   V3 Embodied Stage, 2.5D Audio Reactivity, 3D VRM Canvas, WS Panel & Desktop 2-Column
+   ========================================================================== */
+
+.workspace-grid {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* WS Backend Optional Config Block in Key Panel */
+.ws-backend-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.ws-backend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ws-backend-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ws-status-badge {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.ws-status-badge[data-state="connected"] {
+  background: rgba(46, 125, 82, 0.14);
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.ws-status-badge[data-state="ready"] {
+  background: var(--stage-badge-bg);
+  color: var(--stage-badge-text);
+}
+
+.ws-status-badge[data-state="error"] {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.ws-row .ws-input {
+  font-size: 14px;
+}
+
+.ws-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ws-enable-row {
+  margin-top: 0;
+  flex: 1;
+  min-width: 190px;
+}
+
+/* Stage Mode Switch (Q版2.5D / 3D具身) */
+.stage-top {
+  flex-wrap: wrap;
+}
+
+.stage-toggles {
+  flex-wrap: wrap;
+}
+
+.stage-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.mode-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.mode-btn.active {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+/* VAD Listening Pulse */
+.pill-toggle.is-vad-active {
+  background: rgba(46, 125, 82, 0.14);
+  border-color: var(--ok);
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.pill-toggle.is-vad-active .pill-dot {
+  opacity: 1;
+  animation: vadPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes vadPulse {
+  0%, 100% { transform: scale(1); opacity: 0.9; }
+  50% { transform: scale(1.45); opacity: 0.45; }
+}
+
+/* 2.5D Chibi Audio Reactivity */
+.stage-avatar-host {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.chibi25d-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chibi25d-portrait {
+  --audio-level: 0;
+  position: relative;
+}
+
+.chibi25d-figure {
+  width: 100%;
+  height: 100%;
+  display: block;
+  will-change: transform;
+  transform-origin: center bottom;
+}
+
+.chibi25d-aura {
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: calc(var(--audio-level, 0) * 0.85);
+  box-shadow: inset 0 0 14px var(--stage-glow), 0 0 16px var(--stage-glow);
+  transition: opacity 0.08s linear;
+}
+
+.chibi25d-portrait.is-speaking {
+  border-color: var(--warn);
+  box-shadow: 0 0 0 calc(2px + var(--audio-level, 0) * 4px) var(--stage-glow);
+}
+
+.chibi25d-voice-ring {
+  position: absolute;
+  left: 50%;
+  bottom: 3px;
+  width: 24px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--warn);
+  transform: translateX(-50%) scaleX(var(--voice-scale, 0.15));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.chibi25d-voice-ring.active {
+  opacity: 0.92;
+}
+
+/* 3D VRM Stage Mode (Mobile 220px-260px, Desktop full column) */
+.stage-card {
+  position: relative;
+}
+
+.stage-card.is-dragover {
+  border-color: var(--warn);
+  box-shadow: 0 0 0 3px var(--stage-glow);
+}
+
+.stage-card[data-avatar-mode="vrm"] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 8px;
+}
+
+.stage-card[data-avatar-mode="vrm"] .stage-avatar-host {
+  width: 100%;
+  height: 224px;
+  max-height: 260px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, var(--stage-glow), var(--surface-soft) 72%);
+  border: 1px solid var(--border);
+}
+
+.vrm-canvas-wrap {
+  width: 100%;
+  height: 100%;
+  position: relative;
+}
+
+.vrm-canvas {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+}
+
+.stage-vrm-overlay {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.stage-vrm-status {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(20, 18, 15, 0.52);
+  color: #f7f3eb;
+  font-size: 10px;
+  backdrop-filter: blur(6px);
+  max-width: 55%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-vrm-actions {
+  pointer-events: auto;
+}
+
+.vrm-load-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(20, 18, 15, 0.62);
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: background-color 0.16s ease;
+}
+
+.vrm-load-btn:hover {
+  background: rgba(20, 18, 15, 0.82);
+}
+
+.stage-vrm-loading {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  height: 224px;
+  border-radius: 10px;
+  background: rgba(20, 18, 15, 0.48);
+  color: #f7f3eb;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12px;
+  backdrop-filter: blur(4px);
+  z-index: 4;
+}
+
+.vrm-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: #ffffff;
+  animation: vrmSpin 0.85s linear infinite;
+}
+
+@keyframes vrmSpin {
+  to { transform: rotate(360deg); }
+}
+
+/* ==========================================================================
+   Desktop Widescreen >= 960px — AIRI-inspired 2-Column Immersive Layout
+   Left: Embodied Stage (2.5D showcase / 3D VRM full canvas + catchup note)
+   Right: Conversation & Composer
+   ========================================================================== */
+
+@media (min-width: 960px) {
+  .app {
+    max-width: 1220px;
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+  }
+
+  .workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(360px, 420px) minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  .stage-shell {
+    border-bottom: none;
+    border-right: 1px solid var(--border);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+
+  .stage-top {
+    margin-bottom: 0;
+  }
+
+  .stage-card {
+    flex: 1 1 auto;
+    min-height: 280px;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 16px;
+  }
+
+  .stage-card[data-avatar-mode="chibi25d"] .stage-portrait-slot {
+    width: 176px;
+    height: 176px;
+    border-radius: 24px;
+  }
+
+  .stage-card[data-avatar-mode="chibi25d"] .stage-info {
+    width: 100%;
+    text-align: center;
+    flex: 0 0 auto;
+  }
+
+  .stage-card[data-avatar-mode="chibi25d"] .stage-pose-row {
+    justify-content: center;
+  }
+
+  .stage-card[data-avatar-mode="chibi25d"] .stage-pose-dots {
+    margin-left: 0;
+  }
+
+  .stage-card[data-avatar-mode="chibi25d"] .stage-caption {
+    white-space: normal;
+  }
+
+  .stage-card[data-avatar-mode="vrm"] {
+    padding: 10px;
+    justify-content: space-between;
+  }
+
+  .stage-card[data-avatar-mode="vrm"] .stage-avatar-host {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 360px;
+    max-height: none;
+  }
+
+  .stage-card[data-avatar-mode="vrm"] .stage-info {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .stage-card[data-avatar-mode="vrm"] .stage-vrm-loading {
+    height: auto;
+    bottom: 66px;
+  }
+}
+

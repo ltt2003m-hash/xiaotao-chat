@@ -1,0 +1,11 @@
+# Python caches & local secrets
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+server/.env
+
+# Local private planning docs
+docs/
+.DS_Store
