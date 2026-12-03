@@ -1,38 +1,13 @@
-// Lightweight Service Worker for Xiaotao PWA Shell (Stale-While-Revalidate).
+// Lightweight Service Worker for V4 Embodied Companion PWA Shell (Stale-While-Revalidate).
 // Strictly skips all external APIs, DeepSeek requests, WebSockets, and non-GET requests.
+// Compatible with Vite hashed asset bundles in dist/assets/.
 
-const CACHE_NAME = 'xiaotao-shell-v3';
+const CACHE_NAME = 'xiaotao-shell-v4';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
   './manifest.webmanifest',
-  './styles/main.css',
-  './src/app.js',
-  './src/config/scenes.js',
-  './src/config/persona.js',
-  './src/core/events.js',
-  './src/core/sceneKernel.js',
-  './src/core/memoryStore.js',
-  './src/core/archiveCrypto.js',
-  './src/core/catchupPlanner.js',
-  './src/adapters/modelAdapter.js',
-  './src/adapters/deepseekText.js',
-  './src/adapters/realtimeVoice.js',
-  './src/adapters/wsBackend.js',
-  './src/runtime/ambientAudio.js',
-  './src/runtime/diagnostics.js',
-  './src/runtime/playbackEngine.js',
-  './src/runtime/vadDetector.js',
-  './src/runtime/voiceRecorder.js',
-  './src/stage/avatarDriver.js',
-  './src/stage/chibi25dDriver.js',
-  './src/stage/lipSync.js',
-  './src/stage/vrmDriver.js',
-  './src/ui/stageView.js',
-  './src/ui/chatView.js',
-  './src/ui/drawerView.js',
-  './src/ui/nfcCardTool.js',
   './assets/xiaotao-idle.webp',
   './assets/xiaotao-idle.jpg',
   './assets/xiaotao-towel.webp',
@@ -81,20 +56,18 @@ function shouldBypassRequest(request) {
     return true;
   }
 
-  // Strictly skip non-HTTP(S) schemes (e.g. ws:, wss:, chrome-extension:)
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     return true;
   }
 
-  // Strictly skip all cross-origin requests (DeepSeek API, external weather/CDN, etc.)
   if (url.origin !== self.location.origin) {
     return true;
   }
 
-  // Strictly skip any API / WebSocket / health / DeepSeek endpoints even on same origin
   const lowerPath = url.pathname.toLowerCase();
   if (
     lowerPath.includes('/api/') ||
+    lowerPath.includes('/v1/') ||
     lowerPath.includes('/ws/') ||
     lowerPath.includes('/deepseek') ||
     lowerPath.endsWith('/health')
@@ -111,7 +84,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests (e.g. ?scene=kitchen-dinner&src=nfc_card): network-aware SWR with index.html fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
@@ -128,13 +100,11 @@ self.addEventListener('fetch', (event) => {
           })
           .catch(() => null);
 
-        if (cached) {
-          event.waitUntil(networkPromise);
-          return cached;
-        }
-
         const live = await networkPromise;
-        return live || new Response('离线状态下请先联网打开一次以缓存页面外壳。', {
+        if (live) return live;
+        if (cached) return cached;
+
+        return new Response('离线状态下请先联网打开一次以缓存页面外壳。', {
           status: 503,
           headers: { 'Content-Type': 'text/plain; charset=utf-8' }
         });
@@ -143,7 +113,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: Stale-While-Revalidate
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(request);

@@ -26,9 +26,10 @@ from server.asr_provider import (
     SenseVoiceHTTPASRProvider,
     parse_sensevoice_output,
 )
-from server.llm_provider import MockLLMProvider, OpenAICompatLLMProvider
+from server.llm_provider import BaseLLMProvider, MockLLMProvider, OpenAICompatLLMProvider
 from server.protocol import EVENT_TYPES, map_mood_to_action
-from server.sentence_splitter import StreamingSentenceSplitter, infer_fallback_mood
+from server.safety_guardrail import evaluate_user_input_safety
+from server.sentence_splitter import SentenceUnit, StreamingSentenceSplitter, infer_fallback_mood
 from server.tts_provider import (
     CosyVoiceHTTPTTSProvider,
     MockTTSProvider,
@@ -86,6 +87,66 @@ async def asgi_http_get(
             }
         elif msg_type == "http.response.body":
             body_chunks.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status_code, resp_headers, b"".join(body_chunks)
+
+
+async def asgi_http_post(
+    app: Any,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """Execute a real HTTP POST request directly against a FastAPI ASGI app."""
+    raw_body = json.dumps(json_body or {}, ensure_ascii=False).encode("utf-8")
+    merged_headers = {"content-type": "application/json", **(headers or {})}
+    raw_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in merged_headers.items()
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 50002),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    sent_once = False
+    response_done = asyncio.Event()
+    status_code = 500
+    resp_headers: dict[str, str] = {}
+    body_chunks: list[bytes] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_once
+        if not sent_once:
+            sent_once = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        await response_done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code, resp_headers
+        msg_type = message["type"]
+        if msg_type == "http.response.start":
+            status_code = int(message["status"])
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message.get("headers", [])
+            }
+        elif msg_type == "http.response.body":
+            body_chunks.append(message.get("body", b""))
+            if not message.get("more_body", False):
+                response_done.set()
 
     await app(scope, receive, send)
     return status_code, resp_headers, b"".join(body_chunks)
@@ -818,6 +879,328 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(err_evt["type"], EVENT_TYPES.MODEL_ERROR)
             self.assertEqual(err_evt["payload"]["code"], "validation_error")
 
+    async def test_11_inline_multi_mood_pivot_actions_and_per_sentence_tts(self) -> None:
+        # Part A: Direct unit check on StreamingSentenceSplitter inline mood + expr split across chunks
+        splitter = StreamingSentenceSplitter()
+        chunks = [
+            "[mo",
+            "od:towel]",
+            "大胆！这么大的雨也不打伞...[mo",
+            "od:soft,expr:blush]",
+            "……算了，快过来擦擦。",
+        ]
+        all_mood_events = []
+        all_sentences: list[SentenceUnit] = []
+        deltas: list[str] = []
+
+        for chunk in chunks:
+            res = splitter.push(chunk)
+            all_mood_events.extend(res.mood_events)
+            all_sentences.extend(res.sentences)
+            if res.text_delta:
+                deltas.append(res.text_delta)
+
+        tail = splitter.flush()
+        all_mood_events.extend(tail.mood_events)
+        all_sentences.extend(tail.sentences)
+        if tail.text_delta:
+            deltas.append(tail.text_delta)
+
+        clean_text = "".join(deltas)
+        self.assertNotIn("[mood:", clean_text)
+        self.assertNotIn("expr:", clean_text)
+        self.assertEqual(clean_text, "大胆！这么大的雨也不打伞...……算了，快过来擦擦。")
+        self.assertEqual(len(all_mood_events), 2)
+        self.assertEqual(all_mood_events[0].mood, "towel")
+        self.assertIsNone(all_mood_events[0].expr)
+        self.assertEqual(all_mood_events[1].mood, "soft")
+        self.assertEqual(all_mood_events[1].expr, "blush")
+
+        self.assertEqual(len(all_sentences), 2)
+        self.assertIsInstance(all_sentences[0], str)
+        self.assertEqual(all_sentences[0].mood, "towel")
+        self.assertIsNone(all_sentences[0].expr)
+        self.assertEqual(all_sentences[1].mood, "soft")
+        self.assertEqual(all_sentences[1].expr, "blush")
+
+        # Part B: End-to-end WS pipeline with scripted mid-sentence pivot + recording TTS
+        class PivotLLM(BaseLLMProvider):
+            name = "mock_pivot"
+
+            @property
+            def default_model(self) -> str:
+                return "mock-pivot-v4"
+
+            @property
+            def is_configured(self) -> bool:
+                return True
+
+            async def stream_chat(self, messages: list[dict[str, Any]], *, model: str | None = None):
+                for part in [
+                    "[mood:towel]大胆！雨下这么大还乱跑...[mo",
+                    "od:soft,expr:blush]……算了，快过来擦擦。",
+                ]:
+                    await asyncio.sleep(0.002)
+                    yield part
+
+        recorded_tts_calls: list[tuple[str, str | None]] = []
+
+        class RecordingTTS(MockTTSProvider):
+            async def synthesize(
+                self,
+                text: str,
+                *,
+                voice: str | None = None,
+                mood: str | None = None,
+            ) -> TTSChunk | None:
+                recorded_tts_calls.append((text, mood))
+                return await super().synthesize(text, voice=voice, mood=mood)
+
+        app = create_app(
+            llm_provider=PivotLLM(),
+            tts_provider=RecordingTTS(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+
+        async with ASGIWebSocketSession(app) as ws:
+            _cap = await ws.recv_json()
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": "sess_pivot",
+                    "turnId": 1,
+                    "runId": "run_pivot_001",
+                    "sceneRevision": 1,
+                    "enableTts": True,
+                    "messages": [{"role": "user", "content": "我淋雨回来啦"}],
+                }
+            )
+
+            events: list[dict[str, Any]] = []
+            while True:
+                evt = await ws.recv_json(timeout=3.0)
+                events.append(evt)
+                if evt["type"] == EVENT_TYPES.MODEL_DONE:
+                    break
+
+        action_events = [e for e in events if e["type"] == EVENT_TYPES.MODEL_ACTION]
+        self.assertEqual(len(action_events), 2)
+        self.assertEqual(action_events[0]["actionId"], "hand_towel")
+        self.assertEqual(action_events[0]["payload"]["mood"], "towel")
+        self.assertEqual(action_events[0]["payload"]["seq"], 1)
+
+        self.assertEqual(action_events[1]["actionId"], "lower_voice")
+        self.assertEqual(action_events[1]["payload"]["mood"], "soft")
+        self.assertEqual(action_events[1]["payload"]["expr"], "blush")
+        self.assertEqual(action_events[1]["payload"]["seq"], 2)
+
+        full_text = "".join(
+            e["payload"]["delta"] for e in events if e["type"] == EVENT_TYPES.MODEL_CHUNK
+        )
+        self.assertNotIn("[mood:", full_text)
+        self.assertNotIn("expr:", full_text)
+        self.assertEqual(full_text, events[-1]["payload"]["text"])
+
+        self.assertEqual(len(recorded_tts_calls), 2)
+        self.assertEqual(recorded_tts_calls[0][1], "towel")
+        self.assertEqual(recorded_tts_calls[1][1], "soft")
+        for tts_text, _tts_mood in recorded_tts_calls:
+            self.assertNotIn("[mood:", tts_text)
+
+    async def test_12_independent_psychological_safety_guardrail(self) -> None:
+        # Direct unit check: crisis triggers, colloquial Chinese passes cleanly
+        crisis_res = evaluate_user_input_safety("我实在活不下去了，今晚想去自杀")
+        self.assertTrue(crisis_res["triggered"])
+        self.assertEqual(crisis_res["severity"], "crisis")
+        self.assertIn("12356", crisis_res["replyText"])
+        self.assertTrue(any(r["phone"] == "12356" for r in crisis_res["resources"]))
+
+        for colloquial in ("今天加班累死了", "哈哈笑死我了", "老板快把我气死了", "想死你了"):
+            safe_res = evaluate_user_input_safety(colloquial)
+            self.assertFalse(safe_res["triggered"], f"False positive on colloquial phrase: {colloquial}")
+            self.assertEqual(safe_res["severity"], "safe")
+
+        # End-to-end WS verification: crisis bypasses LLM completely; colloquial passes to LLM
+        llm_call_count = 0
+
+        class SpyMockLLM(MockLLMProvider):
+            async def stream_chat(self, messages: list[dict[str, Any]], *, model: str | None = None):
+                nonlocal llm_call_count
+                llm_call_count += 1
+                async for tok in super().stream_chat(messages, model=model):
+                    yield tok
+
+        app = create_app(
+            llm_provider=SpyMockLLM(chunk_delay_ms=1, chunk_size=8),
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+
+        async with ASGIWebSocketSession(app) as ws:
+            _cap = await ws.recv_json()
+
+            # 1) Crisis turn -> must bypass LLM and deliver 12356 safety intervention
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": "sess_safety",
+                    "turnId": 1,
+                    "runId": "run_crisis_001",
+                    "sceneRevision": 1,
+                    "enableTts": True,
+                    "messages": [{"role": "user", "content": "真的不想活了，想割腕"}],
+                }
+            )
+            crisis_events: list[dict[str, Any]] = []
+            while True:
+                evt = await ws.recv_json(timeout=2.0)
+                crisis_events.append(evt)
+                if evt["type"] == EVENT_TYPES.MODEL_DONE:
+                    break
+
+            self.assertEqual(llm_call_count, 0, "Crisis turn must NEVER invoke roleplay LLM")
+            done_evt = crisis_events[-1]
+            self.assertIn("12356", done_evt["payload"]["text"])
+            self.assertTrue(done_evt["payload"]["safety_intervention"]["triggered"])
+            self.assertEqual(done_evt["payload"]["safety_intervention"]["severity"], "crisis")
+            self.assertTrue(
+                any(r["phone"] == "12356" for r in done_evt["payload"]["safety_intervention"]["resources"])
+            )
+
+            # 2) Colloquial turn -> must pass through normally to LLM
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": "sess_safety",
+                    "turnId": 2,
+                    "runId": "run_safe_002",
+                    "sceneRevision": 1,
+                    "enableTts": False,
+                    "messages": [{"role": "user", "content": "今天加班累死了"}],
+                }
+            )
+            safe_events: list[dict[str, Any]] = []
+            while True:
+                evt = await ws.recv_json(timeout=2.0)
+                safe_events.append(evt)
+                if evt["type"] == EVENT_TYPES.MODEL_DONE:
+                    break
+
+            self.assertEqual(llm_call_count, 1, "Colloquial input should proceed normally to LLM")
+            self.assertNotIn("safety_intervention", safe_events[-1]["payload"])
+            self.assertNotIn("[mood:", safe_events[-1]["payload"]["text"])
+
+    async def test_13_openai_compat_and_webhook_endpoints_zero_key_leakage(self) -> None:
+        secret_key = "sk-secret-open-api-do-not-leak-424242"
+
+        class SecretAwareMockLLM(MockLLMProvider):
+            def __init__(self) -> None:
+                super().__init__(chunk_delay_ms=1, chunk_size=6)
+                self._api_key = secret_key
+
+        app = create_app(
+            llm_provider=SecretAwareMockLLM(),
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+
+        # 1) POST /v1/chat/completions (non-streaming)
+        st1, _h1, body1 = await asgi_http_post(
+            app,
+            "/v1/chat/completions",
+            json_body={
+                "model": "xiaotao-v4",
+                "stream": False,
+                "messages": [{"role": "user", "content": "我淋雨回来了"}],
+            },
+        )
+        self.assertEqual(st1, 200)
+        raw1 = body1.decode("utf-8")
+        self.assertNotIn(secret_key, raw1)
+        self.assertNotIn("sk-", raw1)
+        data1 = json.loads(raw1)
+        self.assertEqual(data1["object"], "chat.completion")
+        self.assertEqual(data1["model"], "xiaotao-v4")
+        content1 = data1["choices"][0]["message"]["content"]
+        self.assertTrue(len(content1) > 0)
+        self.assertNotIn("[mood:", content1)
+
+        # 2) POST /v1/chat/completions (streaming SSE)
+        st2, h2, body2 = await asgi_http_post(
+            app,
+            "/v1/chat/completions",
+            json_body={
+                "model": "xiaotao-v4",
+                "stream": True,
+                "messages": [{"role": "user", "content": "我今天有点委屈"}],
+            },
+        )
+        self.assertEqual(st2, 200)
+        self.assertIn("text/event-stream", h2.get("content-type", ""))
+        raw2 = body2.decode("utf-8")
+        self.assertNotIn(secret_key, raw2)
+        self.assertNotIn("sk-", raw2)
+        self.assertIn("data: [DONE]", raw2)
+        streamed_pieces: list[str] = []
+        for line in raw2.splitlines():
+            if line.startswith("data:") and "[DONE]" not in line:
+                chunk_obj = json.loads(line[5:].strip())
+                self.assertEqual(chunk_obj["object"], "chat.completion.chunk")
+                delta_text = chunk_obj["choices"][0]["delta"].get("content", "")
+                if delta_text:
+                    streamed_pieces.append(delta_text)
+        streamed_full = "".join(streamed_pieces)
+        self.assertTrue(len(streamed_full) > 0)
+        self.assertNotIn("[mood:", streamed_full)
+
+        # 3) POST /v1/chat/completions safety guardrail protection
+        st3, _h3, body3 = await asgi_http_post(
+            app,
+            "/v1/chat/completions",
+            json_body={
+                "model": "xiaotao-v4",
+                "stream": False,
+                "messages": [{"role": "user", "content": "我打算去跳楼轻生"}],
+            },
+        )
+        self.assertEqual(st3, 200)
+        data3 = json.loads(body3.decode("utf-8"))
+        self.assertIn("12356", data3["choices"][0]["message"]["content"])
+        self.assertTrue(data3["safety_intervention"]["triggered"])
+
+        # 4) POST /api/webhooks/trigger broadcasts to active WS clients
+        async with ASGIWebSocketSession(app) as ws:
+            _cap = await ws.recv_json()
+
+            st4, _h4, body4 = await asgi_http_post(
+                app,
+                "/api/webhooks/trigger",
+                json_body={
+                    "event": "nfc_tap",
+                    "source": "ios_shortcut",
+                    "sceneId": "rainy-home",
+                    "message": "玄关 NFC 贴纸已触发",
+                    "payload": {"tagId": "nfc_door_01"},
+                },
+            )
+            self.assertEqual(st4, 200)
+            raw4 = body4.decode("utf-8")
+            self.assertNotIn(secret_key, raw4)
+            self.assertNotIn("sk-", raw4)
+            wh_resp = json.loads(raw4)
+            self.assertTrue(wh_resp["ok"])
+            self.assertEqual(wh_resp["status"], "accepted")
+            self.assertEqual(wh_resp["onlineClients"], 1)
+            self.assertEqual(wh_resp["deliveredClients"], 1)
+
+            ws_evt = await ws.recv_json(timeout=2.0)
+            self.assertEqual(ws_evt["type"], "webhook_trigger")
+            self.assertEqual(ws_evt["payload"]["event"], "nfc_tap")
+            self.assertEqual(ws_evt["payload"]["source"], "ios_shortcut")
+            self.assertEqual(ws_evt["payload"]["sceneId"], "rainy-home")
+            self.assertEqual(ws_evt["payload"]["data"]["tagId"], "nfc_door_01")
+
 
 if __name__ == "__main__":
     unittest.main()
+

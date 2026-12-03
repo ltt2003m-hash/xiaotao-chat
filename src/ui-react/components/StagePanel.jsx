@@ -1,0 +1,487 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Box,
+  ChevronDown,
+  ChevronUp,
+  CloudRain,
+  Maximize2,
+  Minimize2,
+  Moon,
+  MoonStar,
+  Phone,
+  PhoneOff,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Sun,
+  Upload,
+  Users
+} from 'lucide-react';
+import { AVATAR_MODES } from '../../stage/avatarDriver.js';
+import { resolveCharacterActivity } from '../../core/characterStore.js';
+import { cn } from '../lib/cn.js';
+
+const MODE_OPTIONS = [
+  { id: AVATAR_MODES.LIVE_PHOTO, label: '单图动态' },
+  { id: AVATAR_MODES.CHIBI_25D, label: '2.5D' },
+  { id: AVATAR_MODES.VRM_3D, label: '3D VRM' }
+];
+
+const POSE_CAPTION = {
+  idle: '自然守候',
+  towel: '关切照料',
+  soft: '轻声柔哄'
+};
+
+const EXPR_CAPTION = {
+  neutral: '平静',
+  proud: '小得意',
+  blush: '微红耳根',
+  gentle: '温柔',
+  listen: '专注倾听'
+};
+
+export function StagePanel({
+  stageMountRef,
+  character,
+  avatarMode,
+  avatarStatus,
+  currentPose,
+  currentExpr,
+  isStreaming,
+  isFullscreenCall,
+  isPetMode,
+  nightTheme,
+  rainEnabled,
+  callState,
+  liveSubtitle,
+  dreamRunning,
+  onSelectAvatarMode,
+  onToggleFullscreenCall,
+  onToggleNightTheme,
+  onToggleRain,
+  onToggleHandsFreeCall,
+  onStopPlayback,
+  onOpenCharacterStudio,
+  onTriggerDream,
+  onQuickUploadPhoto,
+  onQuickUploadVrm,
+  onResetVrmCamera
+}) {
+  const [mobileExpanded, setMobileExpanded] = useState(true);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef(null);
+  const activity = resolveCharacterActivity(character);
+
+  useEffect(() => {
+    if (!isFullscreenCall) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onToggleFullscreenCall(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreenCall, onToggleFullscreenCall]);
+
+  const handleFileDrop = (e) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.vrm')) {
+      onQuickUploadVrm?.(file);
+    } else if (file.type.startsWith('image/')) {
+      onQuickUploadPhoto?.(file);
+    }
+  };
+
+  const handleFilePick = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.vrm')) {
+      onQuickUploadVrm?.(file);
+    } else if (file.type.startsWith('image/')) {
+      onQuickUploadPhoto?.(file);
+    }
+  };
+
+  const isCallActive = callState && callState !== 'idle';
+
+  // Transparent Electron Desktop Pet layout (?mode=pet)
+  if (isPetMode) {
+    return (
+      <div className="relative h-screen w-screen overflow-hidden select-none">
+        <div
+          ref={stageMountRef}
+          className="stage-canvas-host pet-drag-region h-full w-full"
+        />
+        <div className="pet-no-drag fixed bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md px-3 py-1.5 shadow-[var(--shadow-float)]">
+          <span className="text-[12px] font-medium text-[var(--text-ink)]">
+            {character?.name}
+          </span>
+          <button
+            type="button"
+            onClick={onToggleHandsFreeCall}
+            className={cn(
+              'tx-surface inline-flex h-7 w-7 items-center justify-center rounded-full cursor-pointer',
+              isCallActive
+                ? 'bg-[var(--danger-main)] text-white'
+                : 'bg-[var(--accent-main)] text-white'
+            )}
+            aria-label={isCallActive ? '挂断语音通话' : '开启免提语音通话'}
+          >
+            {isCallActive ? <PhoneOff className="h-3.5 w-3.5" /> : <Phone className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label="角色具身舞台"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={handleFileDrop}
+      className={cn(
+        'relative flex flex-col shrink-0 overflow-hidden',
+        isFullscreenCall
+          ? 'fixed inset-0 z-50 bg-[var(--bg-stage)]'
+          : 'lg:h-full lg:w-[44%] lg:min-w-[390px] lg:max-w-[520px] lg:p-4 lg:pr-2'
+      )}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*,.vrm"
+        className="hidden"
+        onChange={handleFilePick}
+      />
+
+      {/* Gallery Stage Frame */}
+      <div
+        className={cn(
+          'relative flex flex-col overflow-hidden bg-[var(--bg-stage)] border-[var(--border-hairline)]',
+          isFullscreenCall
+            ? 'h-full w-full rounded-none border-0 bg-[#121316]'
+            : cn(
+                'lg:h-full lg:rounded-[24px] lg:border lg:shadow-[var(--shadow-stage)]',
+                'border-b lg:border-b',
+                mobileExpanded ? 'h-[236px] sm:h-[280px] lg:h-full' : 'h-[56px] lg:h-full'
+              ),
+          isDragOver && 'ring-2 ring-[var(--accent-main)]'
+        )}
+      >
+        {/* Top floating controls bar */}
+        <div
+          className={cn(
+            'absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none',
+            !mobileExpanded && !isFullscreenCall && 'top-2.5'
+          )}
+        >
+          {/* Left: Character pill switcher */}
+          <button
+            type="button"
+            onClick={onOpenCharacterStudio}
+            className="pointer-events-auto tx-surface inline-flex items-center gap-2 h-9 pl-2.5 pr-3 rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer max-w-[56%]"
+            title="切换或定制角色"
+          >
+            <span className="h-2 w-2 rounded-full bg-[var(--accent-main)] shrink-0" />
+            <span className="truncate text-[13px] font-semibold text-[var(--text-ink)]">
+              {character?.name || '小涛'}
+            </span>
+            <Users className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+          </button>
+
+          {/* Right: Mode switcher + compact actions */}
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {(mobileExpanded || isFullscreenCall) && (
+              <div
+                role="tablist"
+                aria-label="化身呈现模式"
+                className="hidden sm:flex items-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] p-0.5 shadow-[var(--shadow-card)]"
+              >
+                {MODE_OPTIONS.map((opt) => {
+                  const active = avatarMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => onSelectAvatarMode(opt.id)}
+                      className={cn(
+                        'tx-surface h-7 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer',
+                        active
+                          ? 'bg-[var(--text-ink)] text-[var(--bg-surface)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Quick single-photo / VRM upload */}
+            {(mobileExpanded || isFullscreenCall) && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="上传 1 张照片秒变动态化身，或导入 .vrm 模型"
+                aria-label="上传照片或 VRM 模型"
+                className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+            )}
+
+            {avatarMode === AVATAR_MODES.VRM_3D && (mobileExpanded || isFullscreenCall) && (
+              <button
+                type="button"
+                onClick={onResetVrmCamera}
+                title="重置 3D 视角"
+                aria-label="重置 3D 视角"
+                className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+            )}
+
+            {/* Muse-style Fullscreen Face-to-Face Call toggle */}
+            <button
+              type="button"
+              onClick={() => onToggleFullscreenCall(!isFullscreenCall)}
+              title={isFullscreenCall ? '退出全屏面对面' : '全屏面对面模式'}
+              aria-label={isFullscreenCall ? '退出全屏面对面' : '进入全屏面对面模式'}
+              className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+            >
+              {isFullscreenCall ? (
+                <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+              )}
+            </button>
+
+            {/* Mobile collapse toggle */}
+            {!isFullscreenCall && (
+              <button
+                type="button"
+                onClick={() => setMobileExpanded((v) => !v)}
+                aria-label={mobileExpanded ? '收起舞台' : '展开舞台'}
+                className="lg:hidden tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
+              >
+                {mobileExpanded ? (
+                  <ChevronUp className="h-4 w-4" strokeWidth={1.8} />
+                ) : (
+                  <ChevronDown className="h-4 w-4" strokeWidth={1.8} />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Live Avatar Canvas Host (always mounted so switching mobile/fullscreen never loses WebGL context) */}
+        <div
+          className={cn(
+            'relative flex-1 w-full min-h-0 flex items-center justify-center',
+            !mobileExpanded && !isFullscreenCall && 'opacity-0 pointer-events-none lg:opacity-100 lg:pointer-events-auto'
+          )}
+        >
+          <div
+            ref={stageMountRef}
+            className={cn(
+              'stage-canvas-host h-full w-full',
+              isFullscreenCall && 'max-w-[900px] mx-auto shadow-2xl'
+            )}
+          />
+
+          {/* Subtle gradient scrim ONLY at bottom edge for clean caption contrast */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-black/52 via-black/18 to-transparent"
+          />
+
+          {/* Drag-over drop hint */}
+          {isDragOver && (
+            <div className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center rounded-[20px] border-2 border-dashed border-[var(--accent-main)] bg-[var(--bg-surface)]/88 backdrop-blur-sm">
+              <Box className="h-7 w-7 text-[var(--accent-main)] mb-2" strokeWidth={1.7} />
+              <p className="text-[14px] font-semibold text-[var(--text-ink)]">
+                松开即刻替换角色单图动态化身或 3D .vrm 模型
+              </p>
+            </div>
+          )}
+
+          {/* Avatar driver loading / status pill */}
+          {avatarStatus?.status === 'loading' && avatarStatus?.message && (
+            <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 rounded-full bg-[var(--bg-surface)]/90 px-3 py-1 text-[12px] text-[var(--text-ink)] shadow-[var(--shadow-card)]">
+              {avatarStatus.message}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom overlay: Fullscreen Call controls OR Everyday Living Room status bar */}
+        {isFullscreenCall ? (
+          <div className="absolute inset-x-0 bottom-0 z-20 px-6 pb-8 pt-6 flex flex-col items-center gap-4 safe-bottom">
+            {liveSubtitle && (
+              <div className="max-w-xl rounded-[16px] bg-black/52 backdrop-blur-md px-5 py-3 text-center text-[15px] leading-relaxed text-white/95 shadow-lg">
+                {liveSubtitle}
+              </div>
+            )}
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onToggleHandsFreeCall}
+                className={cn(
+                  'tx-surface inline-flex items-center gap-2 h-12 px-6 rounded-full text-[14px] font-medium shadow-lg cursor-pointer',
+                  isCallActive
+                    ? 'bg-[var(--danger-main)] text-white'
+                    : 'bg-[var(--accent-main)] text-white hover:bg-[var(--accent-hover)]'
+                )}
+              >
+                {isCallActive ? (
+                  <>
+                    <PhoneOff className="h-4 w-4" strokeWidth={1.8} />
+                    结束通话
+                  </>
+                ) : (
+                  <>
+                    <Phone className="h-4 w-4" strokeWidth={1.8} />
+                    开启免提语音
+                  </>
+                )}
+              </button>
+
+              {isStreaming && (
+                <button
+                  type="button"
+                  onClick={onStopPlayback}
+                  className="tx-surface inline-flex items-center gap-1.5 h-12 px-5 rounded-full bg-white/92 text-[#181A1E] text-[14px] font-medium shadow-lg cursor-pointer"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  打断
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          mobileExpanded && (
+            <div className="absolute inset-x-3 bottom-3 z-20 flex flex-col gap-2">
+              {/* Mobile-only compact mode switcher */}
+              <div className="flex sm:hidden items-center gap-1 self-start rounded-full bg-black/42 backdrop-blur-md p-0.5">
+                {MODE_OPTIONS.map((opt) => {
+                  const active = avatarMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSelectAvatarMode(opt.id)}
+                      className={cn(
+                        'tx-surface h-6 px-2.5 rounded-full text-[11px] font-medium cursor-pointer',
+                        active ? 'bg-white text-[#181A1E]' : 'text-white/80'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Character living-room status + calm stage utility controls */}
+              <div className="flex items-end justify-between gap-2.5 rounded-[16px] bg-black/42 backdrop-blur-md px-3.5 py-2.5 text-white">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-[11.5px] text-white/80">
+                    <span className="font-medium text-white">{activity.periodLabel}</span>
+                    <span>·</span>
+                    <span>{POSE_CAPTION[currentPose] || '守候'}</span>
+                    {currentExpr && currentExpr !== 'neutral' && (
+                      <>
+                        <span>·</span>
+                        <span>{EXPR_CAPTION[currentExpr] || currentExpr}</span>
+                      </>
+                    )}
+                  </div>
+                  <p className="mt-0.5 truncate text-[12.5px] text-white/92">
+                    {activity.activity}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onTriggerDream}
+                    disabled={dreamRunning}
+                    title="让 TA 睡一觉 · 运行 Dreaming 睡眠记忆巩固"
+                    aria-label="睡眠记忆巩固"
+                    className="tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
+                  >
+                    {dreamRunning ? (
+                      <Sparkles className="h-3.5 w-3.5 animate-pulse" strokeWidth={1.8} />
+                    ) : (
+                      <MoonStar className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onToggleHandsFreeCall}
+                    title={isCallActive ? '关闭免提语音通话' : '开启免提语音通话'}
+                    aria-label="免提语音通话"
+                    className={cn(
+                      'tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] cursor-pointer',
+                      isCallActive
+                        ? 'bg-[var(--danger-main)] text-white'
+                        : 'bg-white/14 text-white hover:bg-white/24'
+                    )}
+                  >
+                    {isCallActive ? (
+                      <PhoneOff className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    ) : (
+                      <Phone className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onToggleRain}
+                    title={rainEnabled ? '关闭窗外雨声' : '开启窗外雨声氛围'}
+                    aria-label="切换窗外雨声"
+                    className={cn(
+                      'tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] cursor-pointer',
+                      rainEnabled
+                        ? 'bg-[var(--accent-main)] text-white'
+                        : 'bg-white/14 text-white hover:bg-white/24'
+                    )}
+                  >
+                    <CloudRain className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onToggleNightTheme}
+                    title={nightTheme ? '切回日间居室画布' : '切换深色伴眠画布'}
+                    aria-label="切换日夜画布"
+                    className="tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
+                  >
+                    {nightTheme ? (
+                      <Sun className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    ) : (
+                      <Moon className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )
+        )}
+      </div>
+    </section>
+  );
+}

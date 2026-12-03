@@ -10,6 +10,7 @@ server/.env
 docs/
 .DS_Store
 
-# Desktop Electron dependencies
+# Build & Desktop Electron dependencies
+dist/
 node_modules/
 desktop/node_modules/

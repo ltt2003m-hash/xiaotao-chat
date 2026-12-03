@@ -71,17 +71,36 @@ export function createDeepSeekTextAdapter({
 
     let replyText = '';
     let detectedMood = null;
+    let detectedExpr = null;
     let detectedActionId = null;
-    let actionEmitted = false;
+    let lastEmittedMood = null;
+    let lastEmittedExpr = null;
+    let hasExplicitTag = false;
+    let actionEmittedCount = 0;
     let finished = false;
 
     const moodParser = createMoodTagStreamParser();
 
-    function emitAction(mood) {
-      if (!mood || actionEmitted) return;
-      actionEmitted = true;
-      detectedMood = mood;
-      detectedActionId = mapMoodToAction(mood);
+    function emitAction(mood, expr = null, { explicit = false } = {}) {
+      if (!mood) return;
+      const normalizedMood = String(mood).trim().toLowerCase();
+      if (!normalizedMood) return;
+      const normalizedExpr = typeof expr === 'string' && expr.trim() ? expr.trim().toLowerCase() : null;
+
+      if (normalizedMood === lastEmittedMood && normalizedExpr === lastEmittedExpr) {
+        return;
+      }
+
+      lastEmittedMood = normalizedMood;
+      lastEmittedExpr = normalizedExpr;
+      detectedMood = normalizedMood;
+      detectedExpr = normalizedExpr;
+      detectedActionId = mapMoodToAction(normalizedMood);
+      actionEmittedCount += 1;
+      if (explicit) {
+        hasExplicitTag = true;
+      }
+
       const event = createEvent({
         sessionId,
         turnId,
@@ -91,7 +110,8 @@ export function createDeepSeekTextAdapter({
         actionId: detectedActionId,
         payload: {
           mood: detectedMood,
-          action: detectedActionId
+          action: detectedActionId,
+          expr: detectedExpr
         }
       });
       onAction?.(event);
@@ -127,22 +147,38 @@ export function createDeepSeekTextAdapter({
 
     function handleParsedResult(parsed) {
       if (!parsed) return;
-      if (parsed.mood) {
-        emitAction(parsed.mood);
+      if (Array.isArray(parsed.moodEvents) && parsed.moodEvents.length > 0) {
+        for (const ev of parsed.moodEvents) {
+          if (ev && ev.mood) {
+            emitAction(ev.mood, ev.expr ?? null, { explicit: true });
+          }
+        }
+      } else if (parsed.mood) {
+        emitAction(parsed.mood, parsed.expr ?? null, { explicit: true });
       }
+
       if (parsed.textDelta) {
         emitChunk(parsed.textDelta);
-        if (!actionEmitted && replyText.length >= 18) {
+        if (!hasExplicitTag && actionEmittedCount === 0 && replyText.length >= 18) {
           const inferred = inferFallbackMood(replyText);
           if (inferred && inferred !== 'idle') {
-            emitAction(inferred);
+            emitAction(inferred, null, { explicit: false });
           }
         }
       }
     }
 
     function finishAborted() {
-      if (finished) return { ok: false, aborted: true, text: replyText, mood: detectedMood, actionId: detectedActionId };
+      if (finished) {
+        return {
+          ok: false,
+          aborted: true,
+          text: replyText,
+          mood: detectedMood,
+          expr: detectedExpr,
+          actionId: detectedActionId
+        };
+      }
       finished = true;
       const event = createEvent({
         sessionId,
@@ -163,6 +199,7 @@ export function createDeepSeekTextAdapter({
         aborted: true,
         text: replyText,
         mood: detectedMood,
+        expr: detectedExpr,
         actionId: detectedActionId,
         event
       };
@@ -191,6 +228,7 @@ export function createDeepSeekTextAdapter({
         aborted: false,
         text: replyText,
         mood: detectedMood,
+        expr: detectedExpr,
         actionId: detectedActionId,
         error: message,
         status,
@@ -199,7 +237,16 @@ export function createDeepSeekTextAdapter({
     }
 
     function finishDone() {
-      if (finished) return { ok: true, aborted: false, text: replyText, mood: detectedMood, actionId: detectedActionId };
+      if (finished) {
+        return {
+          ok: true,
+          aborted: false,
+          text: replyText,
+          mood: detectedMood,
+          expr: detectedExpr,
+          actionId: detectedActionId
+        };
+      }
       finished = true;
       const event = createEvent({
         sessionId,
@@ -210,6 +257,7 @@ export function createDeepSeekTextAdapter({
         payload: {
           text: replyText,
           mood: detectedMood,
+          expr: detectedExpr,
           action: detectedActionId,
           latencyMs: Date.now() - startedAt
         }
@@ -220,6 +268,7 @@ export function createDeepSeekTextAdapter({
         aborted: false,
         text: replyText,
         mood: detectedMood,
+        expr: detectedExpr,
         actionId: detectedActionId,
         event
       };
@@ -375,10 +424,10 @@ export function createDeepSeekTextAdapter({
         });
       }
 
-      if (!actionEmitted && replyText.trim()) {
+      if (!hasExplicitTag && actionEmittedCount === 0 && replyText.trim()) {
         const inferred = inferFallbackMood(replyText);
         if (inferred) {
-          emitAction(inferred);
+          emitAction(inferred, null, { explicit: false });
         }
       }
 

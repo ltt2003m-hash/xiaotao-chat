@@ -5,7 +5,8 @@
 
 export const AVATAR_MODES = Object.freeze({
   CHIBI_25D: 'chibi25d',
-  VRM_3D: 'vrm'
+  VRM_3D: 'vrm',
+  LIVE_PHOTO: 'livephoto'
 });
 
 const VALID_POSES = new Set(['idle', 'towel', 'soft']);
@@ -66,6 +67,17 @@ export function createAvatarDriverManager({
     };
   }
 
+  function normalizePhotoSource(src) {
+    if (typeof src === 'string') {
+      const trimmed = src.trim();
+      return trimmed || null;
+    }
+    if (src && typeof src === 'object') {
+      return src;
+    }
+    return null;
+  }
+
   const state = {
     mode: registry.has(initialMode) ? initialMode : fallbackMode,
     pose: 'towel',
@@ -75,6 +87,7 @@ export function createAvatarDriverManager({
     gaze: { x: 0, y: 0 },
     isWatching: false,
     nightAmbience: false,
+    photoSource: null,
     status: 'idle', // 'idle' | 'loading' | 'ready' | 'fallback' | 'disposed'
     statusMessage: ''
   };
@@ -95,9 +108,24 @@ export function createAvatarDriverManager({
     }
   }
 
+  function forwardPhotoSource(driver, src) {
+    if (!driver || typeof driver.setPhotoSource !== 'function') return;
+    try {
+      const maybePromise = driver.setPhotoSource(src);
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {});
+      }
+    } catch {
+      // Ignore non-fatal photo forwarding errors.
+    }
+  }
+
   function applyStateToDriver(driver) {
     if (!driver) return;
     try {
+      if (state.photoSource !== null) {
+        forwardPhotoSource(driver, state.photoSource);
+      }
       driver.setPose?.(state.pose);
       driver.setExpression?.(state.expression);
       if (typeof driver.setVisemes === 'function') {
@@ -147,7 +175,13 @@ export function createAvatarDriverManager({
     }
 
     state.mode = requested;
-    emitStatus('loading', requested === AVATAR_MODES.VRM_3D ? '正在载入 3D 具身模型...' : '正在切换立绘舞台...');
+    const loadingMessage =
+      requested === AVATAR_MODES.VRM_3D
+        ? '正在载入 3D 具身模型...'
+        : requested === AVATAR_MODES.LIVE_PHOTO
+          ? '正在激活单图动态化身...'
+          : '正在切换立绘舞台...';
+    emitStatus('loading', loadingMessage);
 
     let mountResult = { ok: true };
     if (containerEl && typeof nextDriver.mount === 'function') {
@@ -185,7 +219,9 @@ export function createAvatarDriverManager({
     const reason = mountResult.reason || 'mount_failed';
     const userMessage =
       mountResult.userMessage ||
-      '3D 占位模型加载失败，已自动切回 Q 版立绘，也可直接导入本地 .vrm';
+      (requested === AVATAR_MODES.LIVE_PHOTO
+        ? '单图动态化身加载失败，已自动切回 Q 版立绘'
+        : '3D 占位模型加载失败，已自动切回 Q 版立绘，也可直接导入本地 .vrm');
 
     if (allowFallback && requested !== fallbackMode && registry.has(fallbackMode)) {
       const fbDriver = registry.get(fallbackMode);
@@ -325,6 +361,16 @@ export function createAvatarDriverManager({
     } catch {}
   }
 
+  function setPhotoSource(src) {
+    const normalized = normalizePhotoSource(src);
+    state.photoSource = normalized;
+    forwardPhotoSource(activeDriver, normalized);
+    const livePhotoDriver = registry.get(AVATAR_MODES.LIVE_PHOTO);
+    if (livePhotoDriver && livePhotoDriver !== activeDriver) {
+      forwardPhotoSource(livePhotoDriver, normalized);
+    }
+  }
+
   async function loadCustomVrm(fileOrUrl) {
     const vrmDriver = registry.get(AVATAR_MODES.VRM_3D);
     if (!vrmDriver || typeof vrmDriver.loadCustomModel !== 'function') {
@@ -418,6 +464,7 @@ export function createAvatarDriverManager({
     playMotion,
     setWatching,
     setNightAmbience,
+    setPhotoSource,
     loadCustomVrm,
     resetCamera,
     setTransparentBackground,

@@ -1,7 +1,8 @@
 // Model adapter shared utilities:
 // - Session-first API key storage (localStorage opt-in only)
-// - Bounded prompt/context builder (no full history upload, no draft upload, confirmed memories only)
-// - Leading [mood:idle|towel|soft] parser for both complete text and streaming chunks
+// - Bounded prompt/context builder (no full history upload, no draft upload, confirmed memories only,
+//   optional Hermes USER.md / MEMORY.md / episodic summary / recalled snippets / plugin hints + A-Anchor calibration)
+// - Inline multi-mood & micro-expression [mood:idle|towel|soft(,expr:...)] parser for complete text and streaming chunks
 
 import { SYSTEM_PROMPT, STAGE_ACTION_HINT } from '../config/persona.js';
 import { SCENE_ID } from '../config/scenes.js';
@@ -15,8 +16,19 @@ export const KEY_STORAGE_NAMES = Object.freeze({
 export const DEFAULT_MODEL = 'deepseek-flash';
 export const VALID_MOODS = Object.freeze(['idle', 'towel', 'soft']);
 
-const LEADING_MOOD_TAG_RE = /^\s*\[mood:\s*(idle|towel|soft)\s*\][ \t\r\n]*/i;
-const MAX_MOOD_PREFIX_BUFFER = 24;
+const LEADING_MOOD_TAG_RE =
+  /^\s*\[mood:\s*(idle|towel|soft)(?:\s*,\s*expr\s*:\s*([a-z0-9_-]{1,24}))?\s*\][ \t\r\n]*/i;
+const INLINE_MOOD_TAG_EXACT_RE =
+  /^\[mood:\s*(idle|towel|soft)(?:\s*,\s*expr\s*:\s*([a-z0-9_-]{1,24}))?\s*\]$/i;
+const MAX_MOOD_TAG_BUFFER = 48;
+
+const ANCHOR_CATCHPHRASE_RE = /(大胆|不准忤逆|狂悖)/;
+const ANCHOR_MAX_AVG_LENGTH = 180;
+const ANCHOR_WINDOW_SIZE = 4;
+const MAX_HERMES_MD_CHARS = 2400;
+const MAX_EPISODIC_SUMMARY_CHARS = 1600;
+const MAX_RECALLED_SNIPPETS = 6;
+const MAX_PLUGIN_HINTS = 6;
 
 // Process-local fallback for environments without Web Storage (e.g., Node tests or restricted iframes)
 const memoryFallback = {
@@ -198,10 +210,116 @@ function isSendableChatMessage(msg) {
   return false;
 }
 
+function extractPlainMessageText(content) {
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text.trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function clampTextBlock(rawText, maxChars) {
+  if (typeof rawText !== 'string') return '';
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars).trimEnd()}…`;
+}
+
+function formatRecalledSnippet(item, index) {
+  if (typeof item === 'string') {
+    const clean = item.trim();
+    return clean ? `${index + 1}. ${clean}` : '';
+  }
+  if (!item || typeof item !== 'object') return '';
+  const body = String(item.content ?? item.text ?? item.snippet ?? item.summary ?? '').trim();
+  if (!body) return '';
+  const metaParts = [];
+  if (typeof item.date === 'string' && item.date.trim()) metaParts.push(item.date.trim());
+  else if (typeof item.timestamp === 'string' && item.timestamp.trim()) metaParts.push(item.timestamp.trim());
+  if (typeof item.title === 'string' && item.title.trim()) metaParts.push(item.title.trim());
+  else if (typeof item.sessionId === 'string' && item.sessionId.trim()) metaParts.push(item.sessionId.trim());
+  const prefix = metaParts.length > 0 ? `[${metaParts.join(' · ')}] ` : '';
+  return `${index + 1}. ${prefix}${body}`;
+}
+
+function formatPluginContextHint(item, index) {
+  if (typeof item === 'string') {
+    const clean = item.trim();
+    return clean ? `${index + 1}. ${clean}` : '';
+  }
+  if (!item || typeof item !== 'object') return '';
+  const body = String(item.text ?? item.promptSegment ?? item.hint ?? item.content ?? item.prompt ?? '').trim();
+  if (!body) return '';
+  const tag = String(item.pluginId ?? item.name ?? item.id ?? '').trim();
+  return tag ? `${index + 1}. [${tag}] ${body}` : `${index + 1}. ${body}`;
+}
+
+function evaluateAnchorCalibration(boundedMessages) {
+  if (!Array.isArray(boundedMessages) || boundedMessages.length === 0) {
+    return { triggered: false, line: '', avgLength: 0, catchphraseStreak: 0 };
+  }
+
+  const assistantTexts = boundedMessages
+    .filter((m) => m && m.role === 'assistant')
+    .map((m) => extractPlainMessageText(m.content))
+    .filter((t) => t.length > 0)
+    .slice(-ANCHOR_WINDOW_SIZE);
+
+  if (assistantTexts.length === 0) {
+    return { triggered: false, line: '', avgLength: 0, catchphraseStreak: 0 };
+  }
+
+  const totalChars = assistantTexts.reduce((sum, text) => sum + text.length, 0);
+  const avgLength = totalChars / assistantTexts.length;
+  const lengthDrift = assistantTexts.length >= 2 && avgLength > ANCHOR_MAX_AVG_LENGTH;
+
+  let catchphraseStreak = 0;
+  for (let i = assistantTexts.length - 1; i >= 0; i -= 1) {
+    if (ANCHOR_CATCHPHRASE_RE.test(assistantTexts[i])) {
+      catchphraseStreak += 1;
+    } else {
+      break;
+    }
+  }
+  const catchphraseDrift = catchphraseStreak > 2;
+
+  if (!lengthDrift && !catchphraseDrift) {
+    return {
+      triggered: false,
+      line: '',
+      avgLength: Math.round(avgLength),
+      catchphraseStreak
+    };
+  }
+
+  let line = '';
+  if (lengthDrift && catchphraseDrift) {
+    line = `【内部防漂移校准】近期回复偏长（均长约${Math.round(avgLength)}字）且连续${catchphraseStreak}轮复读“大胆/不准忤逆”等口头禅，本轮请收束至 60～140 字内并用自然大白话接话，避免套话复读。`;
+  } else if (lengthDrift) {
+    line = `【内部防漂移校准】近期回复均长偏高（约${Math.round(avgLength)}字），本轮请收束篇幅至 60～140 字，只聊眼前这一步，不长篇铺陈。`;
+  } else {
+    line = `【内部防漂移校准】近期连续${catchphraseStreak}轮重复“大胆/不准忤逆”等古风口头禅，本轮请换用松弛自然的现代大白话表达关心，避免复读。`;
+  }
+
+  return {
+    triggered: true,
+    line,
+    avgLength: Math.round(avgLength),
+    catchphraseStreak
+  };
+}
+
 /**
  * Build a strictly bounded request context for the model.
  * - Filters out deleted/unconfirmed memories and caps at maxMemories.
+ * - Optionally injects Hermes USER.md, MEMORY.md, episodic summary, recalled snippets, and plugin hints.
  * - Injects compact scene state (sceneId, pose, nightAmbience).
+ * - Optionally applies lightweight ContextEcho A-Anchor anti-drift calibration when drift is detected.
  * - Trims recentMessages to at most maxTurns * 2 messages (maxTurns turns).
  * - Optionally attaches a single-turn pendingImage to the latest user message in standard
  *   OpenAI/DeepSeek multimodal array format (never persisted to archive).
@@ -215,13 +333,37 @@ export function buildBoundedContext({
   recentMessages = [],
   maxMemories = 12,
   maxTurns = 8,
-  pendingImage = null
+  pendingImage = null,
+  hermesUserMd = '',
+  hermesMemoryMd = '',
+  episodicSummary = '',
+  recalledSnippets = [],
+  pluginContextHints = [],
+  enableAnchor = true
 } = {}) {
   const safeMaxMemories = Number.isFinite(maxMemories) ? Math.max(0, Math.floor(maxMemories)) : 12;
   const safeMaxTurns = Number.isFinite(maxTurns) ? Math.max(0, Math.floor(maxTurns)) : 8;
 
   const activeMemories = Array.isArray(confirmedMemories)
     ? confirmedMemories.filter(isActiveConfirmedMemory).slice(0, safeMaxMemories)
+    : [];
+
+  const cleanUserMd = clampTextBlock(hermesUserMd, MAX_HERMES_MD_CHARS);
+  const cleanMemoryMd = clampTextBlock(hermesMemoryMd, MAX_HERMES_MD_CHARS);
+  const cleanEpisodicSummary = clampTextBlock(episodicSummary, MAX_EPISODIC_SUMMARY_CHARS);
+
+  const normalizedRecalled = Array.isArray(recalledSnippets)
+    ? recalledSnippets
+        .slice(0, MAX_RECALLED_SNIPPETS)
+        .map((item, idx) => formatRecalledSnippet(item, idx))
+        .filter(Boolean)
+    : [];
+
+  const normalizedPluginHints = Array.isArray(pluginContextHints)
+    ? pluginContextHints
+        .slice(0, MAX_PLUGIN_HINTS)
+        .map((item, idx) => formatPluginContextHint(item, idx))
+        .filter(Boolean)
     : [];
 
   const compactScene = normalizeSceneState(sceneState);
@@ -232,11 +374,33 @@ export function buildBoundedContext({
     systemSections.push(STAGE_ACTION_HINT.trim());
   }
 
+  if (cleanUserMd) {
+    systemSections.push(`【常驻用户画像（USER.md）】\n${cleanUserMd}`);
+  }
+
+  if (cleanMemoryMd) {
+    systemSections.push(`【常驻长期记忆（MEMORY.md）】\n${cleanMemoryMd}`);
+  }
+
   if (activeMemories.length > 0) {
     const memoryLines = activeMemories.map((item, idx) => formatMemoryLine(item, idx));
     systemSections.push(
       `【已确认记忆】\n以下仅为你与老婆已核实确认的长期偏好或事实，未列出的不要编造：\n${memoryLines.join('\n')}`
     );
+  }
+
+  if (cleanEpisodicSummary) {
+    systemSections.push(`【早期对话情景摘要】\n${cleanEpisodicSummary}`);
+  }
+
+  if (normalizedRecalled.length > 0) {
+    systemSections.push(
+      `【历史相关旧事召回】\n以下为检索到的相关往事片段，自然参考即可，不要生硬背诵：\n${normalizedRecalled.join('\n')}`
+    );
+  }
+
+  if (normalizedPluginHints.length > 0) {
+    systemSections.push(`【当前活跃玩法/插件上下文】\n${normalizedPluginHints.join('\n')}`);
   }
 
   systemSections.push(
@@ -254,6 +418,14 @@ export function buildBoundedContext({
       content: Array.isArray(m.content) ? m.content.map((part) => ({ ...part })) : m.content
     }))
     : [];
+
+  const anchorResult = enableAnchor !== false
+    ? evaluateAnchorCalibration(boundedRecent)
+    : { triggered: false, line: '', avgLength: 0, catchphraseStreak: 0 };
+
+  if (anchorResult.triggered && anchorResult.line) {
+    systemSections.push(anchorResult.line);
+  }
 
   const pendingImageUrl = (pendingImage && typeof pendingImage === 'object' && isValidImageDataUrl(pendingImage.dataUrl))
     ? pendingImage.dataUrl.trim()
@@ -297,10 +469,23 @@ export function buildBoundedContext({
   const memoryCount = activeMemories.length;
   const messageCount = boundedRecent.length;
   const turnCount = messageCount > 0 ? Math.min(safeMaxTurns, Math.ceil(messageCount / 2)) : 0;
+  const hasUserMd = Boolean(cleanUserMd);
+  const hasMemoryMd = Boolean(cleanMemoryMd);
+  const hasEpisodicSummary = Boolean(cleanEpisodicSummary);
+  const recalledCount = normalizedRecalled.length;
+  const pluginHintCount = normalizedPluginHints.length;
 
   const baseSummaryText = `本轮发送：角色设定 + ${memoryCount}条已确认记忆 + 最近${turnCount}轮对话（草稿不上传）`;
-  const summaryText = hasImage
-    ? `${baseSummaryText} + 1张本轮画面（不存档案）`
+  const extraParts = [];
+  if (hasUserMd) extraParts.push('USER.md');
+  if (hasMemoryMd) extraParts.push('MEMORY.md');
+  if (hasEpisodicSummary) extraParts.push('情景摘要');
+  if (recalledCount > 0) extraParts.push(`${recalledCount}条历史召回`);
+  if (pluginHintCount > 0) extraParts.push(`${pluginHintCount}项玩法上下文`);
+  if (hasImage) extraParts.push('1张本轮画面（不存档案）');
+
+  const summaryText = extraParts.length > 0
+    ? `${baseSummaryText} + ${extraParts.join(' + ')}`
     : baseSummaryText;
 
   const messages = [
@@ -314,6 +499,12 @@ export function buildBoundedContext({
     turnCount,
     sceneId: compactScene.sceneId,
     hasImage,
+    hasUserMd,
+    hasMemoryMd,
+    hasEpisodicSummary,
+    recalledCount,
+    pluginHintCount,
+    anchorTriggered: anchorResult.triggered,
     summaryText
   };
 
@@ -328,28 +519,43 @@ export function buildBoundedContext({
 }
 
 /**
- * Parse an optional leading [mood:idle] / [mood:towel] / [mood:soft] tag.
- * Returns { mood, cleanText }.
+ * Parse an exact inline [mood:idle|towel|soft] or [mood:soft,expr:blush] tag token.
+ * Returns { mood, expr } or null if invalid.
+ */
+export function parseInlineMoodTag(tagToken) {
+  if (typeof tagToken !== 'string') return null;
+  const match = tagToken.match(INLINE_MOOD_TAG_EXACT_RE);
+  if (!match) return null;
+  return {
+    mood: match[1].toLowerCase(),
+    expr: match[2] ? match[2].toLowerCase() : null
+  };
+}
+
+/**
+ * Parse an optional leading [mood:idle|towel|soft(,expr:xxx)] tag.
+ * Returns { mood, expr, cleanText }.
  */
 export function parseLeadingMoodTag(rawText) {
   if (typeof rawText !== 'string') {
-    return { mood: null, cleanText: '' };
+    return { mood: null, expr: null, cleanText: '' };
   }
   const match = rawText.match(LEADING_MOOD_TAG_RE);
   if (!match) {
-    return { mood: null, cleanText: rawText };
+    return { mood: null, expr: null, cleanText: rawText };
   }
   return {
     mood: match[1].toLowerCase(),
+    expr: match[2] ? match[2].toLowerCase() : null,
     cleanText: rawText.slice(match[0].length)
   };
 }
 
-function couldBeMoodTagPrefix(trimmedStart) {
-  if (!trimmedStart) return true;
-  if (!trimmedStart.startsWith('[')) return false;
+function couldBeMoodTagPrefix(candidate) {
+  if (!candidate || candidate[0] !== '[') return false;
+  if (candidate.length > MAX_MOOD_TAG_BUFFER) return false;
 
-  const lower = trimmedStart.toLowerCase();
+  const lower = candidate.toLowerCase();
   const basePrefix = '[mood:';
   if (lower.length <= basePrefix.length) {
     return basePrefix.startsWith(lower);
@@ -361,120 +567,230 @@ function couldBeMoodTagPrefix(trimmedStart) {
   const afterColon = lower.slice(basePrefix.length).replace(/^\s+/, '');
   if (!afterColon) return true;
 
+  let matchedMood = null;
   for (const validMood of VALID_MOODS) {
     if (validMood.startsWith(afterColon)) {
       return true;
     }
-    // Allow trailing whitespace right before closing bracket, e.g. "[mood:towel "
-    if (afterColon.startsWith(validMood) && /^\s*$/.test(afterColon.slice(validMood.length))) {
-      return true;
+    if (afterColon.startsWith(validMood)) {
+      matchedMood = validMood;
+      break;
     }
   }
-  return false;
+  if (!matchedMood) return false;
+
+  const afterMood = afterColon.slice(matchedMood.length).replace(/^\s+/, '');
+  if (!afterMood) return true;
+
+  if (!afterMood.startsWith(',')) {
+    return false;
+  }
+
+  const afterComma = afterMood.slice(1).replace(/^\s+/, '');
+  if (!afterComma) return true;
+
+  if (afterComma.length <= 4) {
+    return 'expr'.startsWith(afterComma);
+  }
+  if (!afterComma.startsWith('expr')) {
+    return false;
+  }
+
+  const afterExpr = afterComma.slice(4).replace(/^\s+/, '');
+  if (!afterExpr) return true;
+
+  if (!afterExpr.startsWith(':')) {
+    return false;
+  }
+
+  const afterExprColon = afterExpr.slice(1).replace(/^\s+/, '');
+  if (!afterExprColon) return true;
+
+  return /^[a-z0-9_-]{1,24}\s*$/.test(afterExprColon);
 }
 
 /**
- * Streaming parser for leading [mood:idle|towel|soft] tags.
- * Buffers only the first few characters when input starts with '[' (or leading whitespace),
- * immediately strips valid tags so users never see raw protocol markers, and emits
- * non-tag text without unnecessary delay.
+ * Inline streaming parser for [mood:idle|towel|soft] and [mood:xxx,expr:yyy] tags
+ * at ANY position in streaming text (leading or mid-sentence transitions).
+ * Buffers only candidate '[' sequences while they could still form a valid mood tag,
+ * strips all valid tags without leaking protocol markers, and emits non-tag text immediately.
  */
 export function createMoodTagStreamParser() {
-  let settled = false;
-  let buffer = '';
-  let detectedMood = null;
+  let hasEmittedText = false;
+  let leadingWsBuffer = '';
+  let tagBuffer = '';
   let trimNextLeadingWhitespace = false;
-
-  function applyPostTagTrim(text) {
-    if (!trimNextLeadingWhitespace || !text) return text;
-    const stripped = text.replace(/^[ \t\r\n]+/, '');
-    if (stripped.length > 0) {
-      trimNextLeadingWhitespace = false;
-    }
-    return stripped;
-  }
+  let trimNextInlineSpace = false;
+  let detectedMood = null;
+  let detectedExpr = null;
 
   function push(chunk) {
     if (typeof chunk !== 'string' || chunk.length === 0) {
-      return { textDelta: '', mood: null };
+      return { textDelta: '', mood: null, expr: null, moodEvents: [] };
     }
 
-    if (settled) {
-      return { textDelta: applyPostTagTrim(chunk), mood: null };
-    }
+    let outText = '';
+    const moodEvents = [];
 
-    buffer += chunk;
-    const trimmedStart = buffer.replace(/^\s+/, '');
-
-    if (trimmedStart.length === 0) {
-      if (buffer.length >= MAX_MOOD_PREFIX_BUFFER) {
-        settled = true;
-        const out = buffer;
-        buffer = '';
-        return { textDelta: out, mood: null };
+    function emitPlain(text) {
+      if (!text) return;
+      if (leadingWsBuffer) {
+        outText += leadingWsBuffer;
+        leadingWsBuffer = '';
       }
-      return { textDelta: '', mood: null };
+      outText += text;
+      hasEmittedText = true;
     }
 
-    if (trimmedStart[0] !== '[') {
-      settled = true;
-      const out = buffer;
-      buffer = '';
-      return { textDelta: out, mood: null };
-    }
+    let i = 0;
+    const len = chunk.length;
 
-    const closingIndex = buffer.indexOf(']');
-    if (closingIndex !== -1) {
-      settled = true;
-      const parsed = parseLeadingMoodTag(buffer);
-      buffer = '';
-      if (parsed.mood) {
-        detectedMood = parsed.mood;
-        // If tag closed right at the end of current chunk, trim immediate space/newline in next chunk
-        if (parsed.cleanText.length === 0) {
-          trimNextLeadingWhitespace = true;
+    while (i < len) {
+      const ch = chunk[i];
+
+      if (tagBuffer.length > 0) {
+        tagBuffer += ch;
+        i += 1;
+
+        if (ch === ']') {
+          const parsedTag = parseInlineMoodTag(tagBuffer);
+          if (parsedTag) {
+            detectedMood = parsedTag.mood;
+            detectedExpr = parsedTag.expr;
+            moodEvents.push({ mood: parsedTag.mood, expr: parsedTag.expr });
+            tagBuffer = '';
+            if (!hasEmittedText) {
+              leadingWsBuffer = '';
+              trimNextLeadingWhitespace = true;
+            } else {
+              trimNextInlineSpace = true;
+            }
+          } else {
+            const invalid = tagBuffer;
+            tagBuffer = '';
+            const nextBracket = invalid.indexOf('[', 1);
+            if (nextBracket !== -1) {
+              emitPlain(invalid.slice(0, nextBracket));
+              const tailCandidate = invalid.slice(nextBracket);
+              if (couldBeMoodTagPrefix(tailCandidate)) {
+                tagBuffer = tailCandidate;
+              } else {
+                emitPlain(tailCandidate);
+              }
+            } else {
+              emitPlain(invalid);
+            }
+          }
+          continue;
         }
-        return { textDelta: parsed.cleanText, mood: parsed.mood };
+
+        if (!couldBeMoodTagPrefix(tagBuffer)) {
+          const invalid = tagBuffer;
+          tagBuffer = '';
+          const nextBracket = invalid.indexOf('[', 1);
+          if (nextBracket !== -1) {
+            emitPlain(invalid.slice(0, nextBracket));
+            const tailCandidate = invalid.slice(nextBracket);
+            if (couldBeMoodTagPrefix(tailCandidate)) {
+              tagBuffer = tailCandidate;
+            } else {
+              emitPlain(tailCandidate);
+            }
+          } else {
+            emitPlain(invalid);
+          }
+        }
+        continue;
       }
-      return { textDelta: parsed.cleanText, mood: null };
+
+      if (trimNextLeadingWhitespace) {
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+          i += 1;
+          continue;
+        }
+        trimNextLeadingWhitespace = false;
+      }
+
+      if (trimNextInlineSpace) {
+        if (ch === ' ' || ch === '\t') {
+          i += 1;
+          continue;
+        }
+        trimNextInlineSpace = false;
+      }
+
+      if (!hasEmittedText && (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n')) {
+        leadingWsBuffer += ch;
+        i += 1;
+        if (leadingWsBuffer.length >= MAX_MOOD_TAG_BUFFER) {
+          outText += leadingWsBuffer;
+          leadingWsBuffer = '';
+          hasEmittedText = true;
+        }
+        continue;
+      }
+
+      if (ch === '[') {
+        tagBuffer = '[';
+        i += 1;
+        continue;
+      }
+
+      // Fast-path scan until the next '['
+      const nextBracket = chunk.indexOf('[', i);
+      if (nextBracket === -1) {
+        emitPlain(chunk.slice(i));
+        i = len;
+      } else {
+        emitPlain(chunk.slice(i, nextBracket));
+        i = nextBracket;
+      }
     }
 
-    if (!couldBeMoodTagPrefix(trimmedStart) || buffer.length >= MAX_MOOD_PREFIX_BUFFER) {
-      settled = true;
-      const out = buffer;
-      buffer = '';
-      return { textDelta: out, mood: null };
-    }
-
-    return { textDelta: '', mood: null };
+    const latestEvent = moodEvents.length > 0 ? moodEvents[moodEvents.length - 1] : null;
+    return {
+      textDelta: outText,
+      mood: latestEvent ? latestEvent.mood : null,
+      expr: latestEvent ? latestEvent.expr : null,
+      moodEvents
+    };
   }
 
   function flush() {
-    if (settled) {
-      trimNextLeadingWhitespace = false;
-      return { textDelta: '', mood: null };
-    }
-    settled = true;
     trimNextLeadingWhitespace = false;
-    if (!buffer) {
-      return { textDelta: '', mood: null };
+    trimNextInlineSpace = false;
+    let outText = '';
+    if (leadingWsBuffer) {
+      outText += leadingWsBuffer;
+      leadingWsBuffer = '';
     }
-    const parsed = parseLeadingMoodTag(buffer);
-    buffer = '';
-    if (parsed.mood) {
-      detectedMood = parsed.mood;
-      return { textDelta: parsed.cleanText, mood: parsed.mood };
+    if (tagBuffer) {
+      outText += tagBuffer;
+      tagBuffer = '';
     }
-    return { textDelta: parsed.cleanText, mood: null };
+    if (outText) {
+      hasEmittedText = true;
+    }
+    return {
+      textDelta: outText,
+      mood: null,
+      expr: null,
+      moodEvents: []
+    };
   }
 
   function getMood() {
     return detectedMood;
   }
 
+  function getExpr() {
+    return detectedExpr;
+  }
+
   return {
     push,
     flush,
-    getMood
+    getMood,
+    getExpr
   };
 }

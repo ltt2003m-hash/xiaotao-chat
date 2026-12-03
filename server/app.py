@@ -1,10 +1,15 @@
-"""FastAPI full-duplex voice & Agent gateway for Xiaotao V3.
+"""FastAPI full-duplex voice & Agent gateway for Xiaotao V3/V4.
 
 Endpoints:
-- GET  /health           : Service health & configured provider names (zero key leakage).
-- GET  /api/capabilities : Server capability manifest (TTS/ASR/managed LLM status).
-- WS   /ws/chat          : Full-duplex streaming WebSocket gateway with strict runId &
-                           sceneRevision concurrency guards and millisecond barge-in abort.
+- GET  /health               : Service health & configured provider names (zero key leakage).
+- GET  /api/capabilities     : Server capability manifest (TTS/ASR/managed LLM/V4 protocol status).
+- POST /v1/chat/completions  : OpenAI-compatible chat completions API (non-streaming & SSE streaming),
+                               protected by independent psychological safety guardrail, zero key leakage.
+- POST /api/webhooks/trigger : Webhook intake for NFC stickers, iOS Shortcuts, and scheduled scripts;
+                               broadcasts `webhook_trigger` events to all active WebSocket clients.
+- WS   /ws/chat              : Full-duplex streaming WebSocket gateway with inline multi-mood/expr
+                               transitions, per-sentence TTS mood routing, independent safety
+                               guardrail, and strict runId & sceneRevision concurrency guards.
 
 Privacy invariant:
 - Strictly stateless; never persists user chat transcripts or raw audio to disk.
@@ -17,11 +22,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from .asr_provider import BaseASRProvider, create_asr_provider_from_env
 from .llm_provider import (
@@ -33,20 +41,53 @@ from .llm_provider import (
 from .protocol import (
     EVENT_TYPES,
     AudioInputMessage,
+    ChatMessage,
     InterruptMessage,
     ProtocolValidationError,
     TurnStartMessage,
+    create_id,
     make_event,
     map_mood_to_action,
+    now_ms,
     parse_client_message,
 )
+from .safety_guardrail import evaluate_user_input_safety
 from .sentence_splitter import StreamingSentenceSplitter, infer_fallback_mood
 from .tts_provider import BaseTTSProvider, create_tts_provider_from_env
 
 logger = logging.getLogger("xiaotao.gateway")
 
-GATEWAY_VERSION = "3.0.0"
+GATEWAY_VERSION = "4.0.0"
 DEFAULT_CORS_ORIGIN_REGEX = r"^(https://[a-zA-Z0-9-]+\.github\.io|https?://(localhost|127\.0\.0\.1)(:\d+)?)$"
+_SECRET_KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
+
+
+def _sanitize_public_text(text: str) -> str:
+    """Ensure API key patterns can never leak into outbound HTTP/WS error messages."""
+    if not isinstance(text, str):
+        return ""
+    return _SECRET_KEY_RE.sub("[REDACTED]", text)
+
+
+def _extract_plain_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_last_user_text(messages: list[Any]) -> str:
+    for msg in reversed(messages):
+        role = msg.role if hasattr(msg, "role") else (msg.get("role") if isinstance(msg, dict) else None)
+        if role == "user":
+            content = msg.content if hasattr(msg, "content") else msg.get("content")
+            return _extract_plain_content(content).strip()
+    return ""
 
 
 def _parse_extra_cors_origins() -> list[str]:
@@ -54,6 +95,26 @@ def _parse_extra_cors_origins() -> list[str]:
     if not raw:
         return []
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    model: str | None = None
+    messages: list[ChatMessage] = Field(min_length=1)
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+
+
+class WebhookTriggerRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    event: str = Field(default="custom", min_length=1)
+    source: str = Field(default="external_webhook", min_length=1)
+    sceneId: str | None = None
+    message: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class _ConnectionState:
@@ -161,7 +222,7 @@ def create_app(
     tts_provider: BaseTTSProvider | None = None,
     asr_provider: BaseASRProvider | None = None,
 ) -> FastAPI:
-    """Create and configure the Xiaotao V3 FastAPI gateway application."""
+    """Create and configure the Xiaotao V3/V4 FastAPI gateway application."""
     load_env_file()
 
     llm = llm_provider or create_llm_provider_from_env()
@@ -169,7 +230,7 @@ def create_app(
     asr = asr_provider or create_asr_provider_from_env()
 
     application = FastAPI(
-        title="Xiaotao V3 Full-Duplex Voice & Agent Gateway",
+        title="Xiaotao V4 Full-Duplex Voice & Agent Gateway",
         version=GATEWAY_VERSION,
         docs_url="/docs",
         redoc_url=None,
@@ -185,13 +246,16 @@ def create_app(
         allow_headers=["*"],
     )
 
+    active_connections: set[_ConnectionState] = set()
+
     application.state.llm_provider = llm
     application.state.tts_provider = tts
     application.state.asr_provider = asr
+    application.state.active_connections = active_connections
 
     def build_capabilities_payload() -> dict[str, Any]:
         return {
-            "protocolVersion": "3.0",
+            "protocolVersion": "4.0",
             "ttsEnabled": tts.enabled,
             "ttsProvider": tts.name,
             "asrEnabled": asr.enabled,
@@ -201,6 +265,10 @@ def create_app(
             "llmProvider": llm.name,
             "defaultModel": llm.default_model,
             "bargeInSupported": True,
+            "inlineMultiMood": True,
+            "safetyGuardrail": True,
+            "openAiCompatEndpoint": "/v1/chat/completions",
+            "webhookEndpoint": "/api/webhooks/trigger",
         }
 
     @application.get("/health")
@@ -212,6 +280,7 @@ def create_app(
             "asrProvider": asr.name,
             "ttsProvider": tts.name,
             "supportsEmotionAsr": bool(asr.supports_emotion_asr),
+            "onlineClients": sum(1 for c in active_connections if not c.closed),
             "providers": {
                 "llm": llm.name,
                 "tts": tts.name,
@@ -223,6 +292,292 @@ def create_app(
     async def capabilities() -> dict[str, Any]:
         return build_capabilities_payload()
 
+    @application.post("/v1/chat/completions")
+    async def openai_chat_completions(req: OpenAIChatCompletionRequest) -> Any:
+        """OpenAI-compatible Chat Completions endpoint (streaming + non-streaming).
+
+        Protected by the independent psychological safety guardrail and guaranteed
+        not to leak any configured API keys.
+        """
+        resolved_model = (req.model or "").strip() or llm.default_model
+        completion_id = f"chatcmpl-{create_id('xt')}"
+        created_ts = int(time.time())
+
+        last_user_text = _extract_last_user_text(req.messages)
+        safety = evaluate_user_input_safety(last_user_text)
+
+        if safety.get("triggered"):
+            safety_meta = {
+                "triggered": True,
+                "severity": safety["severity"],
+                "category": safety["category"],
+                "resources": safety["resources"],
+            }
+            reply_text = safety["replyText"]
+
+            if req.stream:
+                async def _safety_sse_gen():
+                    role_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": resolved_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(role_chunk, ensure_ascii=False)}\n\n"
+
+                    content_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": resolved_model,
+                        "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": None}],
+                        "safety_intervention": safety_meta,
+                    }
+                    yield f"data: {json.dumps(content_chunk, ensure_ascii=False)}\n\n"
+
+                    stop_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": resolved_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "safety_intervention": safety_meta,
+                    }
+                    yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _safety_sse_gen(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created_ts,
+                    "model": resolved_model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": reply_text,
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                    },
+                    "safety_intervention": safety_meta,
+                },
+            )
+
+        if not llm.is_configured:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "message": "服务端未配置 LLM API Key（请在 server/.env 中配置或切换本地 Ollama / mock 模式）。",
+                        "type": "missing_api_key",
+                        "code": "missing_api_key",
+                    }
+                },
+            )
+
+        chat_messages = [{"role": m.role, "content": m.content} for m in req.messages]
+
+        if req.stream:
+            async def _sse_gen():
+                splitter = StreamingSentenceSplitter()
+                role_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": resolved_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(role_chunk, ensure_ascii=False)}\n\n"
+
+                try:
+                    async for raw_delta in llm.stream_chat(chat_messages, model=resolved_model):
+                        res = splitter.push(raw_delta)
+                        if res.text_delta:
+                            chunk_obj = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": resolved_model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": res.text_delta},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
+
+                    tail = splitter.flush()
+                    if tail.text_delta:
+                        chunk_obj = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": resolved_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": tail.text_delta},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n"
+
+                    stop_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": resolved_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                except LLMProviderError as exc:
+                    err_obj = {
+                        "error": {
+                            "message": _sanitize_public_text(exc.message),
+                            "type": exc.reason,
+                            "code": exc.code,
+                        }
+                    }
+                    yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                except Exception as exc:
+                    err_obj = {
+                        "error": {
+                            "message": _sanitize_public_text(f"网关流式响应异常：{exc}"),
+                            "type": "internal_error",
+                            "code": "internal_error",
+                        }
+                    }
+                    yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                _sse_gen(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        # Non-streaming OpenAI chat completion
+        splitter = StreamingSentenceSplitter()
+        try:
+            async for raw_delta in llm.stream_chat(chat_messages, model=resolved_model):
+                splitter.push(raw_delta)
+            splitter.flush()
+        except LLMProviderError as exc:
+            return JSONResponse(
+                status_code=exc.status or 502,
+                content={
+                    "error": {
+                        "message": _sanitize_public_text(exc.message),
+                        "type": exc.reason,
+                        "code": exc.code,
+                    }
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "message": _sanitize_public_text(f"网关处理异常：{exc}"),
+                        "type": "internal_error",
+                        "code": "internal_error",
+                    }
+                },
+            )
+
+        clean_reply = splitter.full_text
+        return JSONResponse(
+            status_code=200,
+            content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created_ts,
+                "model": resolved_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": clean_reply,
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+                "xiaotao_meta": {
+                    "mood": splitter.detected_mood or infer_fallback_mood(clean_reply),
+                    "expr": splitter.detected_expr,
+                },
+            },
+        )
+
+    @application.post("/api/webhooks/trigger")
+    async def webhook_trigger(req: WebhookTriggerRequest) -> dict[str, Any]:
+        """Broadcast external webhook triggers (NFC stickers, iOS Shortcuts, cron) to online WS clients."""
+        event_id = create_id("evt")
+        ts = now_ms()
+        snapshot_conns = [c for c in list(active_connections) if not c.closed]
+        online_clients = len(snapshot_conns)
+
+        trigger_payload: dict[str, Any] = {
+            "event": req.event,
+            "source": req.source,
+            "sceneId": req.sceneId,
+            "message": req.message,
+            "data": req.payload,
+        }
+
+        delivered = 0
+        for conn in snapshot_conns:
+            evt = make_event(
+                event_type="webhook_trigger",
+                session_id=conn.active_session_id,
+                turn_id=conn.active_turn_id,
+                run_id=None,
+                scene_revision=conn.current_scene_revision,
+                payload=trigger_payload,
+                event_id=event_id,
+                ts=ts,
+            )
+            if await conn.send_event(evt):
+                delivered += 1
+
+        return {
+            "ok": True,
+            "status": "accepted",
+            "event": req.event,
+            "source": req.source,
+            "onlineClients": online_clients,
+            "deliveredClients": delivered,
+            "eventId": event_id,
+            "ts": ts,
+        }
+
     async def run_turn_pipeline(
         state: _ConnectionState,
         msg: TurnStartMessage,
@@ -230,22 +585,112 @@ def create_app(
     ) -> None:
         started_at = time.monotonic()
         splitter = StreamingSentenceSplitter()
-        action_emitted = False
         detected_mood: str | None = None
+        detected_expr: str | None = None
         detected_action_id: str | None = None
+        last_emitted_pair: tuple[str | None, str | None] = (None, None)
+        has_explicit_tag = False
+        action_emitted_count = 0
+        enqueued_sentence_count = 0
         tts_warnings: list[str] = []
         audio_seq = 0
+
+        # Independent psychological crisis guardrail (runs before LLM roleplay)
+        last_user_text = _extract_last_user_text(msg.messages)
+        safety = evaluate_user_input_safety(last_user_text)
+        if safety.get("triggered"):
+            safety_meta: dict[str, Any] = {
+                "triggered": True,
+                "severity": safety["severity"],
+                "category": safety["category"],
+                "resources": safety["resources"],
+            }
+            reply_text = safety["replyText"]
+
+            action_evt = make_event(
+                event_type=EVENT_TYPES.MODEL_ACTION,
+                session_id=msg.sessionId,
+                turn_id=msg.turnId,
+                run_id=msg.runId,
+                scene_revision=scene_revision,
+                action_id="lower_voice",
+                payload={
+                    "mood": "soft",
+                    "action": "lower_voice",
+                    "expr": None,
+                    "seq": 1,
+                },
+            )
+            await state.send_if_current(action_evt, run_id=msg.runId, scene_revision=scene_revision)
+
+            chunk_evt = make_event(
+                event_type=EVENT_TYPES.MODEL_CHUNK,
+                session_id=msg.sessionId,
+                turn_id=msg.turnId,
+                run_id=msg.runId,
+                scene_revision=scene_revision,
+                payload={
+                    "delta": reply_text,
+                    "text": reply_text,
+                    "safety_intervention": safety_meta,
+                },
+            )
+            await state.send_if_current(chunk_evt, run_id=msg.runId, scene_revision=scene_revision)
+
+            latency_ms = int((time.monotonic() - started_at) * 1000)
+            done_evt = make_event(
+                event_type=EVENT_TYPES.MODEL_DONE,
+                session_id=msg.sessionId,
+                turn_id=msg.turnId,
+                run_id=msg.runId,
+                scene_revision=scene_revision,
+                payload={
+                    "text": reply_text,
+                    "mood": "soft",
+                    "expr": None,
+                    "action": "lower_voice",
+                    "audioChunks": 0,
+                    "latencyMs": latency_ms,
+                    "safety_intervention": safety_meta,
+                },
+            )
+            await state.send_if_current(done_evt, run_id=msg.runId, scene_revision=scene_revision)
+            async with state.send_lock:
+                if state.active_run_id == msg.runId:
+                    state.active_run_id = None
+                    state.active_task = None
+            return
 
         use_tts = bool(msg.enableTts and tts.enabled)
         tts_queue: asyncio.Queue[tuple[str, str | None] | None] = asyncio.Queue()
 
-        async def emit_action(mood: str) -> None:
-            nonlocal action_emitted, detected_mood, detected_action_id
-            if not mood or action_emitted:
+        async def emit_action(
+            mood: str,
+            expr: str | None = None,
+            *,
+            seq: int | None = None,
+            explicit: bool = False,
+        ) -> None:
+            nonlocal detected_mood, detected_expr, detected_action_id
+            nonlocal last_emitted_pair, has_explicit_tag, action_emitted_count
+            if not mood:
                 return
-            action_emitted = True
-            detected_mood = mood
-            detected_action_id = map_mood_to_action(mood)
+            norm_mood = mood.strip().lower()
+            if not norm_mood:
+                return
+            norm_expr = expr.strip().lower() if isinstance(expr, str) and expr.strip() else None
+
+            if (norm_mood, norm_expr) == last_emitted_pair:
+                return
+
+            last_emitted_pair = (norm_mood, norm_expr)
+            detected_mood = norm_mood
+            detected_expr = norm_expr
+            detected_action_id = map_mood_to_action(norm_mood)
+            action_emitted_count += 1
+            if explicit:
+                has_explicit_tag = True
+
             evt = make_event(
                 event_type=EVENT_TYPES.MODEL_ACTION,
                 session_id=msg.sessionId,
@@ -256,6 +701,8 @@ def create_app(
                 payload={
                     "mood": detected_mood,
                     "action": detected_action_id,
+                    "expr": detected_expr,
+                    "seq": seq if seq is not None else max(1, enqueued_sentence_count + 1),
                 },
             )
             await state.send_if_current(evt, run_id=msg.runId, scene_revision=scene_revision)
@@ -292,6 +739,7 @@ def create_app(
                         "audioBase64": chunk.audio_base64,
                         "text": chunk.text,
                         "durationMs": chunk.duration_ms,
+                        "mood": active_mood,
                     },
                 )
                 sent = await state.send_if_current(evt, run_id=msg.runId, scene_revision=scene_revision)
@@ -310,8 +758,11 @@ def create_app(
                     return
 
                 res = splitter.push(raw_delta)
-                if res.mood:
-                    await emit_action(res.mood)
+                if res.mood_events:
+                    for ev in res.mood_events:
+                        await emit_action(ev.mood, ev.expr, seq=ev.sentence_seq, explicit=True)
+                elif res.mood:
+                    await emit_action(res.mood, res.expr, seq=max(1, enqueued_sentence_count + 1), explicit=True)
 
                 if res.text_delta:
                     chunk_evt = make_event(
@@ -331,20 +782,27 @@ def create_app(
                     if not sent:
                         return
 
-                    if not action_emitted and len(splitter.full_text) >= 18:
+                    if not has_explicit_tag and action_emitted_count == 0 and len(splitter.full_text) >= 18:
                         inferred = infer_fallback_mood(splitter.full_text)
                         if inferred and inferred != "idle":
-                            await emit_action(inferred)
+                            await emit_action(inferred, None, seq=1, explicit=False)
 
-                if use_tts and res.sentences:
-                    active_mood = detected_mood or infer_fallback_mood(splitter.full_text)
+                if res.sentences:
+                    fallback_mood = detected_mood or infer_fallback_mood(splitter.full_text)
                     for sentence in res.sentences:
-                        tts_queue.put_nowait((sentence, active_mood))
+                        enqueued_sentence_count += 1
+                        if use_tts:
+                            per_sentence_mood = getattr(sentence, "mood", None) or fallback_mood
+                            tts_queue.put_nowait((str(sentence), per_sentence_mood))
 
             # Flush trailing buffers
             tail = splitter.flush()
-            if tail.mood:
-                await emit_action(tail.mood)
+            if tail.mood_events:
+                for ev in tail.mood_events:
+                    await emit_action(ev.mood, ev.expr, seq=ev.sentence_seq, explicit=True)
+            elif tail.mood:
+                await emit_action(tail.mood, tail.expr, seq=max(1, enqueued_sentence_count + 1), explicit=True)
+
             if tail.text_delta:
                 chunk_evt = make_event(
                     event_type=EVENT_TYPES.MODEL_CHUNK,
@@ -370,15 +828,18 @@ def create_app(
                     reason="empty_reply",
                 )
 
-            if not action_emitted:
+            if not has_explicit_tag and action_emitted_count == 0:
                 inferred = infer_fallback_mood(splitter.full_text)
                 if inferred:
-                    await emit_action(inferred)
+                    await emit_action(inferred, None, seq=1, explicit=False)
 
-            if use_tts and tail.sentences:
-                active_mood = detected_mood or infer_fallback_mood(splitter.full_text)
+            if tail.sentences:
+                fallback_mood = detected_mood or infer_fallback_mood(splitter.full_text)
                 for sentence in tail.sentences:
-                    tts_queue.put_nowait((sentence, active_mood))
+                    enqueued_sentence_count += 1
+                    if use_tts:
+                        per_sentence_mood = getattr(sentence, "mood", None) or fallback_mood
+                        tts_queue.put_nowait((str(sentence), per_sentence_mood))
 
             if tts_task is not None:
                 tts_queue.put_nowait(None)
@@ -388,6 +849,7 @@ def create_app(
             done_payload: dict[str, Any] = {
                 "text": splitter.full_text,
                 "mood": detected_mood,
+                "expr": detected_expr,
                 "action": detected_action_id,
                 "audioChunks": audio_seq,
                 "latencyMs": latency_ms,
@@ -416,7 +878,7 @@ def create_app(
                 run_id=msg.runId,
                 scene_revision=scene_revision,
                 payload={
-                    "message": exc.message,
+                    "message": _sanitize_public_text(exc.message),
                     "status": exc.status,
                     "code": exc.code,
                     "reason": exc.reason,
@@ -434,7 +896,7 @@ def create_app(
                 run_id=msg.runId,
                 scene_revision=scene_revision,
                 payload={
-                    "message": f"网关处理异常：{exc}",
+                    "message": _sanitize_public_text(f"网关处理异常：{exc}"),
                     "status": 500,
                     "code": "internal_error",
                     "reason": "internal_error",
@@ -460,6 +922,7 @@ def create_app(
     async def ws_chat(websocket: WebSocket) -> None:
         await websocket.accept()
         state = _ConnectionState(websocket)
+        active_connections.add(state)
 
         # Advertise server capabilities immediately on connect
         cap_evt = make_event(
@@ -568,6 +1031,7 @@ def create_app(
             pass
         finally:
             state.closed = True
+            active_connections.discard(state)
             await state.cancel_active_run(reason="disconnect", emit_aborted=False)
 
     return application
