@@ -1,0 +1,354 @@
+// DeepSeek Chat Completions text adapter (SSE streaming + JSON fallback).
+// Emits standardized event envelopes (MODEL_ACTION, MODEL_CHUNK, MODEL_DONE, MODEL_ERROR, MODEL_ABORTED).
+
+import { EVENT_TYPES, createEvent } from '../core/events.js';
+import { mapMoodToAction } from '../config/scenes.js';
+import { DEFAULT_MODEL, createMoodTagStreamParser } from './modelAdapter.js';
+
+export const DEFAULT_DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
+
+const REASONING_EFFORT_NONE_MODELS = new Set(['deepseek-flash', 'deepseek-v4-pro']);
+
+export function formatDeepSeekHttpError(status, detail = '') {
+  const cleanDetail = typeof detail === 'string' ? detail.trim() : '';
+  if (status === 401) {
+    return 'API Key 无效或已过期，请点右上角“API Key”核对后再试。';
+  }
+  if (status === 402) {
+    return 'DeepSeek 账户余额不足，请先到 DeepSeek 开放平台充值。';
+  }
+  if (status === 429) {
+    return '请求太频繁或触发限流，请稍等几秒再试。';
+  }
+  if (status === 404 || status === 400) {
+    return `接口返回错误 (${status})：${cleanDetail || '模型名称或参数不受支持，可在 API Key 面板切换模型试试。'}`;
+  }
+  return `请求失败 (${status})：${cleanDetail || '请稍后重试。'}`;
+}
+
+export function formatDeepSeekNetworkError(err) {
+  const rawMessage = err && typeof err.message === 'string' ? err.message : '';
+  const isFetchFailure =
+    rawMessage === 'Failed to fetch' ||
+    /failed to fetch/i.test(rawMessage) ||
+    /networkerror/i.test(rawMessage) ||
+    /load failed/i.test(rawMessage);
+
+  if (isFetchFailure) {
+    return '网络请求失败（Failed to fetch）：请检查网络，或确认当前打开环境未拦截外网请求（建议直接用手机/电脑浏览器打开本页面）。';
+  }
+  return rawMessage || '请求出错，请稍后重试。';
+}
+
+function isAbortError(err, signal) {
+  if (signal && signal.aborted) return true;
+  if (!err || typeof err !== 'object') return false;
+  return err.name === 'AbortError' || err.code === 'ABORT_ERR';
+}
+
+export function createDeepSeekTextAdapter({
+  apiUrl = DEFAULT_DEEPSEEK_API_URL,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  async function streamTurn({
+    apiKey,
+    model = DEFAULT_MODEL,
+    messages = [],
+    runId = null,
+    sceneRevision = 1,
+    sessionId = 'default_session',
+    turnId = 0,
+    signal,
+    onChunk,
+    onAction,
+    onDone,
+    onError,
+    onAborted
+  } = {}) {
+    const startedAt = Date.now();
+    const resolvedModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_MODEL;
+    const normalizedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+
+    let replyText = '';
+    let detectedMood = null;
+    let detectedActionId = null;
+    let actionEmitted = false;
+    let finished = false;
+
+    const moodParser = createMoodTagStreamParser();
+
+    function emitAction(mood) {
+      if (!mood || actionEmitted) return;
+      actionEmitted = true;
+      detectedMood = mood;
+      detectedActionId = mapMoodToAction(mood);
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_ACTION,
+        actionId: detectedActionId,
+        payload: {
+          mood: detectedMood,
+          action: detectedActionId
+        }
+      });
+      onAction?.(event);
+    }
+
+    function emitChunk(textDelta) {
+      if (!textDelta) return;
+      replyText += textDelta;
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_CHUNK,
+        payload: {
+          delta: textDelta,
+          text: replyText
+        }
+      });
+      onChunk?.(event);
+    }
+
+    function handleParsedResult(parsed) {
+      if (!parsed) return;
+      if (parsed.mood) {
+        emitAction(parsed.mood);
+      }
+      if (parsed.textDelta) {
+        emitChunk(parsed.textDelta);
+      }
+    }
+
+    function finishAborted() {
+      if (finished) return { ok: false, aborted: true, text: replyText, mood: detectedMood, actionId: detectedActionId };
+      finished = true;
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_ABORTED,
+        payload: {
+          reason: 'aborted',
+          partialText: replyText,
+          hasPartialText: Boolean(replyText.trim()),
+          latencyMs: Date.now() - startedAt
+        }
+      });
+      onAborted?.(event);
+      return {
+        ok: false,
+        aborted: true,
+        text: replyText,
+        mood: detectedMood,
+        actionId: detectedActionId,
+        event
+      };
+    }
+
+    function finishError(message, { status = null, code = 'model_error', reason = 'request_failed' } = {}) {
+      if (finished) return { ok: false, aborted: false, text: replyText, error: message, status };
+      finished = true;
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_ERROR,
+        payload: {
+          message,
+          status,
+          code,
+          reason,
+          latencyMs: Date.now() - startedAt
+        }
+      });
+      onError?.(event);
+      return {
+        ok: false,
+        aborted: false,
+        text: replyText,
+        mood: detectedMood,
+        actionId: detectedActionId,
+        error: message,
+        status,
+        event
+      };
+    }
+
+    function finishDone() {
+      if (finished) return { ok: true, aborted: false, text: replyText, mood: detectedMood, actionId: detectedActionId };
+      finished = true;
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_DONE,
+        payload: {
+          text: replyText,
+          mood: detectedMood,
+          action: detectedActionId,
+          latencyMs: Date.now() - startedAt
+        }
+      });
+      onDone?.(event);
+      return {
+        ok: true,
+        aborted: false,
+        text: replyText,
+        mood: detectedMood,
+        actionId: detectedActionId,
+        event
+      };
+    }
+
+    if (signal?.aborted) {
+      return finishAborted();
+    }
+
+    if (!normalizedKey) {
+      return finishError('请先填写并保存 DeepSeek API Key。', {
+        status: 401,
+        code: 'missing_api_key',
+        reason: 'missing_api_key'
+      });
+    }
+
+    if (typeof fetchImpl !== 'function') {
+      return finishError('当前环境不支持网络请求（fetch 不可用）。', {
+        code: 'fetch_unavailable',
+        reason: 'fetch_unavailable'
+      });
+    }
+
+    const payload = {
+      model: resolvedModel,
+      messages,
+      stream: true
+    };
+    if (REASONING_EFFORT_NONE_MODELS.has(resolvedModel)) {
+      payload.reasoning_effort = 'none';
+    }
+
+    const parseSseLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(dataStr);
+        const delta = parsed?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta.length > 0) {
+          handleParsedResult(moodParser.push(delta));
+        }
+      } catch {
+        // Ignore malformed SSE JSON fragments
+      }
+    };
+
+    try {
+      const res = await fetchImpl(apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${normalizedKey}`
+        },
+        body: JSON.stringify(payload),
+        signal
+      });
+
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errJson = await res.json();
+          detail = errJson?.error?.message || errJson?.message || '';
+        } catch {
+          detail = await res.text().catch(() => '');
+        }
+        const errMsg = formatDeepSeekHttpError(res.status, detail);
+        return finishError(errMsg, {
+          status: res.status,
+          code: `http_${res.status}`,
+          reason: 'http_error'
+        });
+      }
+
+      const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+
+      if (contentType.includes('application/json') || !res.body || typeof res.body.getReader !== 'function') {
+        const data = await res.json();
+        const rawContent = data?.choices?.[0]?.message?.content || '';
+        if (typeof rawContent === 'string' && rawContent.length > 0) {
+          handleParsedResult(moodParser.push(rawContent));
+        }
+        handleParsedResult(moodParser.flush());
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              try {
+                await reader.cancel();
+              } catch {}
+              return finishAborted();
+            }
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const rawLine of lines) {
+              parseSseLine(rawLine);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            parseSseLine(buffer);
+          }
+          handleParsedResult(moodParser.flush());
+        } finally {
+          try {
+            reader.releaseLock?.();
+          } catch {}
+        }
+      }
+
+      if (signal?.aborted) {
+        return finishAborted();
+      }
+
+      if (!replyText.trim()) {
+        return finishError('没有收到有效回复，请重试。', {
+          code: 'empty_reply',
+          reason: 'empty_reply'
+        });
+      }
+
+      return finishDone();
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        return finishAborted();
+      }
+      const message = formatDeepSeekNetworkError(err);
+      return finishError(message, {
+        code: 'network_error',
+        reason: 'network_error'
+      });
+    }
+  }
+
+  return {
+    name: 'deepseek-text',
+    streamTurn
+  };
+}

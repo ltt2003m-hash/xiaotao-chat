@@ -1,0 +1,1079 @@
+// Main application entry point: wires diagnostics, memoryStore, sceneKernel,
+// model adapters (DeepSeek text + Realtime voice fallback), playbackEngine,
+// and minimal mobile-first views (stageView, chatView, drawerView).
+
+import { EPISODE_TITLE, OPENING_MESSAGE, SYSTEM_PROMPT } from './config/persona.js';
+import { parseSceneFromUrl } from './config/scenes.js';
+import { createId } from './core/events.js';
+import { createSceneKernel } from './core/sceneKernel.js';
+import {
+  ARCHIVE_SCHEMA_VERSION,
+  LEGACY_HISTORY_KEYS,
+  createMemoryStore
+} from './core/memoryStore.js';
+import {
+  buildBoundedContext,
+  clearApiKey,
+  getApiKey,
+  getModel,
+  getRememberKeyFlag,
+  setApiKey,
+  setModel
+} from './adapters/modelAdapter.js';
+import { createDeepSeekTextAdapter } from './adapters/deepseekText.js';
+import { createRealtimeVoiceAdapter } from './adapters/realtimeVoice.js';
+import { createPlaybackEngine } from './runtime/playbackEngine.js';
+import { createDiagnostics } from './runtime/diagnostics.js';
+import { createStageView } from './ui/stageView.js';
+import { createChatView } from './ui/chatView.js';
+import { createDrawerView } from './ui/drawerView.js';
+
+const SESSION_ID = 'default';
+const MAX_BOUNDED_MEMORIES = 12;
+const MAX_BOUNDED_TURNS = 8;
+
+function createOpeningHistory() {
+  return [
+    {
+      id: createId('msg'),
+      role: 'assistant',
+      content: OPENING_MESSAGE,
+      ts: Date.now()
+    }
+  ];
+}
+
+function formatFileStamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+}
+
+function downloadJsonFile(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function parseOfflineArchiveJson(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(`档案 JSON 格式无效：${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('档案文件格式不正确');
+  }
+  if (parsed.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
+    throw new Error(`不支持的档案版本（期望 ${ARCHIVE_SCHEMA_VERSION}）`);
+  }
+  if (!Array.isArray(parsed.confirmedMemories) || !Array.isArray(parsed.storyJournal)) {
+    throw new Error('档案缺少必要的记忆或手账列表');
+  }
+  const history = Array.isArray(parsed.history)
+    ? parsed.history.filter(
+        (m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string'
+      )
+    : [];
+  const memories = parsed.confirmedMemories.filter(
+    (m) => m && !m.deleted && typeof m.text === 'string' && m.text.trim()
+  );
+  const journal = parsed.storyJournal.filter(
+    (j) => j && typeof j.text === 'string' && j.text.trim()
+  );
+
+  return {
+    history: history.length > 0 ? history : createOpeningHistory(),
+    memories,
+    journal,
+    sceneTitle: parsed.sceneSnapshot?.sceneTitle || EPISODE_TITLE,
+    pose: parsed.sceneSnapshot?.pose || 'towel'
+  };
+}
+
+function createToastController(toastEl) {
+  let timer = null;
+  return function showToast(message, durationMs = 2600) {
+    if (!toastEl || !message) return;
+    toastEl.textContent = message;
+    toastEl.classList.remove('hidden');
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      toastEl.classList.add('hidden');
+    }, durationMs);
+  };
+}
+
+async function bootstrap() {
+  const els = {
+    statusText: document.getElementById('statusText'),
+    keyDot: document.getElementById('keyDot'),
+    toggleKeyBtn: document.getElementById('toggleKeyBtn'),
+    openDrawerBtn: document.getElementById('openDrawerBtn'),
+    resetSceneBtn: document.getElementById('resetSceneBtn'),
+    keyPanel: document.getElementById('keyPanel'),
+    apiKeyInput: document.getElementById('apiKeyInput'),
+    toggleEyeBtn: document.getElementById('toggleEyeBtn'),
+    saveKeyBtn: document.getElementById('saveKeyBtn'),
+    rememberKeyCheckbox: document.getElementById('rememberKeyCheckbox'),
+    modelSelect: document.getElementById('modelSelect'),
+    voiceEntryBtn: document.getElementById('voiceEntryBtn'),
+    clearKeyBtn: document.getElementById('clearKeyBtn'),
+    keyPanelNotice: document.getElementById('keyPanelNotice'),
+    stageContainer: document.getElementById('stageContainer'),
+    offlineBanner: document.getElementById('offlineBanner'),
+    offlineBannerText: document.getElementById('offlineBannerText'),
+    exitOfflineQuickBtn: document.getElementById('exitOfflineQuickBtn'),
+    messages: document.getElementById('messages'),
+    chatForm: document.getElementById('chatForm'),
+    msgInput: document.getElementById('msgInput'),
+    sendBtn: document.getElementById('sendBtn'),
+    outboundSummary: document.getElementById('outboundSummary'),
+    rememberModal: document.getElementById('rememberModal'),
+    rememberTextInput: document.getElementById('rememberTextInput'),
+    rememberTagsInput: document.getElementById('rememberTagsInput'),
+    rememberConfirmBtn: document.getElementById('rememberConfirmBtn'),
+    rememberCancelBtn: document.getElementById('rememberCancelBtn'),
+    rememberModalClose: document.getElementById('rememberModalClose'),
+    drawerOverlay: document.getElementById('drawerOverlay'),
+    drawerBackdrop: document.getElementById('drawerBackdrop'),
+    drawerPanel: document.getElementById('drawerPanel'),
+    toast: document.getElementById('toast')
+  };
+
+  const showToast = createToastController(els.toast);
+
+  // Core runtime modules
+  const diagnostics = createDiagnostics({ maxEvents: 1000 });
+  const memoryStore = createMemoryStore({ diagnostics });
+  await memoryStore.init();
+  await memoryStore.migrateFromLegacyLocalStorage();
+
+  const loadedSession = await memoryStore.getSession(SESSION_ID);
+  let storeRevision = loadedSession?.revision ?? 0;
+  let history =
+    Array.isArray(loadedSession?.messages) && loadedSession.messages.length > 0
+      ? loadedSession.messages
+      : createOpeningHistory();
+  let confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+  let storyJournal = await memoryStore.listJournalEntries();
+
+  const kernel = createSceneKernel({
+    initialState: loadedSession?.sceneSnapshot || null,
+    sessionId: SESSION_ID,
+    diagnostics
+  });
+
+  const urlScene = parseSceneFromUrl(window.location.search);
+  const entryResult = kernel.enterScene({
+    source: urlScene.source,
+    sceneId: urlScene.sceneId,
+    latestConfirmedMemory: confirmedMemories[0] || null
+  });
+
+  const deepseekAdapter = createDeepSeekTextAdapter();
+  const realtimeVoice = createRealtimeVoiceAdapter({
+    tokenEndpoint: null,
+    diagnostics
+  });
+
+  // Runtime coordination state
+  let sessionEpoch = 1;
+  let activeTurn = null;
+  let offlineState = {
+    active: false,
+    sourceLabel: null,
+    history: [],
+    memories: [],
+    journal: [],
+    sceneTitle: EPISODE_TITLE,
+    pose: 'towel'
+  };
+
+  // Forward declarations for UI views
+  let stageView = null;
+  let chatView = null;
+  let drawerView = null;
+
+  const playbackEngine = createPlaybackEngine({
+    kernel,
+    diagnostics,
+    onTextRender: (evt) => {
+      if (!activeTurn || activeTurn.settled) return;
+      if (evt.runId !== activeTurn.runId || evt.sceneRevision !== activeTurn.sceneRevision) return;
+      const fullText = typeof evt.payload?.text === 'string' ? evt.payload.text : '';
+      activeTurn.replyText = fullText;
+      if (fullText.trim()) {
+        activeTurn.hasReceivedText = true;
+      }
+      chatView?.updateStreamingText(evt.runId, fullText);
+    },
+    onActionRender: (_evt, actionRecord) => {
+      const snap = kernel.getSnapshot();
+      stageView?.update({
+        sceneTitle: snap.sceneTitle,
+        pose: actionRecord?.pose || snap.pose
+      });
+    },
+    onAudioStop: () => {
+      realtimeVoice.interrupt('local_stop');
+    },
+    onPlaybackStateChange: () => {
+      syncDrawerData();
+    }
+  });
+
+  // Helpers
+  function getActiveHistory() {
+    return offlineState.active ? offlineState.history : history;
+  }
+
+  function getActiveMemories() {
+    return offlineState.active ? offlineState.memories : confirmedMemories;
+  }
+
+  function getActiveJournal() {
+    return offlineState.active ? offlineState.journal : storyJournal;
+  }
+
+  function showKeyNotice(text) {
+    if (!els.keyPanelNotice) return;
+    if (!text) {
+      els.keyPanelNotice.textContent = '';
+      els.keyPanelNotice.classList.add('hidden');
+      return;
+    }
+    els.keyPanelNotice.textContent = text;
+    els.keyPanelNotice.classList.remove('hidden');
+  }
+
+  function syncHeaderAndKeyUI({ autoTogglePanel = false } = {}) {
+    const apiKey = getApiKey();
+    const model = getModel();
+    const remember = getRememberKeyFlag();
+    const hasKey = Boolean(apiKey);
+
+    if (els.apiKeyInput && document.activeElement !== els.apiKeyInput) {
+      els.apiKeyInput.value = apiKey;
+    }
+    if (els.modelSelect) {
+      els.modelSelect.value = model;
+    }
+    if (els.rememberKeyCheckbox) {
+      els.rememberKeyCheckbox.checked = remember;
+    }
+    if (els.keyDot) {
+      els.keyDot.classList.toggle('ready', hasKey);
+    }
+
+    if (els.statusText) {
+      if (offlineState.active) {
+        els.statusText.textContent = '离线只读查看';
+      } else if (activeTurn && !activeTurn.settled) {
+        els.statusText.textContent = '正在回复...';
+      } else if (hasKey) {
+        els.statusText.textContent = '在线';
+      } else {
+        els.statusText.textContent = '请填写 API Key';
+      }
+    }
+
+    if (els.resetSceneBtn) {
+      els.resetSceneBtn.disabled = offlineState.active;
+    }
+
+    if (els.offlineBanner) {
+      els.offlineBanner.classList.toggle('hidden', !offlineState.active);
+      if (offlineState.active && els.offlineBannerText) {
+        els.offlineBannerText.textContent = `离线只读查看：${offlineState.sourceLabel || '本机档案快照'}`;
+      }
+    }
+
+    if (autoTogglePanel && els.keyPanel) {
+      const shouldOpen = !hasKey && !offlineState.active;
+      els.keyPanel.classList.toggle('hidden', !shouldOpen);
+      els.toggleKeyBtn?.setAttribute('aria-expanded', String(shouldOpen));
+    }
+  }
+
+  function refreshOutboundSummary(recentOverride = null) {
+    const snap = kernel.getSnapshot();
+    const { outboundSummary } = buildBoundedContext({
+      personaPrompt: SYSTEM_PROMPT,
+      includeStageHint: true,
+      sceneState: snap,
+      confirmedMemories: getActiveMemories(),
+      recentMessages: recentOverride || getActiveHistory(),
+      maxMemories: MAX_BOUNDED_MEMORIES,
+      maxTurns: MAX_BOUNDED_TURNS
+    });
+    chatView?.setOutboundSummary(outboundSummary.summaryText);
+    return outboundSummary;
+  }
+
+  function syncDrawerData() {
+    drawerView?.update({
+      memories: getActiveMemories(),
+      journal: getActiveJournal(),
+      isOfflineReadOnly: offlineState.active,
+      offlineSourceLabel: offlineState.sourceLabel,
+      diagnosticsMetrics: diagnostics.getMetrics()
+    });
+  }
+
+  async function persistSessionSafe({ eventId = createId('save') } = {}) {
+    if (offlineState.active) return { ok: false, reason: 'offline_read_only' };
+    const snap = kernel.getSnapshot();
+
+    let res = await memoryStore.saveSession({
+      sessionId: SESSION_ID,
+      messages: history,
+      sceneSnapshot: snap,
+      expectedRevision: storeRevision,
+      eventId
+    });
+
+    if (!res.ok && res.reason === 'revision_conflict') {
+      const latest = await memoryStore.getSession(SESSION_ID);
+      if (latest) {
+        storeRevision = latest.revision;
+      }
+      res = await memoryStore.saveSession({
+        sessionId: SESSION_ID,
+        messages: history,
+        sceneSnapshot: snap,
+        expectedRevision: storeRevision,
+        eventId: createId('save_retry')
+      });
+    }
+
+    if (res.ok && typeof res.revision === 'number') {
+      storeRevision = res.revision;
+    }
+    return res;
+  }
+
+  async function reloadFromStore() {
+    const [latestSession, latestMemories, latestJournal] = await Promise.all([
+      memoryStore.getSession(SESSION_ID),
+      memoryStore.listConfirmedMemories({ includeDeleted: false }),
+      memoryStore.listJournalEntries()
+    ]);
+
+    confirmedMemories = latestMemories;
+    storyJournal = latestJournal;
+
+    if (latestSession) {
+      storeRevision = latestSession.revision;
+      history =
+        Array.isArray(latestSession.messages) && latestSession.messages.length > 0
+          ? latestSession.messages
+          : createOpeningHistory();
+      if (latestSession.sceneSnapshot) {
+        kernel.hydrate(latestSession.sceneSnapshot);
+      }
+    } else {
+      storeRevision = 0;
+      history = createOpeningHistory();
+    }
+
+    if (!offlineState.active) {
+      const snap = kernel.getSnapshot();
+      stageView?.update({
+        sceneTitle: snap.sceneTitle,
+        pose: snap.pose,
+        nightAmbience: snap.nightAmbience,
+        draftWatchEnabled: snap.draftWatchEnabled
+      });
+      chatView?.renderMessages(history, { episodeTitle: snap.sceneTitle });
+      refreshOutboundSummary();
+      syncDrawerData();
+      syncHeaderAndKeyUI();
+    }
+  }
+
+  async function selectPrioritizedMemories(queryText) {
+    const relevant = await memoryStore.queryRelevantMemories(queryText, {
+      limit: MAX_BOUNDED_MEMORIES
+    });
+    const seen = new Set(relevant.map((m) => m.id));
+    const merged = [...relevant];
+    for (const mem of confirmedMemories) {
+      if (merged.length >= MAX_BOUNDED_MEMORIES) break;
+      if (!seen.has(mem.id)) {
+        seen.add(mem.id);
+        merged.push(mem);
+      }
+    }
+    return merged;
+  }
+
+  // Stop active generation synchronously via playbackEngine
+  function stopActiveTurn(reason = 'user_stop') {
+    const turn = activeTurn;
+    if (!turn || turn.settled) {
+      playbackEngine.clearPendingTimers();
+      return;
+    }
+
+    turn.stoppedLocally = true;
+    turn.stopReason = reason;
+    turn.settled = true;
+
+    playbackEngine.stopLocal({
+      abortController: turn.abortController,
+      reason
+    });
+
+    const partialText = typeof turn.replyText === 'string' ? turn.replyText : '';
+
+    if (reason === 'user_stop') {
+      if (partialText.trim()) {
+        const assistantMsg = {
+          id: createId('msg'),
+          role: 'assistant',
+          content: partialText,
+          ts: Date.now(),
+          turnId: turn.turnId
+        };
+        history.push(turn.userMsg, assistantMsg);
+        chatView.finalizeStreamingTurn(turn.runId, assistantMsg);
+        persistSessionSafe({ eventId: createId('stop_save') }).catch(() => {});
+      } else {
+        chatView.removeStreamingTurn(turn.runId);
+        chatView.restoreUnsentTextIfEmpty(turn.userText);
+      }
+    } else {
+      chatView.removeStreamingTurn(turn.runId);
+    }
+
+    activeTurn = null;
+    chatView.setGenerating(false);
+    syncHeaderAndKeyUI();
+    refreshOutboundSummary();
+    syncDrawerData();
+  }
+
+  // Send a user turn with bounded context and strict runId/sceneRevision protection
+  async function handleSend(rawText) {
+    if (offlineState.active) return;
+    if (activeTurn && !activeTurn.settled) {
+      stopActiveTurn('user_stop');
+      return;
+    }
+
+    const text = typeof rawText === 'string' ? rawText.trim() : '';
+    if (!text) return;
+
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      els.keyPanel?.classList.remove('hidden');
+      els.toggleKeyBtn?.setAttribute('aria-expanded', 'true');
+      els.apiKeyInput?.focus();
+      chatView.showError('请先填写并保存 DeepSeek API Key。');
+      return;
+    }
+
+    const prioritizedMemories = await selectPrioritizedMemories(text);
+    const userMsg = {
+      id: createId('msg'),
+      role: 'user',
+      content: text,
+      ts: Date.now()
+    };
+
+    const preTurnSnap = kernel.getSnapshot();
+    const bounded = buildBoundedContext({
+      personaPrompt: SYSTEM_PROMPT,
+      includeStageHint: true,
+      sceneState: preTurnSnap,
+      confirmedMemories: prioritizedMemories,
+      recentMessages: [...history, userMsg],
+      maxMemories: MAX_BOUNDED_MEMORIES,
+      maxTurns: MAX_BOUNDED_TURNS
+    });
+
+    const turnMeta = kernel.startTurn();
+    const { runId, turnId, sceneRevision } = turnMeta;
+    const abortController = new AbortController();
+    const turnEpoch = sessionEpoch;
+
+    const turnContext = {
+      runId,
+      turnId,
+      sceneRevision,
+      epoch: turnEpoch,
+      userText: text,
+      userMsg,
+      replyText: '',
+      hasReceivedText: false,
+      abortController,
+      settled: false,
+      stoppedLocally: false,
+      stopReason: null
+    };
+    activeTurn = turnContext;
+
+    chatView.setInputValue('');
+    chatView.appendStreamingTurn(runId, userMsg);
+    chatView.setGenerating(true);
+    chatView.setOutboundSummary(bounded.outboundSummary.summaryText);
+    syncHeaderAndKeyUI();
+
+    try {
+      const result = await deepseekAdapter.streamTurn({
+        apiKey,
+        model: getModel(),
+        messages: bounded.messages,
+        runId,
+        sceneRevision,
+        sessionId: SESSION_ID,
+        turnId,
+        signal: abortController.signal,
+        onAction: (actionEvt) => {
+          playbackEngine.enqueueAction(actionEvt);
+        },
+        onChunk: (chunkEvt) => {
+          playbackEngine.enqueueTextDelta(chunkEvt);
+        }
+      });
+
+      // Ignore any stale resolution after stopLocal, scene reset, archive import, or clearAll
+      if (turnContext.settled || turnEpoch !== sessionEpoch || offlineState.active) {
+        return;
+      }
+
+      const currentSnap = kernel.getSnapshot();
+      const stillCurrent =
+        currentSnap.activeRunId === runId && currentSnap.sceneRevision === sceneRevision;
+
+      if (!stillCurrent) {
+        turnContext.settled = true;
+        chatView.removeStreamingTurn(runId);
+        return;
+      }
+
+      if (result.ok && typeof result.text === 'string' && result.text.trim()) {
+        const fin = kernel.finishTurn({ runId, sceneRevision });
+        turnContext.settled = true;
+        if (!fin.ok) {
+          chatView.removeStreamingTurn(runId);
+          return;
+        }
+
+        const assistantMsg = {
+          id: createId('msg'),
+          role: 'assistant',
+          content: result.text,
+          ts: Date.now(),
+          turnId
+        };
+        history.push(userMsg, assistantMsg);
+        chatView.finalizeStreamingTurn(runId, assistantMsg);
+        await persistSessionSafe({ eventId: createId('turn_save') });
+        return;
+      }
+
+      if (result.aborted) {
+        turnContext.settled = true;
+        const partial = typeof result.text === 'string' ? result.text : turnContext.replyText;
+        kernel.finishTurn({ runId, sceneRevision });
+        if (partial.trim()) {
+          const assistantMsg = {
+            id: createId('msg'),
+            role: 'assistant',
+            content: partial,
+            ts: Date.now(),
+            turnId
+          };
+          history.push(userMsg, assistantMsg);
+          chatView.finalizeStreamingTurn(runId, assistantMsg);
+          await persistSessionSafe({ eventId: createId('abort_save') });
+        } else {
+          chatView.removeStreamingTurn(runId);
+          chatView.restoreUnsentTextIfEmpty(text);
+        }
+        return;
+      }
+
+      // Error without valid reply: cleanly rollback unsent user text to input box
+      kernel.finishTurn({ runId, sceneRevision });
+      turnContext.settled = true;
+      chatView.removeStreamingTurn(runId);
+      chatView.restoreUnsentTextIfEmpty(text);
+      chatView.showError(result.error || '请求失败，请稍后重试。');
+    } catch (err) {
+      if (turnContext.settled || turnEpoch !== sessionEpoch) return;
+      kernel.finishTurn({ runId, sceneRevision });
+      turnContext.settled = true;
+      chatView.removeStreamingTurn(runId);
+      chatView.restoreUnsentTextIfEmpty(text);
+      chatView.showError(err?.message || '请求出错，请稍后重试。');
+    } finally {
+      if (activeTurn === turnContext) {
+        activeTurn = null;
+        chatView.setGenerating(false);
+        syncHeaderAndKeyUI();
+        refreshOutboundSummary();
+        syncDrawerData();
+      }
+    }
+  }
+
+  // Offline Read-Only Mode Transitions
+  function enterOfflineReadOnly({
+    sourceLabel = '本机当前快照',
+    offlineHistory = null,
+    offlineMemories = null,
+    offlineJournal = null,
+    sceneTitle = null,
+    pose = null
+  } = {}) {
+    if (activeTurn && !activeTurn.settled) {
+      stopActiveTurn('offline_enter');
+    }
+
+    const snap = kernel.getSnapshot();
+    offlineState = {
+      active: true,
+      sourceLabel,
+      history: offlineHistory ? offlineHistory.slice() : history.slice(),
+      memories: offlineMemories ? offlineMemories.slice() : confirmedMemories.slice(),
+      journal: offlineJournal ? offlineJournal.slice() : storyJournal.slice(),
+      sceneTitle: sceneTitle || snap.sceneTitle || EPISODE_TITLE,
+      pose: pose || snap.pose || 'towel'
+    };
+
+    stageView.update({
+      sceneTitle: offlineState.sceneTitle,
+      pose: offlineState.pose,
+      catchupHint: null
+    });
+    chatView.setOfflineReadOnly(true);
+    chatView.renderMessages(offlineState.history, { episodeTitle: offlineState.sceneTitle });
+    refreshOutboundSummary();
+    syncHeaderAndKeyUI({ autoTogglePanel: true });
+    syncDrawerData();
+    showToast(`已进入离线只读查看：${sourceLabel}`);
+  }
+
+  function exitOfflineReadOnly() {
+    if (!offlineState.active) return;
+    offlineState = {
+      active: false,
+      sourceLabel: null,
+      history: [],
+      memories: [],
+      journal: [],
+      sceneTitle: EPISODE_TITLE,
+      pose: 'towel'
+    };
+
+    const snap = kernel.getSnapshot();
+    stageView.update({
+      sceneTitle: snap.sceneTitle,
+      pose: snap.pose,
+      nightAmbience: snap.nightAmbience,
+      draftWatchEnabled: snap.draftWatchEnabled
+    });
+    chatView.setOfflineReadOnly(false);
+    chatView.renderMessages(history, { episodeTitle: snap.sceneTitle });
+    refreshOutboundSummary();
+    syncHeaderAndKeyUI({ autoTogglePanel: true });
+    syncDrawerData();
+    showToast('已退出离线只读模式');
+  }
+
+  // Mount UI Views
+  stageView = createStageView({
+    container: els.stageContainer,
+    onToggleNightAmbience: (enabled) => {
+      kernel.setPreference({ nightAmbience: enabled });
+      persistSessionSafe({ eventId: createId('pref_night') }).catch(() => {});
+    },
+    onToggleDraftWatch: (enabled) => {
+      kernel.setPreference({ draftWatchEnabled: enabled });
+      if (!enabled) {
+        chatView?.resetDraftWatch();
+      }
+      persistSessionSafe({ eventId: createId('pref_watch') }).catch(() => {});
+    }
+  });
+
+  chatView = createChatView({
+    messagesEl: els.messages,
+    formEl: els.chatForm,
+    inputEl: els.msgInput,
+    sendBtnEl: els.sendBtn,
+    outboundSummaryEl: els.outboundSummary,
+    rememberModalEl: els.rememberModal,
+    rememberTextEl: els.rememberTextInput,
+    rememberTagsEl: els.rememberTagsInput,
+    rememberConfirmBtnEl: els.rememberConfirmBtn,
+    rememberCancelBtnEl: els.rememberCancelBtn,
+    rememberCloseBtnEl: els.rememberModalClose,
+    onSend: (text) => {
+      handleSend(text);
+    },
+    onStop: () => {
+      stopActiveTurn('user_stop');
+    },
+    onRememberConfirm: async ({ text, tags, sourceTurnId }) => {
+      if (offlineState.active) return;
+      try {
+        await memoryStore.addConfirmedMemory({ text, tags, sourceTurnId });
+        confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+        refreshOutboundSummary();
+        syncDrawerData();
+        showToast('已写入「已确认记忆」');
+      } catch (err) {
+        showToast(err?.message || '保存记忆失败');
+      }
+    },
+    onDraftWatchChange: (watching) => {
+      const snap = kernel.getSnapshot();
+      stageView.setDraftWatching(Boolean(watching) && Boolean(snap.draftWatchEnabled));
+    }
+  });
+
+  drawerView = createDrawerView({
+    overlayEl: els.drawerOverlay,
+    backdropEl: els.drawerBackdrop,
+    panelEl: els.drawerPanel,
+    onAddMemory: async ({ text, tags }) => {
+      if (offlineState.active) return;
+      try {
+        await memoryStore.addConfirmedMemory({ text, tags });
+        confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+        refreshOutboundSummary();
+        syncDrawerData();
+        showToast('已新增一条确认记忆');
+      } catch (err) {
+        showToast(err?.message || '新增记忆失败');
+      }
+    },
+    onUpdateMemory: async (id, { text, tags }) => {
+      if (offlineState.active) return;
+      try {
+        await memoryStore.updateConfirmedMemory(id, { text, tags });
+        confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+        refreshOutboundSummary();
+        syncDrawerData();
+        showToast('记忆已更正');
+      } catch (err) {
+        showToast(err?.message || '更正记忆失败');
+      }
+    },
+    onDeleteMemory: async (id) => {
+      if (offlineState.active) return;
+      try {
+        await memoryStore.deleteConfirmedMemory(id);
+        confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+        refreshOutboundSummary();
+        syncDrawerData();
+        showToast('已删除该条记忆');
+      } catch (err) {
+        showToast(err?.message || '删除记忆失败');
+      }
+    },
+    onAddJournal: async ({ text }) => {
+      if (offlineState.active) return;
+      try {
+        const snap = kernel.getSnapshot();
+        await memoryStore.addJournalEntry({
+          text,
+          turnId: snap.turnCounter || null
+        });
+        storyJournal = await memoryStore.listJournalEntries();
+        syncDrawerData();
+        showToast('已记入剧情手账');
+      } catch (err) {
+        showToast(err?.message || '记录手账失败');
+      }
+    },
+    onExportArchive: async () => {
+      try {
+        const archive = await memoryStore.exportArchive({
+          sessionId: SESSION_ID,
+          includeHistory: true
+        });
+        downloadJsonFile(`xiaotao-${formatFileStamp()}.xiaotao.json`, archive);
+        syncDrawerData();
+        showToast('已导出 .xiaotao.json 档案（不含 API Key）');
+      } catch (err) {
+        showToast(err?.message || '导出档案失败');
+      }
+    },
+    onImportArchive: async (file) => {
+      if (offlineState.active) return;
+      try {
+        const rawText = await file.text();
+        if (activeTurn && !activeTurn.settled) {
+          stopActiveTurn('archive_import');
+        }
+        sessionEpoch += 1;
+        const res = await memoryStore.importArchive(rawText, { sessionId: SESSION_ID });
+        await reloadFromStore();
+        showToast(
+          `档案恢复成功：${res.counts.history} 条对话，${res.counts.confirmedMemories} 条记忆`
+        );
+      } catch (err) {
+        showToast(err?.message || '导入档案失败，原数据未改动');
+      }
+    },
+    onImportOfflinePreview: async (file) => {
+      try {
+        const rawText = await file.text();
+        const parsed = parseOfflineArchiveJson(rawText);
+        enterOfflineReadOnly({
+          sourceLabel: file.name || '已导入档案',
+          offlineHistory: parsed.history,
+          offlineMemories: parsed.memories,
+          offlineJournal: parsed.journal,
+          sceneTitle: parsed.sceneTitle,
+          pose: parsed.pose
+        });
+      } catch (err) {
+        showToast(err?.message || '无法解析档案文件');
+      }
+    },
+    onToggleOfflineMode: async (enter) => {
+      if (enter) {
+        enterOfflineReadOnly({ sourceLabel: '本机当前快照' });
+      } else {
+        exitOfflineReadOnly();
+      }
+    },
+    onExportDiagnostics: () => {
+      try {
+        const meta = diagnostics.exportMetadata();
+        downloadJsonFile(`xiaotao-diagnostics-${formatFileStamp()}.json`, meta);
+        showToast('已导出脱敏诊断元数据');
+      } catch (err) {
+        showToast(err?.message || '导出诊断失败');
+      }
+    },
+    onClearAllData: async () => {
+      const confirmed = window.confirm(
+        '确定彻底清除本机全部数据吗？对话记录、已确认记忆、剧情手账及已保存的 API Key 都会被清空。'
+      );
+      if (!confirmed) return;
+
+      if (activeTurn && !activeTurn.settled) {
+        stopActiveTurn('clear_all');
+      }
+      sessionEpoch += 1;
+
+      await memoryStore.clearAllData();
+      clearApiKey();
+      for (const legacyKey of LEGACY_HISTORY_KEYS) {
+        try {
+          window.localStorage.removeItem(legacyKey);
+        } catch {}
+      }
+      diagnostics.clear();
+
+      offlineState.active = false;
+      offlineState.sourceLabel = null;
+      confirmedMemories = [];
+      storyJournal = [];
+      storeRevision = 0;
+      history = createOpeningHistory();
+
+      const freshEntry = kernel.enterScene({
+        source: 'clear_all',
+        sceneId: urlScene.sceneId,
+        latestConfirmedMemory: null
+      });
+      await persistSessionSafe({ eventId: createId('clear_init') });
+
+      chatView.setOfflineReadOnly(false);
+      stageView.update({
+        sceneTitle: freshEntry.state.sceneTitle,
+        pose: freshEntry.state.pose,
+        nightAmbience: freshEntry.state.nightAmbience,
+        draftWatchEnabled: freshEntry.state.draftWatchEnabled,
+        catchupHint: null
+      });
+      chatView.renderMessages(history, { episodeTitle: freshEntry.state.sceneTitle });
+      refreshOutboundSummary();
+      syncHeaderAndKeyUI({ autoTogglePanel: true });
+      syncDrawerData();
+      drawerView.close();
+      showToast('已彻底清除本机全部数据');
+    }
+  });
+
+  // Subscribe kernel state -> stageView & header
+  kernel.subscribe((snap) => {
+    if (offlineState.active) return;
+    stageView.update({
+      sceneTitle: snap.sceneTitle,
+      pose: snap.pose,
+      nightAmbience: snap.nightAmbience,
+      draftWatchEnabled: snap.draftWatchEnabled
+    });
+    syncHeaderAndKeyUI();
+  });
+
+  // Multi-tab BroadcastChannel synchronization
+  memoryStore.onRemoteSync(async () => {
+    if (offlineState.active) return;
+    if (activeTurn && !activeTurn.settled) return;
+    try {
+      await reloadFromStore();
+    } catch {
+      // Ignore transient sync read errors
+    }
+  });
+
+  // Header & API Key Panel Events
+  els.toggleKeyBtn?.addEventListener('click', () => {
+    const isHidden = els.keyPanel.classList.toggle('hidden');
+    els.toggleKeyBtn.setAttribute('aria-expanded', String(!isHidden));
+    if (!isHidden) {
+      els.apiKeyInput?.focus();
+    }
+  });
+
+  els.openDrawerBtn?.addEventListener('click', () => {
+    syncDrawerData();
+    drawerView.open();
+  });
+
+  els.resetSceneBtn?.addEventListener('click', async () => {
+    if (offlineState.active) {
+      showToast('请先退出离线只读模式');
+      return;
+    }
+    const ok = window.confirm('确定重新开始《雨夜归家》这一集吗？当前对话记录会被重置（已确认记忆与手账保留）。');
+    if (!ok) return;
+
+    if (activeTurn && !activeTurn.settled) {
+      stopActiveTurn('scene_reset');
+    }
+    sessionEpoch += 1;
+
+    history = createOpeningHistory();
+    const reEntered = kernel.enterScene({
+      source: 'user_reset',
+      sceneId: urlScene.sceneId,
+      latestConfirmedMemory: confirmedMemories[0] || null
+    });
+    await persistSessionSafe({ eventId: createId('reset_save') });
+
+    stageView.update({
+      sceneTitle: reEntered.state.sceneTitle,
+      pose: reEntered.state.pose,
+      catchupHint: reEntered.catchupHint
+    });
+    chatView.renderMessages(history, { episodeTitle: reEntered.state.sceneTitle });
+    refreshOutboundSummary();
+    syncHeaderAndKeyUI();
+    syncDrawerData();
+    showToast('已重新开始《雨夜归家》');
+  });
+
+  els.toggleEyeBtn?.addEventListener('click', () => {
+    const masked = els.apiKeyInput.type === 'password';
+    els.apiKeyInput.type = masked ? 'text' : 'password';
+    els.toggleEyeBtn.textContent = masked ? '隐藏' : '显示';
+  });
+
+  els.saveKeyBtn?.addEventListener('click', () => {
+    const keyVal = els.apiKeyInput.value.trim();
+    const rememberOnDevice = Boolean(els.rememberKeyCheckbox?.checked);
+    setApiKey(keyVal, { rememberOnDevice });
+    setModel(els.modelSelect.value);
+    showKeyNotice(
+      keyVal
+        ? (rememberOnDevice
+            ? 'API Key 已保存在本机 localStorage（公用设备请记得清除）。'
+            : 'API Key 已保存在当前标签页会话（关闭标签页后自动清除）。')
+        : 'API Key 已清空。'
+    );
+    syncHeaderAndKeyUI({ autoTogglePanel: Boolean(keyVal) });
+    if (keyVal) {
+      showToast('API Key 已保存');
+    }
+  });
+
+  els.apiKeyInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      els.saveKeyBtn?.click();
+    }
+  });
+
+  els.modelSelect?.addEventListener('change', () => {
+    setModel(els.modelSelect.value);
+    showToast(`已切换模型：${els.modelSelect.value}`);
+  });
+
+  els.clearKeyBtn?.addEventListener('click', () => {
+    clearApiKey();
+    if (els.apiKeyInput) els.apiKeyInput.value = '';
+    if (els.rememberKeyCheckbox) els.rememberKeyCheckbox.checked = false;
+    showKeyNotice('已清除本机和当前会话中的 API Key。');
+    syncHeaderAndKeyUI();
+    showToast('API Key 已清除');
+  });
+
+  els.voiceEntryBtn?.addEventListener('click', async () => {
+    const snap = kernel.getSnapshot();
+    const res = await realtimeVoice.connect({
+      sessionId: SESSION_ID,
+      turnId: snap.turnCounter,
+      runId: snap.activeRunId,
+      sceneRevision: snap.sceneRevision
+    });
+    syncDrawerData();
+    if (res.fallbackToText) {
+      showKeyNotice(res.userMessage);
+      showToast(res.userMessage, 3200);
+    }
+  });
+
+  els.exitOfflineQuickBtn?.addEventListener('click', () => {
+    exitOfflineReadOnly();
+  });
+
+  // Initial render & persist opening state if needed
+  stageView.update({
+    sceneTitle: entryResult.state.sceneTitle,
+    pose: entryResult.state.pose,
+    nightAmbience: entryResult.state.nightAmbience,
+    draftWatchEnabled: entryResult.state.draftWatchEnabled,
+    catchupHint: entryResult.catchupHint
+  });
+  chatView.renderMessages(history, { episodeTitle: entryResult.state.sceneTitle });
+  refreshOutboundSummary();
+  syncHeaderAndKeyUI({ autoTogglePanel: true });
+  syncDrawerData();
+
+  if (!loadedSession || !Array.isArray(loadedSession.messages) || loadedSession.messages.length === 0) {
+    await persistSessionSafe({ eventId: createId('init_open') });
+  } else {
+    await persistSessionSafe({ eventId: createId('init_scene') });
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => {
+    bootstrap().catch((err) => {
+      console.error('Xiaotao bootstrap failed:', err);
+    });
+  });
+} else {
+  bootstrap().catch((err) => {
+    console.error('Xiaotao bootstrap failed:', err);
+  });
+}

@@ -1,0 +1,256 @@
+{
+  "schemaVersion": "xiaotao-smoke-v1",
+  "description": "小涛第一集《雨夜归家》架子冒烟回放用例集（T8，共 6 条可复现用例）",
+  "cases": [
+    {
+      "id": "case_1_rainy_entry_and_bounded_turn",
+      "title": "归家入口(?scene=rainy-home)触发 + 超过10轮历史受限上下文组装 + 正常流式回复与mood动作执行",
+      "entryQuery": "?scene=rainy-home&src=nfc_card",
+      "latestConfirmedMemory": {
+        "id": "mem_seed_latest",
+        "text": "最近降温怕冷，回家先喝热姜汤再换干拖鞋",
+        "tags": ["习惯", "保暖"],
+        "deleted": false
+      },
+      "confirmedMemories": [
+        {
+          "id": "mem_active_1",
+          "text": "最近降温怕冷，回家先喝热姜汤再换干拖鞋",
+          "tags": ["习惯"],
+          "deleted": false
+        },
+        {
+          "id": "mem_active_2",
+          "text": "排骨汤喜欢少放盐，多加两片生姜",
+          "tags": ["饮食"],
+          "deleted": false
+        },
+        {
+          "id": "mem_deleted_1",
+          "text": "已删除的旧记忆_绝对不能进入上下文",
+          "tags": ["已删除"],
+          "deleted": true
+        },
+        {
+          "id": "mem_unconfirmed_1",
+          "text": "未确认候选记忆_绝对不能进入上下文",
+          "tags": ["候选"],
+          "confirmed": false,
+          "status": "candidate"
+        }
+      ],
+      "historyTurns": 12,
+      "maxMemories": 12,
+      "maxTurns": 8,
+      "draftMessage": {
+        "role": "user",
+        "content": "这是一条正在输入框里删改的草稿_绝不上传",
+        "isDraft": true
+      },
+      "mockTurn": {
+        "mood": "towel",
+        "chunkDelayMs": 5,
+        "chunks": [
+          "“大胆！下这么大的雨也不知道提前发句信儿，",
+          "快站稳把湿头发擦干，",
+          "排骨汤和姜汤都在灶上温着呢，先喝两口暖暖身子。”"
+        ]
+      },
+      "expected": {
+        "sceneId": "rainy-home",
+        "entrySource": "nfc_card",
+        "initialPose": "towel",
+        "action": "hand_towel",
+        "poseAfterAction": "towel",
+        "towelPropAfterAction": "handed_to_user",
+        "nextActionOnComplete": "finish_action",
+        "boundedTurnCount": 8,
+        "boundedMessageCount": 16,
+        "activeMemoryCount": 2,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "droppedStaleCount": 0
+      }
+    },
+    {
+      "id": "case_2_memory_confirm_edit_delete",
+      "title": "确认记住 -> 持久化重载恢复 -> 更正措辞 -> 删除后 derived_index 失效且 queryRelevantMemories 绝不再召回",
+      "initialMemory": {
+        "text": "晚上十点后不喝浓茶，爱喝温热的桂花姜茶",
+        "tags": ["饮品偏好", "夜宵"],
+        "sourceTurnId": 2
+      },
+      "updatedMemory": {
+        "text": "雨夜回家偏爱不加糖的红枣姜汤，忌冰饮",
+        "tags": ["饮品偏好", "雨夜习惯"]
+      },
+      "journalNote": {
+        "text": "嘴上训她淋雨不打招呼，心里早把拖鞋烘得热乎乎的。",
+        "turnId": 2
+      },
+      "queries": {
+        "initialKeyword": "桂花姜茶",
+        "updatedKeyword": "红枣姜汤",
+        "staleOldKeyword": "桂花姜茶",
+        "journalOnlyKeyword": "拖鞋烘得热乎"
+      },
+      "expected": {
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "case_3_stale_stream_and_action_rejection",
+      "title": "mockAdapter 延迟推送旧 runId 文本与旧 actionId 完成回调，playbackEngine 与 sceneKernel 全部拦截",
+      "staleAction": {
+        "actionId": "act_stale_towel_001",
+        "action": "hand_towel",
+        "mood": "towel"
+      },
+      "currentTurn": {
+        "mood": "soft",
+        "chunkDelayMs": 8,
+        "chunks": [
+          "“别硬撑了，先坐沙发上靠一会儿，",
+          "天大的事都有我顶着呢，我在。”"
+        ],
+        "expectedAction": "lower_voice",
+        "expectedPose": "soft"
+      },
+      "injectedStaleText": "【旧流延迟残片_绝对禁止渲染】",
+      "disallowedAction": "jump_onto_roof_illegal",
+      "expected": {
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "minDroppedStaleCount": 5
+      }
+    },
+    {
+      "id": "case_4_local_stop_latency",
+      "title": "生成中途点击本地停止：立刻 abort、清空待播队列、切入收势/倾听态、停播延迟 <= 250ms 且旧流残片零渲染",
+      "maxStopLatencyMs": 250,
+      "targetFastStopLatencyMs": 20,
+      "runs": [
+        {
+          "label": "interrupt_hand_towel_to_finish_action",
+          "mood": "towel",
+          "chunkDelayMs": 15,
+          "queuedDelayMs": 120,
+          "lateStaleDelayMs": 75,
+          "lateStaleText": "【停播后迟到残片_towel】",
+          "chunks": [
+            "“大胆！雨下成这样还敢一路小跑回来，",
+            "先把湿外套脱了换上烘热的拖鞋，",
+            "姜汤在厨房温着呢，不准忤逆。”"
+          ],
+          "expectedRecoveryAction": "finish_action",
+          "expectedPoseAfterStop": "idle"
+        },
+        {
+          "label": "interrupt_lower_voice_to_listen",
+          "mood": "soft",
+          "chunkDelayMs": 15,
+          "queuedDelayMs": 120,
+          "lateStaleDelayMs": 75,
+          "lateStaleText": "【停播后迟到残片_soft】",
+          "chunks": [
+            "“别难过了，我是为你存在的，",
+            "受了什么委屈慢慢说给我听，",
+            "不用急，我一直都在。”"
+          ],
+          "expectedRecoveryAction": "listen",
+          "expectedPoseAfterStop": "soft"
+        }
+      ],
+      "expected": {
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "renderedAfterStop": 0
+      }
+    },
+    {
+      "id": "case_5_archive_export_no_key_and_restore",
+      "title": "设置测试 API Key 后导出档案绝不含 apiKey/sk- 字段，清空后导入完整恢复已确认记忆、手账与历史",
+      "testApiKey": "sk-test-xiaotao-secret-9876543210abcdef",
+      "injectedDirtySceneFields": {
+        "apiKey": "sk-dirty-scene-leak-attempt-11112222",
+        "accessToken": "tok-dirty-secret-33334444"
+      },
+      "memories": [
+        {
+          "text": "对芒果轻度过敏，切果盘只放苹果和雪梨",
+          "tags": ["忌口", "水果"],
+          "sourceTurnId": 1
+        },
+        {
+          "text": "加班晚归喜欢客厅留一盏暖黄小夜灯",
+          "tags": ["作息", "居家"],
+          "sourceTurnId": 3
+        }
+      ],
+      "journalEntries": [
+        {
+          "text": "听见电梯响就提前抓着干毛巾守在玄关，结果一眼看见她湿肩膀又心软了。",
+          "turnId": 1
+        },
+        {
+          "text": "被夸排骨汤鲜时嘴上说着分内之事，耳根其实红了个透。",
+          "turnId": 3
+        }
+      ],
+      "history": [
+        {
+          "id": "msg_hist_1",
+          "role": "user",
+          "content": "外面雨下得太大了，我回来晚了。",
+          "ts": 1733000001000
+        },
+        {
+          "id": "msg_hist_2",
+          "role": "assistant",
+          "content": "“大胆！淋这么湿还不赶紧擦干，鞋里进水没？先换烘热的拖鞋。”",
+          "ts": 1733000002000
+        }
+      ],
+      "restoreQuery": "芒果过敏",
+      "expected": {
+        "forbiddenSubstrings": ["apiKey", "api_key", "sk-", "accessToken"],
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "case_6_legacy_localstorage_migration_idempotent",
+      "title": "模拟旧版 localStorage(xiaotao_chat_history_v2) 首次迁移成功，二次重复调用无重复且不导入旧 API Key",
+      "legacyHistoryKey": "xiaotao_chat_history_v2",
+      "legacyApiKeys": {
+        "xiaotao_deepseek_api_key_v1": "sk-legacy-stored-key-0000111122223333",
+        "deepseek_api_key": "sk-legacy-old-key-4444555566667777"
+      },
+      "legacyMessages": [
+        {
+          "role": "user",
+          "content": "今天下班淋了点雨，有点冷。",
+          "apiKey": "sk-legacy-msg-leak-88889999"
+        },
+        {
+          "role": "assistant",
+          "content": "“快进来，干毛巾和生姜红糖水都备好了，不准忤逆！”"
+        },
+        {
+          "role": "user",
+          "content": "谢谢你一直等我。"
+        }
+      ],
+      "expected": {
+        "firstMigrated": true,
+        "firstCount": 3,
+        "secondMigrated": false,
+        "secondCount": 0,
+        "finalMessageCount": 3,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    }
+  ]
+}
