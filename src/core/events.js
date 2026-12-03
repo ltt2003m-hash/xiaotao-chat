@@ -15,6 +15,7 @@ export const EVENT_TYPES = Object.freeze({
   SCENE_ENTER: 'scene_enter',
   TURN_START: 'turn_start',
   MODEL_CHUNK: 'model_chunk',
+  MODEL_AUDIO_CHUNK: 'model_audio_chunk',
   MODEL_ACTION: 'model_action',
   MODEL_DONE: 'model_done',
   MODEL_ERROR: 'model_error',

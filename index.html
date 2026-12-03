@@ -126,6 +126,47 @@
     </div>
   </div>
 
+  <!-- 档案口令弹窗：PBKDF2 + AES-256-GCM 加密导出 / 解密恢复 / 离线只读预览 -->
+  <div class="modal-backdrop hidden" id="archivePassModal" role="dialog" aria-modal="true" aria-labelledby="archivePassModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 class="modal-title" id="archivePassModalTitle">设置档案加密口令</h2>
+        <button type="button" class="btn-icon" id="archivePassModalClose" aria-label="关闭">×</button>
+      </div>
+      <p class="modal-desc" id="archivePassModalDesc">
+        采用 PBKDF2 + AES-256-GCM 在本机加密，不含任何 API Key。请牢记口令，遗忘后无法找回。
+      </p>
+      <form id="archivePassForm" class="pass-modal-form" novalidate>
+        <div class="pass-input-row">
+          <input
+            type="password"
+            id="archivePassInput"
+            class="modal-input pass-field"
+            placeholder="输入档案口令..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="btn-ghost btn-tall" id="archivePassToggleEyeBtn">显示</button>
+        </div>
+        <div class="pass-confirm-wrap" id="archivePassConfirmWrap">
+          <input
+            type="password"
+            id="archivePassConfirmInput"
+            class="modal-input pass-field"
+            placeholder="再次输入口令确认（防手误）"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="modal-error hidden" id="archivePassError" role="alert" aria-live="assertive"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-ghost" id="archivePassCancelBtn">取消</button>
+          <button type="submit" class="btn-save" id="archivePassSubmitBtn">加密导出</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 双轨记忆 / 档案与诊断抽屉 -->
   <div class="drawer-overlay hidden" id="drawerOverlay" role="dialog" aria-modal="true" aria-label="小涛档案与设置">
     <div class="drawer-backdrop" id="drawerBackdrop"></div>

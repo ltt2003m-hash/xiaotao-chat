@@ -113,6 +113,7 @@ export function createPlaybackEngine({
   kernel,
   diagnostics = null,
   onTextRender = () => {},
+  onAudioRender = () => {},
   onActionRender = () => {},
   onAudioStop = () => {},
   onPlaybackStateChange = () => {}
@@ -122,6 +123,7 @@ export function createPlaybackEngine({
   }
 
   const emitTextRender = typeof onTextRender === 'function' ? onTextRender : () => {};
+  const emitAudioRender = typeof onAudioRender === 'function' ? onAudioRender : () => {};
   const emitActionRender = typeof onActionRender === 'function' ? onActionRender : () => {};
   const emitAudioStop = typeof onAudioStop === 'function' ? onAudioStop : () => {};
   const emitPlaybackStateChange =
@@ -134,6 +136,8 @@ export function createPlaybackEngine({
   const stats = {
     acceptedChunks: 0,
     droppedStaleChunks: 0,
+    acceptedAudio: 0,
+    droppedStaleAudio: 0,
     acceptedActions: 0,
     droppedStaleActions: 0,
     lastStopLatencyMs: null
@@ -171,10 +175,34 @@ export function createPlaybackEngine({
     }
   }
 
-  function clearTimerByActionId(actionId) {
+  function clearTimerByActionId(actionId, filter = null) {
     if (!actionId) return;
     for (const [timerId, entry] of pendingTimers.entries()) {
-      if (entry.kind === 'action_finish' && entry.actionId === actionId) {
+      if (entry.kind !== 'action_finish' || entry.actionId !== actionId) continue;
+      if (filter) {
+        if (
+          filter.runId !== undefined &&
+          filter.runId !== null &&
+          entry.runId !== filter.runId
+        ) {
+          continue;
+        }
+        if (
+          typeof filter.sceneRevision === 'number' &&
+          entry.sceneRevision !== filter.sceneRevision
+        ) {
+          continue;
+        }
+      }
+      clearTimeout(entry.handle);
+      pendingTimers.delete(timerId);
+      removeQueueEntry(timerId);
+    }
+  }
+
+  function clearAllActionFinishTimers() {
+    for (const [timerId, entry] of pendingTimers.entries()) {
+      if (entry.kind === 'action_finish') {
         clearTimeout(entry.handle);
         pendingTimers.delete(timerId);
         removeQueueEntry(timerId);
@@ -214,8 +242,45 @@ export function createPlaybackEngine({
     });
   }
 
+  function pruneInvalidatedTimers(snap) {
+    if (playbackState === 'stopping' || pendingTimers.size === 0 || !snap) return;
+    for (const [timerId, entry] of [...pendingTimers.entries()]) {
+      const revStale =
+        typeof snap.sceneRevision === 'number' && entry.sceneRevision !== snap.sceneRevision;
+      const runStale =
+        entry.kind === 'action_finish'
+          ? snap.currentAction?.actionId !== entry.actionId ||
+            (entry.runId !== null &&
+              entry.runId !== undefined &&
+              snap.currentAction?.runId !== entry.runId)
+          : !snap.activeRunId || snap.activeRunId !== entry.runId;
+
+      if (revStale || runStale) {
+        clearTimeout(entry.handle);
+        pendingTimers.delete(timerId);
+        removeQueueEntry(timerId);
+        if (entry.kind === 'text_chunk') {
+          stats.droppedStaleChunks += 1;
+          recordStaleDrop(entry.evt, 'stale_text_chunk', snap);
+        } else if (entry.kind === 'audio_chunk') {
+          stats.droppedStaleAudio += 1;
+          recordStaleDrop(entry.evt, 'stale_audio_chunk', snap);
+        } else if (entry.kind === 'action_queued') {
+          stats.droppedStaleActions += 1;
+          recordStaleDrop(entry.evt, 'stale_action', snap);
+        }
+      }
+    }
+  }
+
+  if (typeof kernel.subscribe === 'function') {
+    kernel.subscribe(pruneInvalidatedTimers);
+  }
+
   function isEventFreshForActiveRun(evt, snap) {
-    if (!snap || !snap.activeRunId) return false;
+    if (!snap || typeof snap.activeRunId !== 'string' || !snap.activeRunId) return false;
+    if (!evt || typeof evt !== 'object') return false;
+    if (evt.runId !== snap.activeRunId || evt.sceneRevision !== snap.sceneRevision) return false;
     return isEventCurrent(evt, snap.activeRunId, snap.sceneRevision);
   }
 
@@ -268,6 +333,55 @@ export function createPlaybackEngine({
     return executeTextDelta(evt);
   }
 
+  function executeAudioChunk(evt) {
+    const snap = kernel.getSnapshot();
+    if (!isEventFreshForActiveRun(evt, snap)) {
+      stats.droppedStaleAudio += 1;
+      recordStaleDrop(evt, 'stale_audio_chunk', snap);
+      return { accepted: false };
+    }
+
+    stats.acceptedAudio += 1;
+    setPlaybackState('playing', {
+      runId: snap.activeRunId,
+      sceneRevision: snap.sceneRevision
+    });
+    emitAudioRender(evt);
+    return { accepted: true };
+  }
+
+  function enqueueAudioChunk(evt, options = {}) {
+    const delayMs = typeof options?.delayMs === 'number' ? options.delayMs : 0;
+    if (delayMs > 0) {
+      const snap = kernel.getSnapshot();
+      if (!isEventFreshForActiveRun(evt, snap)) {
+        stats.droppedStaleAudio += 1;
+        recordStaleDrop(evt, 'stale_audio_chunk', snap);
+        return { accepted: false };
+      }
+
+      const timerId = createId('tmr');
+      const entry = {
+        timerId,
+        kind: 'audio_chunk',
+        evt,
+        runId: evt.runId,
+        sceneRevision: evt.sceneRevision,
+        handle: null
+      };
+      entry.handle = setTimeout(() => {
+        pendingTimers.delete(timerId);
+        removeQueueEntry(timerId);
+        executeAudioChunk(evt);
+      }, delayMs);
+      pendingTimers.set(timerId, entry);
+      pendingQueue.push(entry);
+      return { accepted: true, queued: true };
+    }
+
+    return executeAudioChunk(evt);
+  }
+
   function executeAction(evt, options = {}) {
     const snap = kernel.getSnapshot();
     if (!isEventFreshForActiveRun(evt, snap)) {
@@ -300,8 +414,8 @@ export function createPlaybackEngine({
     const sceneRevision = actionRecord?.sceneRevision ?? evt?.sceneRevision ?? snap.sceneRevision;
     const durationMs = resolveDurationMs(evt, actionRecord, options);
 
+    clearAllActionFinishTimers();
     if (options?.autoComplete !== false && durationMs > 0 && actionId) {
-      clearTimerByActionId(actionId);
       const timerId = createId('tmr');
       const entry = {
         timerId,
@@ -356,8 +470,6 @@ export function createPlaybackEngine({
   }
 
   function notifyActionFinished({ actionId, runId = null, sceneRevision } = {}) {
-    clearTimerByActionId(actionId);
-
     const snap = kernel.getSnapshot();
     const runMatches = runId === null || runId === undefined
       ? true
@@ -366,7 +478,10 @@ export function createPlaybackEngine({
     const revisionMatches =
       typeof snap?.sceneRevision === 'number' ? sceneRevision === snap.sceneRevision : true;
     const currentActionMatches =
-      Boolean(snap?.currentAction?.actionId) && (!actionId || snap.currentAction.actionId === actionId);
+      Boolean(snap?.currentAction?.actionId) &&
+      typeof actionId === 'string' &&
+      actionId.length > 0 &&
+      snap.currentAction.actionId === actionId;
 
     if (!snap || !runMatches || !revisionMatches || !currentActionMatches) {
       recordStaleDrop(
@@ -382,6 +497,8 @@ export function createPlaybackEngine({
       );
       return { completed: false, stale: true };
     }
+
+    clearTimerByActionId(actionId, { runId, sceneRevision });
 
     const res = kernel.completeAction({ actionId, runId, sceneRevision });
     const rejected =
@@ -558,6 +675,7 @@ export function createPlaybackEngine({
 
   return {
     enqueueTextDelta,
+    enqueueAudioChunk,
     enqueueAction,
     notifyActionFinished,
     stopLocal,

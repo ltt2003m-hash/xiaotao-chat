@@ -79,6 +79,7 @@ function normalizeFailure(failWith) {
 
 export function createMockAdapter({
   chunks = [],
+  audioChunks = [],
   chunkDelayMs = 20,
   mood = 'towel',
   staleEvents = [],
@@ -91,12 +92,14 @@ export function createMockAdapter({
     turnId = 0,
     signal,
     onChunk,
+    onAudio,
     onAction,
     onDone,
     onError,
     onAborted,
     // Optional per-call overrides for flexible test scenarios
     chunks: overrideChunks,
+    audioChunks: overrideAudioChunks,
     chunkDelayMs: overrideDelayMs,
     mood: overrideMood,
     staleEvents: overrideStaleEvents,
@@ -113,6 +116,9 @@ export function createMockAdapter({
       ? rawChunks.map((c) => String(c))
       : [...DEFAULT_MOCK_CHUNKS];
 
+    const rawAudioChunks = overrideAudioChunks !== undefined ? overrideAudioChunks : audioChunks;
+    const normalizedAudioChunks = Array.isArray(rawAudioChunks) ? [...rawAudioChunks] : [];
+
     // Prepend [mood:xxx] if configured and not already present in the first chunk
     const firstChunkText = baseChunks[0] || '';
     const streamPieces = (effectiveMood && !/^\s*\[mood:/i.test(firstChunkText))
@@ -124,8 +130,20 @@ export function createMockAdapter({
     let detectedActionId = null;
     let actionEmitted = false;
     let finished = false;
+    let emittedAudioCount = 0;
 
     const moodParser = createMoodTagStreamParser();
+
+    function inferFallbackMood(text) {
+      if (typeof text !== 'string' || !text.trim()) return null;
+      if (/(别难过|委屈|受气|过来靠|想哭|放低|轻声|我在|慢点说|抱抱|心疼|累坏|红了眼|别怕)/.test(text)) {
+        return 'soft';
+      }
+      if (/(毛巾|姜汤|排骨|热汤|拖鞋|擦干|端来|牛奶|被角|围裙|洗碗|厨房|吹风机|外套|热水|换鞋)/.test(text)) {
+        return 'towel';
+      }
+      return 'idle';
+    }
 
     function emitAction(parsedMood) {
       if (!parsedMood || actionEmitted) return;
@@ -164,6 +182,31 @@ export function createMockAdapter({
       onChunk?.(event);
     }
 
+    function emitAudioChunk(audioItem, index) {
+      const payload = typeof audioItem === 'object' && audioItem !== null
+        ? {
+            seq: audioItem.seq ?? index,
+            audioData: audioItem.audioData ?? audioItem.chunk ?? `pcm_frame_${index}`,
+            durationMs: audioItem.durationMs ?? 120,
+            ...audioItem
+          }
+        : {
+            seq: index,
+            audioData: String(audioItem ?? `pcm_frame_${index}`),
+            durationMs: 120
+          };
+      const event = createEvent({
+        sessionId,
+        turnId,
+        runId,
+        sceneRevision,
+        type: EVENT_TYPES.MODEL_AUDIO_CHUNK,
+        payload
+      });
+      emittedAudioCount += 1;
+      onAudio?.(event);
+    }
+
     function handleParsedResult(parsed) {
       if (!parsed) return;
       if (parsed.mood) {
@@ -171,6 +214,12 @@ export function createMockAdapter({
       }
       if (parsed.textDelta) {
         emitChunk(parsed.textDelta);
+        if (!actionEmitted && replyText.length >= 18) {
+          const inferred = inferFallbackMood(replyText);
+          if (inferred && inferred !== 'idle') {
+            emitAction(inferred);
+          }
+        }
       }
     }
 
@@ -201,6 +250,27 @@ export function createMockAdapter({
           }
         });
         onAction?.(event);
+        return;
+      }
+
+      if (staleType === EVENT_TYPES.MODEL_AUDIO_CHUNK) {
+        const audioData = typeof spec.audioData === 'string'
+          ? spec.audioData
+          : (typeof spec.chunk === 'string' ? spec.chunk : 'pcm_stale_audio_frame');
+        const event = createEvent({
+          sessionId: staleSessionId,
+          turnId: staleTurnId,
+          runId: staleRunId,
+          sceneRevision: staleRev,
+          type: EVENT_TYPES.MODEL_AUDIO_CHUNK,
+          payload: {
+            seq: spec.seq ?? 0,
+            audioData,
+            durationMs: spec.durationMs ?? 120,
+            ...(spec.payload || {})
+          }
+        });
+        onAudio?.(event);
         return;
       }
 
@@ -384,6 +454,9 @@ export function createMockAdapter({
         const prevLength = replyText.length;
         handleParsedResult(moodParser.push(piece));
         if (replyText.length > prevLength) {
+          if (!signal?.aborted && emittedAudioCount < normalizedAudioChunks.length) {
+            emitAudioChunk(normalizedAudioChunks[emittedAudioCount], emittedAudioCount);
+          }
           emittedChunkSteps += 1;
           if (effectiveFail && emittedChunkSteps >= effectiveFail.afterChunks) {
             return finishError(effectiveFail);
@@ -392,6 +465,23 @@ export function createMockAdapter({
       }
 
       handleParsedResult(moodParser.flush());
+
+      while (emittedAudioCount < normalizedAudioChunks.length) {
+        if (effectiveDelay > 0) {
+          await delayWithAbort(effectiveDelay, signal);
+        }
+        if (signal?.aborted) {
+          return finishAborted();
+        }
+        emitAudioChunk(normalizedAudioChunks[emittedAudioCount], emittedAudioCount);
+      }
+
+      if (!actionEmitted && replyText.trim()) {
+        const inferred = inferFallbackMood(replyText);
+        if (inferred) {
+          emitAction(inferred);
+        }
+      }
 
       if (awaitedStalePromises.length > 0) {
         await Promise.all(awaitedStalePromises);

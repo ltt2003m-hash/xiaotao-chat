@@ -5,6 +5,11 @@
 import { PERSONA_VERSION } from '../config/persona.js';
 import { cloneInitialSceneState } from '../config/scenes.js';
 import { createId, EVENT_TYPES, createEvent } from './events.js';
+import {
+  ENCRYPTED_ARCHIVE_MAGIC,
+  SENSITIVE_KEY_PATTERN,
+  SENSITIVE_VALUE_PATTERN
+} from './archiveCrypto.js';
 
 export const ARCHIVE_SCHEMA_VERSION = 'xiaotao-archive-v1';
 export const LEGACY_HISTORY_KEYS = Object.freeze([
@@ -30,8 +35,6 @@ const ALL_STORES = Object.freeze([
 
 const DB_VERSION = 1;
 const MAX_PROCESSED_EVENT_IDS = 500;
-
-const SENSITIVE_KEY_PATTERN = /(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer|token|secret|password|passwd|authorization)/i;
 
 const CJK_STOP_CHARS = new Set([
   '的', '了', '在', '是', '我', '你', '他', '她', '它', '们',
@@ -64,12 +67,19 @@ function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function stripSensitiveFields(value) {
+function stripSensitiveFields(value, { stripSensitiveValues = false } = {}) {
   if (value === null || value === undefined || typeof value !== 'object') {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => stripSensitiveFields(item));
+    const cleanArr = [];
+    for (const item of value) {
+      if (stripSensitiveValues && typeof item === 'string' && SENSITIVE_VALUE_PATTERN.test(item)) {
+        continue;
+      }
+      cleanArr.push(stripSensitiveFields(item, { stripSensitiveValues }));
+    }
+    return cleanArr;
   }
   if (!isPlainObject(value)) {
     return deepClone(value);
@@ -79,13 +89,25 @@ function stripSensitiveFields(value) {
     if (SENSITIVE_KEY_PATTERN.test(key)) {
       continue;
     }
-    clean[key] = stripSensitiveFields(val);
+    if (stripSensitiveValues && typeof val === 'string' && SENSITIVE_VALUE_PATTERN.test(val)) {
+      continue;
+    }
+    clean[key] = stripSensitiveFields(val, { stripSensitiveValues });
   }
   return clean;
 }
 
 function findSensitiveKeyPath(value, prefix = '') {
-  if (value === null || value === undefined || typeof value !== 'object') {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'string') {
+    if (SENSITIVE_VALUE_PATTERN.test(value)) {
+      return prefix || '<root>';
+    }
+    return null;
+  }
+  if (typeof value !== 'object') {
     return null;
   }
   if (Array.isArray(value)) {
@@ -339,35 +361,50 @@ function reportDiagnostic(diagnostics, {
 }
 
 function parseAndValidateArchive(rawInput) {
+  if (rawInput === null || rawInput === undefined) {
+    throw new Error('档案内容为空，请选择有效的 .xiaotao.json 档案文件');
+  }
+
   let parsed = rawInput;
   if (typeof rawInput === 'string') {
+    if (!rawInput.trim()) {
+      throw new Error('档案文件为空白内容，无法解析恢复');
+    }
     try {
       parsed = JSON.parse(rawInput);
-    } catch (err) {
-      throw new Error(`Invalid archive JSON: ${err.message}`);
+    } catch {
+      throw new Error('档案 JSON 格式损坏或文件已被截断，无法解析');
     }
   }
 
   if (!isPlainObject(parsed)) {
-    throw new Error('Archive payload must be a plain object');
+    throw new Error('档案内容格式无效：根节点必须是 JSON 对象');
+  }
+
+  if (parsed.magic === ENCRYPTED_ARCHIVE_MAGIC) {
+    throw new Error('该档案已加密，请输入口令解密后再恢复');
+  }
+
+  if (parsed.magic !== undefined) {
+    throw new Error(`不支持的档案标识（magic="${String(parsed.magic)}"）`);
   }
 
   if (parsed.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
     throw new Error(
-      `Unsupported archive schemaVersion: expected "${ARCHIVE_SCHEMA_VERSION}", got "${String(parsed.schemaVersion)}"`
+      `不支持的档案版本（期望 "${ARCHIVE_SCHEMA_VERSION}"，实际为 "${String(parsed.schemaVersion ?? '')}"）`
     );
   }
 
   if (!Array.isArray(parsed.confirmedMemories)) {
-    throw new Error('Invalid archive: "confirmedMemories" must be an array');
+    throw new Error('档案结构损坏：confirmedMemories 必须是数组');
   }
 
   if (!Array.isArray(parsed.storyJournal)) {
-    throw new Error('Invalid archive: "storyJournal" must be an array');
+    throw new Error('档案结构损坏：storyJournal 必须是数组');
   }
 
   if (parsed.history !== undefined && !Array.isArray(parsed.history)) {
-    throw new Error('Invalid archive: "history" must be an array when provided');
+    throw new Error('档案结构损坏：history 必须是数组');
   }
 
   if (
@@ -375,7 +412,7 @@ function parseAndValidateArchive(rawInput) {
     parsed.sceneSnapshot !== null &&
     !isPlainObject(parsed.sceneSnapshot)
   ) {
-    throw new Error('Invalid archive: "sceneSnapshot" must be an object or null');
+    throw new Error('档案结构损坏：sceneSnapshot 必须是对象或 null');
   }
 
   const now = Date.now();
@@ -384,10 +421,10 @@ function parseAndValidateArchive(rawInput) {
   for (let i = 0; i < parsed.confirmedMemories.length; i += 1) {
     const item = parsed.confirmedMemories[i];
     if (!isPlainObject(item) || typeof item.text !== 'string' || !item.text.trim()) {
-      throw new Error(`Invalid archive: confirmedMemories[${i}] must have a non-empty string "text"`);
+      throw new Error(`档案结构损坏：confirmedMemories[${i}] 必须包含非空文本`);
     }
     if (item.tags !== undefined && !Array.isArray(item.tags)) {
-      throw new Error(`Invalid archive: confirmedMemories[${i}].tags must be an array`);
+      throw new Error(`档案结构损坏：confirmedMemories[${i}].tags 必须是数组`);
     }
     let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('mem');
     if (seenMemoryIds.has(id)) {
@@ -422,7 +459,7 @@ function parseAndValidateArchive(rawInput) {
   for (let i = 0; i < parsed.storyJournal.length; i += 1) {
     const item = parsed.storyJournal[i];
     if (!isPlainObject(item) || typeof item.text !== 'string' || !item.text.trim()) {
-      throw new Error(`Invalid archive: storyJournal[${i}] must have a non-empty string "text"`);
+      throw new Error(`档案结构损坏：storyJournal[${i}] 必须包含非空文本`);
     }
     let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : createId('jrn');
     if (seenJournalIds.has(id)) {
@@ -455,9 +492,7 @@ function parseAndValidateArchive(rawInput) {
         (msg.role !== 'user' && msg.role !== 'assistant') ||
         typeof msg.content !== 'string'
       ) {
-        throw new Error(
-          `Invalid archive: history[${i}] must have role ("user" | "assistant") and string "content"`
-        );
+        throw new Error(`档案结构损坏：history[${i}] 必须包含合法 role 与字符串 content`);
       }
       const cleanMsg = {
         role: msg.role,
@@ -476,7 +511,7 @@ function parseAndValidateArchive(rawInput) {
   const validatedSceneSnapshot =
     parsed.sceneSnapshot === undefined || parsed.sceneSnapshot === null
       ? null
-      : stripSensitiveFields(parsed.sceneSnapshot);
+      : stripSensitiveFields(parsed.sceneSnapshot, { stripSensitiveValues: true });
 
   return {
     schemaVersion: parsed.schemaVersion,
@@ -533,9 +568,14 @@ function buildNextSessionRecord(existing, { sessionId, messages, sceneSnapshot, 
       ? sanitizeMessages(messages)
       : deepClone(existing?.messages || []);
 
-  let nextSceneSnapshot = existing?.sceneSnapshot ? deepClone(existing.sceneSnapshot) : null;
+  let nextSceneSnapshot = existing?.sceneSnapshot
+    ? stripSensitiveFields(existing.sceneSnapshot, { stripSensitiveValues: true })
+    : null;
   if (sceneSnapshot !== undefined) {
-    nextSceneSnapshot = sceneSnapshot === null ? null : stripSensitiveFields(sceneSnapshot);
+    nextSceneSnapshot =
+      sceneSnapshot === null
+        ? null
+        : stripSensitiveFields(sceneSnapshot, { stripSensitiveValues: true });
   }
 
   return {
@@ -939,11 +979,11 @@ function buildStoreFacade(engine, { channelName = 'xiaotao_sync_v1', diagnostics
       storyJournal: stripSensitiveFields(journal),
       history: includeHistory ? stripSensitiveFields(sanitizeMessages(snapshot.session?.messages || [])) : [],
       sceneSnapshot: snapshot.session?.sceneSnapshot
-        ? stripSensitiveFields(snapshot.session.sceneSnapshot)
+        ? stripSensitiveFields(snapshot.session.sceneSnapshot, { stripSensitiveValues: true })
         : null
     };
 
-    // Mandatory security assertion: exported archive must never contain apiKey or token fields.
+    // Mandatory security assertion: exported archive must never contain apiKey or token values.
     const sensitivePath = findSensitiveKeyPath(rawPlain);
     if (sensitivePath) {
       reportDiagnostic(diagnostics, {
@@ -952,22 +992,32 @@ function buildStoreFacade(engine, { channelName = 'xiaotao_sync_v1', diagnostics
         sessionId,
         payload: { reason: 'sensitive_field_detected', field: sensitivePath }
       });
-      throw new Error(`Archive export blocked: detected sensitive field "${sensitivePath}"`);
+      throw new Error(`档案导出已阻断：检测到敏感凭据残留（${sensitivePath}）`);
+    }
+
+    const exportedOutput = typeof encryptor === 'function' ? await encryptor(rawPlain) : rawPlain;
+    const outputLeakPath = findSensitiveKeyPath(exportedOutput);
+    if (outputLeakPath) {
+      reportDiagnostic(diagnostics, {
+        type: 'archive_export_blocked',
+        level: 'error',
+        sessionId,
+        payload: { reason: 'sensitive_field_detected', field: outputLeakPath }
+      });
+      throw new Error(`档案导出已阻断：检测到敏感凭据残留（${outputLeakPath}）`);
     }
 
     reportDiagnostic(diagnostics, {
       type: EVENT_TYPES.ARCHIVE_EXPORTED,
       sessionId,
       payload: {
+        encrypted: typeof encryptor === 'function',
         memoryCount: rawPlain.confirmedMemories.length,
         turnCount: rawPlain.history.length
       }
     });
 
-    if (typeof encryptor === 'function') {
-      return await encryptor(rawPlain);
-    }
-    return rawPlain;
+    return exportedOutput;
   }
 
   async function importArchive(rawInput, { sessionId = 'default', decryptor = null } = {}) {
@@ -983,6 +1033,11 @@ function buildStoreFacade(engine, { channelName = 'xiaotao_sync_v1', diagnostics
 
     // Validate completely before touching any persisted store (atomic rejection on error).
     const validated = parseAndValidateArchive(decoded);
+    const sensitivePath = findSensitiveKeyPath(validated);
+    if (sensitivePath) {
+      throw new Error(`档案导入已阻断：检测到异常敏感凭据残留（${sensitivePath}）`);
+    }
+
     const indexRecords = validated.confirmedMemories
       .filter((m) => !m.deleted)
       .map((m) => buildDerivedIndexRecord(m));

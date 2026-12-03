@@ -7,10 +7,17 @@ import { parseSceneFromUrl } from './config/scenes.js';
 import { createId } from './core/events.js';
 import { createSceneKernel } from './core/sceneKernel.js';
 import {
-  ARCHIVE_SCHEMA_VERSION,
   LEGACY_HISTORY_KEYS,
   createMemoryStore
 } from './core/memoryStore.js';
+import {
+  ArchiveCryptoError,
+  createArchiveDecryptor,
+  createArchiveEncryptor,
+  inspectArchiveEnvelope,
+  isEncryptedArchive,
+  parseArchiveForOfflinePreview
+} from './core/archiveCrypto.js';
 import {
   buildBoundedContext,
   clearApiKey,
@@ -61,40 +68,176 @@ function downloadJsonFile(filename, data) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function parseOfflineArchiveJson(rawText) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch (err) {
-    throw new Error(`档案 JSON 格式无效：${err.message}`);
+function createArchivePassModalController({
+  modalEl,
+  titleEl,
+  descEl,
+  formEl,
+  passInputEl,
+  confirmWrapEl,
+  confirmInputEl,
+  toggleEyeBtnEl,
+  errorEl,
+  cancelBtnEl,
+  closeBtnEl,
+  submitBtnEl
+}) {
+  let isOpen = false;
+  let isBusy = false;
+  let requireConfirm = false;
+  let defaultSubmitLabel = '确认';
+  let submitHandler = null;
+
+  function clearError() {
+    if (!errorEl) return;
+    errorEl.textContent = '';
+    errorEl.classList.add('hidden');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('档案文件格式不正确');
+
+  function showError(message, { focusField = 'pass' } = {}) {
+    if (errorEl && message) {
+      errorEl.textContent = message;
+      errorEl.classList.remove('hidden');
+    }
+    const target = focusField === 'confirm' ? confirmInputEl : passInputEl;
+    if (target) {
+      target.focus();
+      if (typeof target.select === 'function') {
+        target.select();
+      }
+    }
   }
-  if (parsed.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
-    throw new Error(`不支持的档案版本（期望 ${ARCHIVE_SCHEMA_VERSION}）`);
+
+  function setMasked(masked) {
+    const inputType = masked ? 'password' : 'text';
+    if (passInputEl) passInputEl.type = inputType;
+    if (confirmInputEl) confirmInputEl.type = inputType;
+    if (toggleEyeBtnEl) toggleEyeBtnEl.textContent = masked ? '显示' : '隐藏';
   }
-  if (!Array.isArray(parsed.confirmedMemories) || !Array.isArray(parsed.storyJournal)) {
-    throw new Error('档案缺少必要的记忆或手账列表');
+
+  function setBusyState(busy, busyLabel = '处理中...') {
+    isBusy = busy;
+    if (submitBtnEl) {
+      submitBtnEl.disabled = busy;
+      submitBtnEl.textContent = busy ? busyLabel : defaultSubmitLabel;
+    }
+    if (cancelBtnEl) cancelBtnEl.disabled = busy;
+    if (closeBtnEl) closeBtnEl.disabled = busy;
+    if (passInputEl) passInputEl.disabled = busy;
+    if (confirmInputEl) confirmInputEl.disabled = busy;
   }
-  const history = Array.isArray(parsed.history)
-    ? parsed.history.filter(
-        (m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string'
-      )
-    : [];
-  const memories = parsed.confirmedMemories.filter(
-    (m) => m && !m.deleted && typeof m.text === 'string' && m.text.trim()
-  );
-  const journal = parsed.storyJournal.filter(
-    (j) => j && typeof j.text === 'string' && j.text.trim()
-  );
+
+  function close() {
+    if (!modalEl) return;
+    isOpen = false;
+    isBusy = false;
+    submitHandler = null;
+    if (passInputEl) passInputEl.value = '';
+    if (confirmInputEl) confirmInputEl.value = '';
+    setMasked(true);
+    clearError();
+    setBusyState(false);
+    modalEl.classList.add('hidden');
+  }
+
+  function open({
+    title,
+    desc,
+    submitLabel = '确认',
+    confirmPassphrase = false,
+    placeholder = '输入档案口令...',
+    onSubmit
+  }) {
+    if (!modalEl) return;
+    isOpen = true;
+    requireConfirm = Boolean(confirmPassphrase);
+    defaultSubmitLabel = submitLabel;
+    submitHandler = onSubmit;
+
+    if (titleEl) titleEl.textContent = title;
+    if (descEl) descEl.textContent = desc;
+    if (passInputEl) {
+      passInputEl.value = '';
+      passInputEl.placeholder = placeholder;
+    }
+    if (confirmInputEl) {
+      confirmInputEl.value = '';
+    }
+    if (confirmWrapEl) {
+      confirmWrapEl.classList.toggle('hidden', !requireConfirm);
+    }
+
+    setMasked(true);
+    clearError();
+    setBusyState(false);
+    modalEl.classList.remove('hidden');
+
+    setTimeout(() => {
+      passInputEl?.focus();
+    }, 20);
+  }
+
+  toggleEyeBtnEl?.addEventListener('click', () => {
+    const currentlyMasked = passInputEl?.type !== 'text';
+    setMasked(!currentlyMasked);
+    passInputEl?.focus();
+  });
+
+  passInputEl?.addEventListener('input', clearError);
+  confirmInputEl?.addEventListener('input', clearError);
+
+  cancelBtnEl?.addEventListener('click', () => {
+    if (!isBusy) close();
+  });
+  closeBtnEl?.addEventListener('click', () => {
+    if (!isBusy) close();
+  });
+  modalEl?.addEventListener('click', (e) => {
+    if (e.target === modalEl && !isBusy) {
+      close();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isOpen && !isBusy) {
+      e.stopPropagation();
+      close();
+    }
+  });
+
+  formEl?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (isBusy || typeof submitHandler !== 'function') return;
+
+    const pass = passInputEl ? passInputEl.value : '';
+    const confirmPass = confirmInputEl ? confirmInputEl.value : '';
+
+    if (!pass || !pass.trim()) {
+      showError(requireConfirm ? '请设置非空的档案加密口令' : '请输入档案解密口令');
+      return;
+    }
+
+    if (requireConfirm && pass !== confirmPass) {
+      showError('两次输入的口令不一致，请核对后重试', { focusField: 'confirm' });
+      return;
+    }
+
+    clearError();
+    setBusyState(true, requireConfirm ? '正在加密...' : '正在解密...');
+    try {
+      await submitHandler(pass, { showError, close });
+    } finally {
+      if (isOpen) {
+        setBusyState(false);
+      }
+    }
+  });
 
   return {
-    history: history.length > 0 ? history : createOpeningHistory(),
-    memories,
-    journal,
-    sceneTitle: parsed.sceneSnapshot?.sceneTitle || EPISODE_TITLE,
-    pose: parsed.sceneSnapshot?.pose || 'towel'
+    open,
+    close,
+    showError,
+    isOpen: () => isOpen
   };
 }
 
@@ -143,6 +286,18 @@ async function bootstrap() {
     rememberConfirmBtn: document.getElementById('rememberConfirmBtn'),
     rememberCancelBtn: document.getElementById('rememberCancelBtn'),
     rememberModalClose: document.getElementById('rememberModalClose'),
+    archivePassModal: document.getElementById('archivePassModal'),
+    archivePassModalTitle: document.getElementById('archivePassModalTitle'),
+    archivePassModalDesc: document.getElementById('archivePassModalDesc'),
+    archivePassForm: document.getElementById('archivePassForm'),
+    archivePassInput: document.getElementById('archivePassInput'),
+    archivePassConfirmWrap: document.getElementById('archivePassConfirmWrap'),
+    archivePassConfirmInput: document.getElementById('archivePassConfirmInput'),
+    archivePassToggleEyeBtn: document.getElementById('archivePassToggleEyeBtn'),
+    archivePassError: document.getElementById('archivePassError'),
+    archivePassCancelBtn: document.getElementById('archivePassCancelBtn'),
+    archivePassModalClose: document.getElementById('archivePassModalClose'),
+    archivePassSubmitBtn: document.getElementById('archivePassSubmitBtn'),
     drawerOverlay: document.getElementById('drawerOverlay'),
     drawerBackdrop: document.getElementById('drawerBackdrop'),
     drawerPanel: document.getElementById('drawerPanel'),
@@ -150,6 +305,20 @@ async function bootstrap() {
   };
 
   const showToast = createToastController(els.toast);
+  const archivePassModal = createArchivePassModalController({
+    modalEl: els.archivePassModal,
+    titleEl: els.archivePassModalTitle,
+    descEl: els.archivePassModalDesc,
+    formEl: els.archivePassForm,
+    passInputEl: els.archivePassInput,
+    confirmWrapEl: els.archivePassConfirmWrap,
+    confirmInputEl: els.archivePassConfirmInput,
+    toggleEyeBtnEl: els.archivePassToggleEyeBtn,
+    errorEl: els.archivePassError,
+    cancelBtnEl: els.archivePassCancelBtn,
+    closeBtnEl: els.archivePassModalClose,
+    submitBtnEl: els.archivePassSubmitBtn
+  });
 
   // Core runtime modules
   const diagnostics = createDiagnostics({ maxEvents: 1000 });
@@ -800,49 +969,207 @@ async function bootstrap() {
       }
     },
     onExportArchive: async () => {
-      try {
-        const archive = await memoryStore.exportArchive({
-          sessionId: SESSION_ID,
-          includeHistory: true
-        });
-        downloadJsonFile(`xiaotao-${formatFileStamp()}.xiaotao.json`, archive);
-        syncDrawerData();
-        showToast('已导出 .xiaotao.json 档案（不含 API Key）');
-      } catch (err) {
-        showToast(err?.message || '导出档案失败');
+      if (offlineState.active) {
+        showToast('当前为离线只读模式，请先退出后再导出本机档案');
+        return;
       }
+      drawerView?.update({ archiveFeedback: null });
+      archivePassModal.open({
+        title: '设置档案加密口令',
+        desc: '采用 PBKDF2-SHA256 + AES-256-GCM 标准加密导出，强制剥离任何 API Key。请务必牢记口令，遗忘后无法找回。',
+        submitLabel: '加密导出',
+        confirmPassphrase: true,
+        placeholder: '设置导出加密口令...',
+        onSubmit: async (passphrase, { showError, close }) => {
+          try {
+            const archive = await memoryStore.exportArchive({
+              sessionId: SESSION_ID,
+              includeHistory: true,
+              encryptor: createArchiveEncryptor(passphrase)
+            });
+            downloadJsonFile(`xiaotao-${formatFileStamp()}.xiaotao.json`, archive);
+            close();
+            syncDrawerData();
+            drawerView?.update({
+              archiveFeedback: {
+                type: 'ok',
+                text: '已加密导出 .xiaotao.json 档案（PBKDF2 + AES-256-GCM 保护，不含 API Key）'
+              }
+            });
+            showToast('已加密导出 .xiaotao.json 档案（不含 API Key）');
+          } catch (err) {
+            showError(err?.message || '加密导出档案失败，请重试');
+          }
+        }
+      });
     },
     onImportArchive: async (file) => {
       if (offlineState.active) return;
+      drawerView?.update({ archiveFeedback: null });
+
+      let rawText = '';
       try {
-        const rawText = await file.text();
+        rawText = await file.text();
+      } catch {
+        const msg = '读取档案文件失败，原数据未改动';
+        drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+        showToast(msg, 3200);
+        return;
+      }
+
+      if (isEncryptedArchive(rawText)) {
+        try {
+          inspectArchiveEnvelope(rawText);
+        } catch (err) {
+          const msg = err?.message || '加密档案格式损坏或版本不兼容，已原子拒绝恢复';
+          drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+          showToast(msg, 3400);
+          return;
+        }
+
+        archivePassModal.open({
+          title: '输入档案解密口令',
+          desc: `文件「${file.name || '加密档案'}」受口令加密保护。输入正确口令即可恢复；口令错误不会改动当前本机数据。`,
+          submitLabel: '解密并恢复',
+          confirmPassphrase: false,
+          placeholder: '输入该档案的解密口令...',
+          onSubmit: async (passphrase, { showError, close }) => {
+            try {
+              const res = await memoryStore.importArchive(rawText, {
+                sessionId: SESSION_ID,
+                decryptor: createArchiveDecryptor(passphrase)
+              });
+              if (activeTurn && !activeTurn.settled) {
+                stopActiveTurn('archive_import');
+              }
+              sessionEpoch += 1;
+              close();
+              await reloadFromStore();
+              drawerView?.update({
+                archiveFeedback: {
+                  type: 'ok',
+                  text: `加密档案恢复成功：${res.counts.history} 条对话，${res.counts.confirmedMemories} 条已确认记忆，${res.counts.storyJournal} 条手账`
+                }
+              });
+              showToast(
+                `档案恢复成功：${res.counts.history} 条对话，${res.counts.confirmedMemories} 条记忆`
+              );
+            } catch (err) {
+              if (
+                err instanceof ArchiveCryptoError &&
+                (err.code === 'DECRYPT_AUTH_FAILED' || err.code === 'PASSPHRASE_REQUIRED')
+              ) {
+                showError('口令不正确，无法解密该档案；请核对后重试（本机原有数据未受任何影响）');
+                return;
+              }
+              close();
+              const msg = err?.message || '档案解密校验失败，原数据未改动';
+              drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+              showToast(msg, 3400);
+            }
+          }
+        });
+        return;
+      }
+
+      try {
+        const res = await memoryStore.importArchive(rawText, { sessionId: SESSION_ID });
         if (activeTurn && !activeTurn.settled) {
           stopActiveTurn('archive_import');
         }
         sessionEpoch += 1;
-        const res = await memoryStore.importArchive(rawText, { sessionId: SESSION_ID });
         await reloadFromStore();
+        drawerView?.update({
+          archiveFeedback: {
+            type: 'ok',
+            text: `档案恢复成功：${res.counts.history} 条对话，${res.counts.confirmedMemories} 条已确认记忆`
+          }
+        });
         showToast(
           `档案恢复成功：${res.counts.history} 条对话，${res.counts.confirmedMemories} 条记忆`
         );
       } catch (err) {
-        showToast(err?.message || '导入档案失败，原数据未改动');
+        const msg = err?.message || '导入档案失败，原数据未改动';
+        drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+        showToast(msg, 3400);
       }
     },
     onImportOfflinePreview: async (file) => {
+      drawerView?.update({ archiveFeedback: null });
+
+      let rawText = '';
       try {
-        const rawText = await file.text();
-        const parsed = parseOfflineArchiveJson(rawText);
+        rawText = await file.text();
+      } catch {
+        const msg = '读取预览文件失败';
+        drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+        showToast(msg, 3200);
+        return;
+      }
+
+      const activateOfflinePreview = (preview, label) => {
         enterOfflineReadOnly({
-          sourceLabel: file.name || '已导入档案',
-          offlineHistory: parsed.history,
-          offlineMemories: parsed.memories,
-          offlineJournal: parsed.journal,
-          sceneTitle: parsed.sceneTitle,
-          pose: parsed.pose
+          sourceLabel: label,
+          offlineHistory: preview.history.length > 0 ? preview.history : createOpeningHistory(),
+          offlineMemories: preview.confirmedMemories,
+          offlineJournal: preview.storyJournal,
+          sceneTitle: preview.sceneSnapshot?.sceneTitle || EPISODE_TITLE,
+          pose: preview.sceneSnapshot?.pose || 'towel'
         });
+        drawerView?.update({
+          archiveFeedback: {
+            type: 'ok',
+            text: `已进入离线只读预览：${label}（未覆盖本机存储）`
+          }
+        });
+      };
+
+      if (isEncryptedArchive(rawText)) {
+        try {
+          inspectArchiveEnvelope(rawText);
+        } catch (err) {
+          const msg = err?.message || '加密档案已损坏或版本不兼容，无法预览';
+          drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+          showToast(msg, 3400);
+          return;
+        }
+
+        archivePassModal.open({
+          title: '解密并只读预览档案',
+          desc: `离线打开「${file.name || '加密档案'}」：无需联网、无需填写 API Key，仅在内存中解密浏览，绝不覆盖本机当前数据。`,
+          submitLabel: '解密预览',
+          confirmPassphrase: false,
+          placeholder: '输入该档案的解密口令...',
+          onSubmit: async (passphrase, { showError, close }) => {
+            try {
+              const preview = await parseArchiveForOfflinePreview(rawText, { passphrase });
+              close();
+              activateOfflinePreview(preview, `${file.name || '加密档案'}（解密只读）`);
+            } catch (err) {
+              if (
+                err instanceof ArchiveCryptoError &&
+                (err.code === 'DECRYPT_AUTH_FAILED' || err.code === 'PASSPHRASE_REQUIRED')
+              ) {
+                showError('口令不正确，无法解密预览；请重新输入口令（本机存储未受影响）');
+                return;
+              }
+              close();
+              const msg = err?.message || '无法解密预览该档案文件';
+              drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+              showToast(msg, 3400);
+            }
+          }
+        });
+        return;
+      }
+
+      try {
+        const preview = await parseArchiveForOfflinePreview(rawText);
+        activateOfflinePreview(preview, file.name || '已导入档案');
       } catch (err) {
-        showToast(err?.message || '无法解析档案文件');
+        const msg = err?.message || '无法解析档案文件';
+        drawerView?.update({ archiveFeedback: { type: 'error', text: msg } });
+        showToast(msg, 3400);
       }
     },
     onToggleOfflineMode: async (enter) => {

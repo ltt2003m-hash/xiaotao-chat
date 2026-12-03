@@ -51,6 +51,7 @@ export function createDrawerView({
     journal: [],
     isOfflineReadOnly: false,
     offlineSourceLabel: null,
+    archiveFeedback: null,
     diagnosticsMetrics: {
       totalEvents: 0,
       droppedStaleCount: 0,
@@ -369,18 +370,18 @@ export function createDrawerView({
   function renderArchiveTab() {
     const frag = document.createDocumentFragment();
 
-    // Section 1: Archive Export & Import
+    // Section 1: Encrypted Archive Export & Import
     const archiveSec = document.createElement('section');
     archiveSec.className = 'archive-section';
 
     const archiveTitle = document.createElement('h3');
     archiveTitle.className = 'archive-section-title';
-    archiveTitle.textContent = '档案导出与恢复 (.xiaotao.json)';
+    archiveTitle.textContent = '档案加密导出与恢复 (.xiaotao.json)';
 
     const archiveDesc = document.createElement('p');
     archiveDesc.className = 'archive-section-desc';
     archiveDesc.textContent =
-      '导出的档案包含历史对话、已确认记忆与剧情手账，系统会强制剥离任何 API Key 或凭据字段。';
+      '采用 PBKDF2 + AES-256-GCM 口令加密导出历史对话、已确认记忆与剧情手账，强制剥离任何 API Key 或凭据字段。';
 
     const archiveActions = document.createElement('div');
     archiveActions.className = 'archive-actions';
@@ -388,7 +389,7 @@ export function createDrawerView({
     const exportBtn = document.createElement('button');
     exportBtn.type = 'button';
     exportBtn.className = 'btn-block primary';
-    exportBtn.textContent = '导出档案 JSON';
+    exportBtn.textContent = '加密导出档案 (.xiaotao.json)';
     exportBtn.disabled = viewData.isOfflineReadOnly;
     exportBtn.addEventListener('click', () => onExportArchive());
 
@@ -404,6 +405,16 @@ export function createDrawerView({
     archiveSec.appendChild(archiveTitle);
     archiveSec.appendChild(archiveDesc);
     archiveSec.appendChild(archiveActions);
+
+    if (viewData.archiveFeedback && viewData.archiveFeedback.text) {
+      const fb = document.createElement('div');
+      const kind = viewData.archiveFeedback.type === 'error' ? 'error' : 'ok';
+      fb.className = `archive-feedback ${kind}`;
+      fb.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+      fb.textContent = viewData.archiveFeedback.text;
+      archiveSec.appendChild(fb);
+    }
+
     frag.appendChild(archiveSec);
 
     // Section 2: Offline Read-Only Mode
@@ -418,7 +429,7 @@ export function createDrawerView({
     offlineDesc.className = 'archive-section-desc';
     offlineDesc.textContent = viewData.isOfflineReadOnly
       ? `正在只读查看：${viewData.offlineSourceLabel || '当前本机快照'}。不会发起网络请求或覆盖本机存储。`
-      : '无需填写 API Key，也能只读浏览本机记录或打开任意 .xiaotao.json 档案文件。';
+      : '无需联网、无需填写 API Key，即可只读浏览本机记录，或在内存中解密预览加密/明文 .xiaotao.json 档案。';
 
     const offlineActions = document.createElement('div');
     offlineActions.className = 'archive-actions';
@@ -569,6 +580,9 @@ export function createDrawerView({
     if ('offlineSourceLabel' in patch) {
       viewData.offlineSourceLabel = patch.offlineSourceLabel;
     }
+    if ('archiveFeedback' in patch) {
+      viewData.archiveFeedback = patch.archiveFeedback;
+    }
     if (patch.diagnosticsMetrics && typeof patch.diagnosticsMetrics === 'object') {
       viewData.diagnosticsMetrics = patch.diagnosticsMetrics;
     }
@@ -590,6 +604,10 @@ export function createDrawerView({
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isOpen) {
+      const passModal = document.getElementById('archivePassModal');
+      if (passModal && !passModal.classList.contains('hidden')) {
+        return;
+      }
       close();
     }
   });

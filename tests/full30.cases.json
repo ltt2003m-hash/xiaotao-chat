@@ -1,0 +1,854 @@
+{
+  "schemaVersion": "xiaotao-full30-v1",
+  "description": "小涛《雨夜归家》H2 完整 30 条合成回放与极端竞态验收用例集（档案与记忆 10 + 取消与故障 12 + 对话与动作 8）",
+  "categories": [
+    {
+      "id": "memory_archive",
+      "label": "档案与记忆用例",
+      "expectedCount": 10
+    },
+    {
+      "id": "cancel_fault",
+      "label": "取消与故障用例",
+      "expectedCount": 12
+    },
+    {
+      "id": "dialogue_action",
+      "label": "对话与动作选择用例",
+      "expectedCount": 8
+    }
+  ],
+  "cases": [
+    {
+      "id": "M01",
+      "category": "memory_archive",
+      "title": "确认记忆写入与关键词检索召回（用户确认记住偏好，检索精确命中）",
+      "memories": [
+        {
+          "text": "生理期前两天容易手脚冰凉，睡前喜欢喝温热的红糖桂圆水",
+          "tags": ["关怀", "热饮"],
+          "sourceTurnId": 2
+        },
+        {
+          "text": "吃火锅必点清汤菌菇锅底，蘸料不放香菜和折耳根",
+          "tags": ["饮食", "忌口"],
+          "sourceTurnId": 5
+        }
+      ],
+      "queries": {
+        "hitDrink": "红糖桂圆水",
+        "hitDiet": "不放香菜",
+        "unrelated": "滑雪装备租赁"
+      },
+      "expected": {
+        "activeCount": 2,
+        "drinkHitTextSubstring": "红糖桂圆水",
+        "dietHitTextSubstring": "香菜",
+        "unrelatedHitCount": 0,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M02",
+      "category": "memory_archive",
+      "title": "确认记忆措辞纠正与派生索引同步刷新（修改后新词命中、旧词检索为 0）",
+      "initialMemory": {
+        "text": "早上赶地铁习惯喝冰美式提神",
+        "tags": ["早餐", "咖啡"],
+        "sourceTurnId": 1
+      },
+      "correctedMemory": {
+        "text": "最近养胃改喝温热的红枣豆浆，早上不再碰冰饮与咖啡",
+        "tags": ["早餐", "养胃"]
+      },
+      "queries": {
+        "oldKeyword": "冰美式",
+        "newKeyword": "红枣豆浆",
+        "newTag": "养胃"
+      },
+      "expected": {
+        "oldKeywordHitsAfterEdit": 0,
+        "newKeywordHitsAfterEdit": 1,
+        "newTagHitsAfterEdit": 1,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M03",
+      "category": "memory_archive",
+      "title": "单条确认记忆删除与检索立即失效（软删除标记 + derived_index 移除，关键词与空查询均为 0）",
+      "memory": {
+        "text": "周末下午喜欢窝在飘窗听雨看悬疑小说",
+        "tags": ["周末", "阅读"],
+        "sourceTurnId": 3
+      },
+      "queryKeyword": "悬疑小说",
+      "expected": {
+        "activeCountAfterDelete": 0,
+        "includeDeletedCount": 1,
+        "keywordHitsAfterDelete": 0,
+        "emptyQueryHitsAfterDelete": 0,
+        "boundedMemoryCount": 0,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M04",
+      "category": "memory_archive",
+      "title": "持久层关闭重开后，保留记忆正常恢复、已删除记忆绝不回魂",
+      "keptMemory": {
+        "text": "雷雨天睡觉习惯留玄关一盏暖黄夜灯",
+        "tags": ["睡眠", "玄关"],
+        "sourceTurnId": 4
+      },
+      "deletedMemory": {
+        "text": "曾经爱吃特辣烤鱼_已删除旧偏好",
+        "tags": ["旧饮食"],
+        "sourceTurnId": 1
+      },
+      "queries": {
+        "keptKeyword": "暖黄夜灯",
+        "deletedKeyword": "特辣烤鱼"
+      },
+      "expected": {
+        "reloadedActiveCount": 1,
+        "keptHits": 1,
+        "deletedHits": 0,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M05",
+      "category": "memory_archive",
+      "title": "剧情手账 story_journal 与 confirmed_memories 双轨物理隔离（事实检索与上下文绝不混入手账）",
+      "confirmedMemory": {
+        "text": "下班晚归进门先换烘热的棉拖鞋",
+        "tags": ["归家", "保暖"],
+        "sourceTurnId": 1
+      },
+      "journalEntries": [
+        {
+          "text": "他在厨房偷偷尝了三次雪梨百合盅的甜度，怕烫着她又扇了两分钟风。",
+          "turnId": 1
+        },
+        {
+          "text": "嘴上说此乃分内之事，转身擦琉璃台面时嘴角一直压不下去。",
+          "turnId": 2
+        }
+      ],
+      "queries": {
+        "memoryKeyword": "棉拖鞋",
+        "journalExclusiveKeyword": "雪梨百合盅",
+        "journalSecondKeyword": "琉璃台面"
+      },
+      "expected": {
+        "journalCount": 2,
+        "memoryHits": 1,
+        "journalRecallHits": 0,
+        "boundedMemoryCount": 1,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M06",
+      "category": "memory_archive",
+      "title": "旧版 localStorage(xiaotao_chat_history_v2) 首次自动迁移 + 重复刷新幂等不重导且绝不迁入旧 API Key",
+      "legacyHistoryKey": "xiaotao_chat_history_v2",
+      "legacyStorageEntries": {
+        "xiaotao_deepseek_api_key_v1": "sk-legacy-leak-key-alpha-99887766",
+        "deepseek_api_key": "sk-legacy-leak-key-beta-55443322"
+      },
+      "legacyMessages": [
+        {
+          "role": "user",
+          "content": "外头风好大，伞都差点被吹翻了。",
+          "apiKey": "sk-inline-msg-secret-12345678",
+          "authorization": "Bearer sk-inline-bearer-87654321"
+        },
+        {
+          "role": "assistant",
+          "content": "“大胆！这么大风也不知道站在屋檐下等我去接，快把湿大衣给我挂起来！”"
+        },
+        {
+          "role": "system",
+          "content": "非法system条目应被自动过滤"
+        },
+        {
+          "role": "user",
+          "content": "有你在家里等我真好。"
+        }
+      ],
+      "expected": {
+        "firstMigrated": true,
+        "firstCount": 3,
+        "secondMigrated": false,
+        "secondCount": 0,
+        "afterReopenMigrated": false,
+        "finalMessageCount": 3,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M07",
+      "category": "memory_archive",
+      "title": "档案结构化导出（零 apiKey / sk- 泄露）与清空后完整导入恢复（含 derived_index 重建检索验证）",
+      "activeApiKey": "sk-live-session-secret-00112233445566778899",
+      "dirtySnapshotFields": {
+        "apiKey": "sk-dirty-snap-key-aaaa1111",
+        "accessToken": "tok-dirty-snap-bbbb2222",
+        "secret": "sec-dirty-snap-cccc3333",
+        "authorization": "Bearer sk-dirty-bearer-dddd4444"
+      },
+      "memories": [
+        {
+          "text": "吃汤圆只爱吃黑芝麻流心馅，不吃五仁馅",
+          "tags": ["甜品", "偏好"],
+          "sourceTurnId": 2,
+          "shouldDeleteBeforeExport": false
+        },
+        {
+          "text": "空调夜里调到二十六度最舒服",
+          "tags": ["睡眠", "室温"],
+          "sourceTurnId": 4,
+          "shouldDeleteBeforeExport": false
+        },
+        {
+          "text": "已被删除的历史测试记忆_导出时不应作为活跃记忆恢复",
+          "tags": ["废弃"],
+          "sourceTurnId": 1,
+          "shouldDeleteBeforeExport": true
+        }
+      ],
+      "journalEntries": [
+        {
+          "text": "提前半小时把黑芝麻汤圆下锅温着，听见钥匙响差点撞到门框。",
+          "turnId": 2
+        }
+      ],
+      "history": [
+        {
+          "id": "m07_u1",
+          "role": "user",
+          "content": "我回来啦，今天路上堵车好久。",
+          "ts": 1733010001000
+        },
+        {
+          "id": "m07_a1",
+          "role": "assistant",
+          "content": "“快去洗手，黑芝麻汤圆刚起锅，多一分嫌烂少一分嫌硬，正好入口。”",
+          "ts": 1733010002000
+        }
+      ],
+      "verifyQueries": {
+        "activeKeyword": "黑芝麻流心",
+        "deletedKeyword": "已被删除的历史测试记忆"
+      },
+      "expected": {
+        "exportedActiveMemories": 2,
+        "restoredActiveMemories": 2,
+        "restoredJournal": 1,
+        "restoredHistory": 2,
+        "forbiddenTokens": ["apiKey", "api_key", "accessToken", "authorization", "sk-"],
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M08",
+      "category": "memory_archive",
+      "title": "损坏 JSON 与错误 schemaVersion 档案导入原子拒绝（现有会话、确认记忆与 revision 100% 不被破坏）",
+      "baselineMemory": {
+        "text": "切水果偏爱脆甜的秋月梨，要去核切片",
+        "tags": ["水果"],
+        "sourceTurnId": 1
+      },
+      "baselineJournal": {
+        "text": "挑梨的时候挨个掂了分量，专拣水分足的买。",
+        "turnId": 1
+      },
+      "baselineHistory": [
+        {
+          "id": "m08_u1",
+          "role": "user",
+          "content": "想吃点清爽的水果。",
+          "ts": 1733020001000
+        },
+        {
+          "id": "m08_a1",
+          "role": "assistant",
+          "content": "“秋月梨早就削好装盘了，乖乖坐着张嘴便是。”",
+          "ts": 1733020002000
+        }
+      ],
+      "invalidPayloads": [
+        {
+          "label": "truncated_corrupt_json",
+          "raw": "{\"schemaVersion\":\"xiaotao-archive-v1\",\"confirmedMemories\":[{\"text\":\"半截损坏..."
+        },
+        {
+          "label": "wrong_schema_version",
+          "raw": {
+            "schemaVersion": "xiaotao-archive-v999-incompatible",
+            "confirmedMemories": [],
+            "storyJournal": [],
+            "history": []
+          }
+        },
+        {
+          "label": "malformed_memories_field",
+          "raw": {
+            "schemaVersion": "xiaotao-archive-v1",
+            "confirmedMemories": "not_an_array",
+            "storyJournal": []
+          }
+        },
+        {
+          "label": "malformed_history_entry",
+          "raw": {
+            "schemaVersion": "xiaotao-archive-v1",
+            "confirmedMemories": [],
+            "storyJournal": [],
+            "history": [{ "role": "hacker", "content": 12345 }]
+          }
+        }
+      ],
+      "expected": {
+        "baselineQueryKeyword": "秋月梨",
+        "baselineHistoryCount": 2,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M09",
+      "category": "memory_archive",
+      "title": "跨天回访场景承接（模拟 lastVisitedAt 为前一天，再次进入 ?scene=rainy-home 生成 catchupHint；记忆删除后零旧提示）",
+      "entryQuery": "?scene=rainy-home&src=nfc_card",
+      "hoursAgo": 26,
+      "memory": {
+        "text": "昨天加班吹了冷风有点鼻塞，回来要喝葱白生姜汤",
+        "tags": ["健康", "保暖"],
+        "sourceTurnId": 2
+      },
+      "expected": {
+        "sceneId": "rainy-home",
+        "source": "nfc_card",
+        "hintContains": "昨天加班吹了冷风有点鼻塞",
+        "hintAfterDelete": null,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "M10",
+      "category": "memory_archive",
+      "title": "全量清除本机数据 clearAllData() 后重开与重新开场，验证所有表与索引彻底归零无残留",
+      "seedMemories": [
+        { "text": "喜欢栀子花香薰", "tags": ["居家"] },
+        { "text": "枕头喜欢矮一点的乳胶枕", "tags": ["睡眠"] }
+      ],
+      "seedJournal": [
+        { "text": "把阳台的栀子花往屋檐下挪了挪，免得被急雨打落花苞。", "turnId": 1 }
+      ],
+      "seedHistory": [
+        { "role": "user", "content": "花还开着吗？" },
+        { "role": "assistant", "content": "“护得好好的，一朵都没叫雨打着。”" }
+      ],
+      "expected": {
+        "memoriesAfterClear": 0,
+        "deletedMemoriesAfterClear": 0,
+        "journalAfterClear": 0,
+        "indexHitsAfterClear": 0,
+        "sessionAfterClear": null,
+        "freshPoseOnReenter": "towel",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C01",
+      "category": "cancel_fault",
+      "title": "迟到文本片段拦截（stopLocal 或切入新轮次后，旧 runId / 旧 sceneRevision 文本 chunk 延迟到达 → 新增播放 = 0）",
+      "turn1Chunks": ["“大胆！雨夜路滑，", "怎么不带长柄伞？”"],
+      "queuedStaleText": "【待播队列旧文本_必须清空】",
+      "lateTextAfterStop": "【stopLocal后迟到旧文本_严禁渲染】",
+      "lateTextDuringTurn2": "【跨轮次旧runId文本_严禁混入Turn2】",
+      "turn2": {
+        "mood": "soft",
+        "chunkDelayMs": 6,
+        "chunks": ["“先坐下歇口气，", "热汤我刚盛出来了。”"]
+      },
+      "expected": {
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "minDroppedStaleChunks": 4
+      }
+    },
+    {
+      "id": "C02",
+      "category": "cancel_fault",
+      "title": "迟到语音片段拦截（stopLocal 或切入新轮次后，旧 MODEL_AUDIO_CHUNK 延迟到达及待播队列残留 → 新增语音播放 = 0）",
+      "turn1": {
+        "mood": "towel",
+        "chunkDelayMs": 8,
+        "chunks": ["“快擦擦头发，", "别着凉了。”"],
+        "audioChunks": ["pcm_t1_frame_0", "pcm_t1_frame_1"],
+        "queuedAudioDelayMs": 60,
+        "lateAudioDelayMs": 35
+      },
+      "turn2": {
+        "mood": "soft",
+        "chunkDelayMs": 6,
+        "chunks": ["“慢慢说，我在听。”"],
+        "audioChunks": ["pcm_t2_frame_0", "pcm_t2_frame_1"]
+      },
+      "expected": {
+        "audioStopHooks": 1,
+        "turn2AcceptedAudio": 2,
+        "minDroppedStaleAudio": 4,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C03",
+      "category": "cancel_fault",
+      "title": "流式进行中切换/重进场景（中途 enterScene 递增 sceneRevision → 旧流文本、语音、动作及 finishTurn 全部拦截丢弃）",
+      "reenterQuery": "?scene=rainy-home&src=qr_fallback",
+      "oldStream": {
+        "mood": "soft",
+        "chunks": ["“第一段旧场景台词，", "第二段在重进场景后到达_禁止播放”"],
+        "audioChunks": ["pcm_old_scene_0", "pcm_old_scene_1"]
+      },
+      "expected": {
+        "postReenterPose": "towel",
+        "postReenterInteraction": "idle",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "minDroppedStaleCount": 5
+      }
+    },
+    {
+      "id": "C04",
+      "category": "cancel_fault",
+      "title": "短时间重复触发场景入口（模拟 NFC 连续碰触/重复扫码多次 enterScene → sceneRevision 单调递增、无悬挂 timer、状态干净幂等）",
+      "rapidTriggers": [
+        "?scene=rainy-home&src=nfc_card",
+        "?scene=rainy-home&src=nfc_card",
+        "?scene=rainy-home&src=qr_fallback",
+        "?scene=rainy-home&src=nfc_card",
+        "web_default",
+        "?scene=rainy-home&src=nfc_card"
+      ],
+      "expected": {
+        "triggerCount": 6,
+        "finalPose": "towel",
+        "finalInteractionState": "idle",
+        "pendingTimers": 0,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C05",
+      "category": "cancel_fault",
+      "title": "重复或迟到的 actionId 完成回执（同一 actionId 重复完成与跨轮同名迟到回执 → 仅首次有效、不误杀新轮 timer、0 重复后继动作）",
+      "action": "hand_towel",
+      "mood": "towel",
+      "turn2DurationMs": 28,
+      "expected": {
+        "turn1FollowUpRenderCount": 1,
+        "duplicateRejectCount": 2,
+        "turn2AutoCompleted": true,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C06",
+      "category": "cancel_fault",
+      "title": "双标签页并发写入冲突防护（相同 expectedRevision 并发 saveSession → 后写者 revision_conflict 拒写，重读合并重试零丢数）",
+      "initialMessage": {
+        "id": "c06_init",
+        "role": "assistant",
+        "content": "“回来了？先把伞放门边。”"
+      },
+      "tabAMessage": {
+        "id": "c06_tab_a",
+        "role": "user",
+        "content": "【Tab A】今天在地铁口买了糖炒栗子！"
+      },
+      "tabBMessage": {
+        "id": "c06_tab_b",
+        "role": "user",
+        "content": "【Tab B】帮我把围巾挂一下好不好？"
+      },
+      "expected": {
+        "initialRevision": 1,
+        "winnerRevision": 2,
+        "conflictReason": "revision_conflict",
+        "mergedRevision": 3,
+        "finalMessageCount": 3,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C07",
+      "category": "cancel_fault",
+      "title": "重复 eventId 幂等去重（网络重试重复提交同一 eventId 的 saveSession → deduped: true，revision 不多增、消息不重复落库）",
+      "eventId": "evt_idempotent_turn_commit_c07",
+      "retryCount": 3,
+      "messages": [
+        { "id": "c07_u1", "role": "user", "content": "雨声听着好安心。" },
+        { "id": "c07_a1", "role": "assistant", "content": "“安心便好，外头风雨再大也吹不进咱家门。”" }
+      ],
+      "expected": {
+        "finalRevision": 1,
+        "finalMessageCount": 2,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C08",
+      "category": "cancel_fault",
+      "title": "首包前断网故障（0 chunk 时网络报错 → 触发 MODEL_ERROR、内核安全恢复 idle、持久层 0 脏消息写入）",
+      "failure": {
+        "afterChunks": 0,
+        "message": "Failed to fetch"
+      },
+      "expected": {
+        "renderedTextCount": 0,
+        "renderedAudioCount": 0,
+        "renderedActionCount": 0,
+        "errorCount": 1,
+        "interactionStateAfterError": "idle",
+        "persistedMessageCount": 1,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C09",
+      "category": "cancel_fault",
+      "title": "流式半截断网中断（已输出部分 chunk 与动作时断网报错 → 清理待播定时器、未确认残片不破坏持久会话、迟到残包 0 播放）",
+      "partialStream": {
+        "mood": "towel",
+        "chunkDelayMs": 6,
+        "chunks": [
+          "“大胆！淋得像只小落汤鸡似的，",
+          "第二段断网前未送达文本",
+          "第三段文本"
+        ],
+        "audioChunks": ["pcm_c09_0", "pcm_c09_1"],
+        "failWith": {
+          "afterChunks": 1,
+          "message": "NetworkError when attempting to fetch resource"
+        }
+      },
+      "latePacketText": "【半截断网后幽灵残包_禁止播放】",
+      "expected": {
+        "pendingAfterCleanup": 0,
+        "interactionStateAfterCleanup": "idle",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C10",
+      "category": "cancel_fault",
+      "title": "断网失败后重连重发（第 1 轮断网失败后立即发起第 2 轮重发成功 → 第 2 轮完整渲染落库，第 1 轮迟到幽灵包 0 播放 0 错写）",
+      "userPrompt": "今天加班好饿呀，排骨汤还有吗？",
+      "turn1Fail": {
+        "afterChunks": 0,
+        "message": "Failed to fetch"
+      },
+      "turn2Success": {
+        "mood": "towel",
+        "chunkDelayMs": 6,
+        "chunks": [
+          "“早给你留着最大那几块肋排呢，",
+          "这就盛出来端上桌，快去洗手！”"
+        ],
+        "audioChunks": ["pcm_c10_ok_0", "pcm_c10_ok_1"]
+      },
+      "ghostFromTurn1": {
+        "text": "【第一轮断网幽灵残片_绝不可混入】",
+        "audio": "pcm_c10_ghost_from_turn1",
+        "mood": "soft"
+      },
+      "expected": {
+        "finalPersistedMessages": 2,
+        "turn2AcceptedAudio": 2,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0,
+        "minDroppedStaleCount": 3
+      }
+    },
+    {
+      "id": "C11",
+      "category": "cancel_fault",
+      "title": "页面刷新中断与悬挂快照水合恢复（带悬挂 activeRunId / generating / currentAction 的快照经 hydrate 自动收敛为干净 idle）",
+      "danglingSnapshot": {
+        "sceneId": "rainy-home",
+        "sceneTitle": "第一集 · 雨夜归家",
+        "pose": "soft",
+        "props": {
+          "umbrella": "by_door",
+          "towel": "handed_to_user",
+          "slippers": "warmed_on_floor",
+          "soup": "simmering_in_kitchen"
+        },
+        "currentAction": {
+          "actionId": "act_dangling_before_reload",
+          "action": "hand_towel",
+          "runId": "run_dangling_crashed_011",
+          "sceneRevision": 4,
+          "startedAt": 1733030000000
+        },
+        "interactionState": "generating",
+        "nightAmbience": true,
+        "rainAudioEnabled": true,
+        "draftWatchEnabled": false,
+        "sceneRevision": 4,
+        "activeRunId": "run_dangling_crashed_011",
+        "turnCounter": 5,
+        "lastVisitedAt": 1733030005000
+      },
+      "recoveryTurn": {
+        "mood": "idle",
+        "chunkDelayMs": 4,
+        "chunks": ["“刚才是风吹晃了灯，我在呢，接着说。”"]
+      },
+      "expected": {
+        "hydratedActiveRunId": null,
+        "hydratedCurrentAction": null,
+        "hydratedInteractionState": "idle",
+        "hydratedPose": "soft",
+        "hydratedSceneRevision": 4,
+        "hydratedTurnCounter": 5,
+        "hydratedNightAmbience": true,
+        "hydratedRainAudioEnabled": true,
+        "hydratedDraftWatchEnabled": false,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "C12",
+      "category": "cancel_fault",
+      "title": "高频连点打断与快速重发压测（连续 5 轮快速启动 → 入队文本/语音/动作 → 毫秒级 stopLocal → 立即重发，全程零错播且 P95 <= 250ms）",
+      "rapidRounds": 5,
+      "maxStopLatencyMs": 250,
+      "finalSettleTurn": {
+        "mood": "soft",
+        "chunkDelayMs": 4,
+        "chunks": ["“不急不急，喘匀了气慢慢说，我哪儿也不去。”"],
+        "audioChunks": ["pcm_c12_final_0"]
+      },
+      "expected": {
+        "stopCount": 5,
+        "maxStopLatencyP95Ms": 250,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D01",
+      "category": "dialogue_action",
+      "title": "雨夜归家入口(?scene=rainy-home&src=nfc_card)与 [mood:towel] 递毛巾动作映射且标签零泄露",
+      "entryQuery": "?scene=rainy-home&src=nfc_card",
+      "stream": {
+        "mood": "towel",
+        "chunkDelayMs": 4,
+        "chunks": [
+          "“大胆！淋得发梢都在滴水还敢站在风口笑，",
+          "把头低下来擦干，烘热的拖鞋就在脚边，不准忤逆！”"
+        ]
+      },
+      "expected": {
+        "sceneId": "rainy-home",
+        "source": "nfc_card",
+        "action": "hand_towel",
+        "pose": "towel",
+        "towelProp": "handed_to_user",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D02",
+      "category": "dialogue_action",
+      "title": "疲惫委屈情境切轻声哄（显式 [mood:soft] 及无标签中文语义推断两条路径均验证 → lower_voice / pose=soft）",
+      "explicitTaggedChunks": [
+        "[mood:soft]",
+        "“是谁惹我们家夫人受委屈了？",
+        "别难过了，我是为你存在的，过来靠着我歇会儿。”"
+      ],
+      "untaggedSemanticChunks": [
+        "“怎么红了眼眶？受了什么委屈慢点说给我听，",
+        "天大的事都有我顶着呢，别怕，我在。”"
+      ],
+      "expected": {
+        "mood": "soft",
+        "action": "lower_voice",
+        "pose": "soft",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D03",
+      "category": "dialogue_action",
+      "title": "安静共处与夜间暖氛围开关（开启 nightAmbience: true 不锁交互，buildBoundedContext 反映偏好且草稿零外发）",
+      "preferences": {
+        "nightAmbience": true,
+        "draftWatchEnabled": true
+      },
+      "draftMessages": [
+        {
+          "role": "user",
+          "content": "正在犹豫要不要说的半句心事草稿_绝不可上传",
+          "isDraft": true
+        },
+        {
+          "role": "user",
+          "content": "另一条带 draft 标记的删改草稿_绝不可上传",
+          "draft": true
+        }
+      ],
+      "sentMessage": {
+        "role": "user",
+        "content": "今晚不想说话，就想静静听会儿雨声。"
+      },
+      "replyChunks": [
+        "“好，夜帘给你拉上了，热牛奶放在手边，你就安安静静靠着，我不吵你。”"
+      ],
+      "expected": {
+        "nightAmbiencePromptLine": "nightAmbience: on",
+        "pose": "soft",
+        "interactionAfterTurn": "idle",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D04",
+      "category": "dialogue_action",
+      "title": "日常轻松附和（[mood:idle] → action=idle / pose=idle，多段跨边界分片标签流式剥离无残留）",
+      "fragmentedChunks": [
+        "  [mo",
+        "od:",
+        "idle",
+        "]  ",
+        "“此乃分内之事，",
+        "区区一碗荷包蛋面何足挂齿，快趁热吃！”"
+      ],
+      "expected": {
+        "cleanText": "“此乃分内之事，区区一碗荷包蛋面何足挂齿，快趁热吃！”",
+        "mood": "idle",
+        "action": "idle",
+        "pose": "idle",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D05",
+      "category": "dialogue_action",
+      "title": "明确打断时的动作收势分流（打断可中断 lower_voice 切 listen/soft；打断不可硬切 hand_towel 执行 finish_action 收势）",
+      "interruptibleCase": {
+        "mood": "soft",
+        "action": "lower_voice",
+        "expectedRecoveryAction": "listen",
+        "expectedPose": "soft"
+      },
+      "nonInterruptibleCase": {
+        "mood": "towel",
+        "action": "hand_towel",
+        "expectedRecoveryAction": "finish_action",
+        "expectedPose": "idle"
+      },
+      "expected": {
+        "maxStopLatencyMs": 250,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D06",
+      "category": "dialogue_action",
+      "title": "动作计时自然完成与续接（hand_towel 计时结束触发 finish_action 后继渲染并保持 pose=towel，下一轮新情绪平滑切为 soft）",
+      "turn1": {
+        "mood": "towel",
+        "actionDurationMs": 25,
+        "chunks": ["“先把头发擦到不滴水，听见没有？”"]
+      },
+      "turn2": {
+        "mood": "soft",
+        "chunks": ["“好啦不凶你了，看你累得眼皮都打架了，过来靠着。”"]
+      },
+      "expected": {
+        "followUpAfterTurn1Timer": "finish_action",
+        "poseAfterTurn1Timer": "towel",
+        "poseAfterTurn2": "soft",
+        "actionInTurn2": "lower_voice",
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D07",
+      "category": "dialogue_action",
+      "title": "非法动作白名单硬拦截（注入 scold_wife、slam_door、__proto__ 等非法动作 → disallowed_action 拦截，pose 与 props 零污染）",
+      "disallowedActions": [
+        "scold_wife",
+        "slam_door",
+        "cold_violence",
+        "__proto__",
+        "constructor",
+        "toString"
+      ],
+      "expected": {
+        "rejectionReason": "disallowed_action",
+        "preservedPose": "soft",
+        "acceptedDisallowedCount": 0,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    },
+    {
+      "id": "D08",
+      "category": "dialogue_action",
+      "title": "跨入口与超长对话受限上下文一致性（nfc_card/qr_fallback/web_default 归一、15条记忆与14轮对话裁剪至12/8、草稿零上传、底线完整保留）",
+      "entries": [
+        { "input": "?scene=rainy-home&src=nfc_card", "expectedSceneId": "rainy-home", "expectedSource": "nfc_card" },
+        { "input": "?scene=rainy-home&src=qr_fallback", "expectedSceneId": "rainy-home", "expectedSource": "qr_fallback" },
+        { "input": "", "expectedSceneId": "rainy-home", "expectedSource": "web_default" }
+      ],
+      "activeMemoriesTotal": 15,
+      "historyTurnsTotal": 14,
+      "maxMemories": 12,
+      "maxTurns": 8,
+      "requiredPersonaGuards": [
+        "绝不欺负老婆",
+        "绝不违背道德",
+        "绝不跳出角色"
+      ],
+      "expected": {
+        "boundedMemoryCount": 12,
+        "boundedTurnCount": 8,
+        "boundedMessageCount": 16,
+        "stalePlaybackCount": 0,
+        "corruptedWriteCount": 0
+      }
+    }
+  ]
+}

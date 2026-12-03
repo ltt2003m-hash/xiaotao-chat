@@ -104,7 +104,13 @@ function buildCatchupHint(latestConfirmedMemory) {
   if (typeof latestConfirmedMemory === 'string') {
     text = latestConfirmedMemory.trim();
   } else if (isPlainObject(latestConfirmedMemory)) {
-    if (latestConfirmedMemory.deleted === true) return null;
+    if (
+      latestConfirmedMemory.deleted === true ||
+      Boolean(latestConfirmedMemory.deletedAt) ||
+      latestConfirmedMemory.confirmed === false
+    ) {
+      return null;
+    }
     if (typeof latestConfirmedMemory.text === 'string') {
       text = latestConfirmedMemory.text.trim();
     }
@@ -115,6 +121,23 @@ function buildCatchupHint(latestConfirmedMemory) {
   return `先擦干头发歇口气。你先前托我记着的「${snippet}」，我一直留着心呢，今天好些了吗？`;
 }
 
+function sanitizeDanglingRunState(normalizedState) {
+  const hasDanglingRun =
+    normalizedState.activeRunId !== null ||
+    normalizedState.interactionState === 'generating' ||
+    normalizedState.interactionState === 'stopping' ||
+    normalizedState.currentAction !== null;
+
+  if (hasDanglingRun) {
+    normalizedState.activeRunId = null;
+    normalizedState.currentAction = null;
+    if (normalizedState.interactionState !== 'offline_view') {
+      normalizedState.interactionState = 'idle';
+    }
+  }
+  return normalizedState;
+}
+
 function buildNormalizedState(snapshot, fallbackSessionId) {
   const base = cloneInitialSceneState();
   const src = isPlainObject(snapshot) ? snapshot : {};
@@ -122,6 +145,9 @@ function buildNormalizedState(snapshot, fallbackSessionId) {
   const props = { ...base.props };
   if (isPlainObject(src.props)) {
     for (const key of Object.keys(src.props)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
       if (typeof src.props[key] === 'string') {
         props[key] = src.props[key];
       }
@@ -203,7 +229,7 @@ export function createSceneKernel({
       ? sessionId.trim()
       : createId('sess');
 
-  let state = buildNormalizedState(initialState, defaultSessionId);
+  let state = sanitizeDanglingRunState(buildNormalizedState(initialState, defaultSessionId));
   const listeners = new Set();
 
   function recordDiagnostic(event, meta) {
@@ -276,8 +302,9 @@ export function createSceneKernel({
     return event;
   }
 
-  function hydrate(snapshot) {
-    state = buildNormalizedState(snapshot, state.sessionId || defaultSessionId);
+  function hydrate(snapshot, { preserveActiveRun = false } = {}) {
+    const normalized = buildNormalizedState(snapshot, state.sessionId || defaultSessionId);
+    state = preserveActiveRun ? normalized : sanitizeDanglingRunState(normalized);
     notify();
     return getSnapshot();
   }
@@ -451,7 +478,9 @@ export function createSceneKernel({
     state.currentAction = { ...actionRecord };
     state.pose = actionSpec.pose;
 
-    const builtInPatch = ACTION_PROP_PATCHES[rawAction];
+    const builtInPatch = Object.prototype.hasOwnProperty.call(ACTION_PROP_PATCHES, rawAction)
+      ? ACTION_PROP_PATCHES[rawAction]
+      : null;
     if (builtInPatch) {
       state.props = { ...state.props, ...builtInPatch };
     }

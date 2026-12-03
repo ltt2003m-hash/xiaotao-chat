@@ -995,6 +995,66 @@ textarea {
   margin-top: 12px;
 }
 
+.btn-save:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.pass-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pass-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pass-input-row .pass-field,
+.pass-confirm-wrap .pass-field {
+  margin-top: 0;
+  font-size: 16px; /* prevent iOS Safari zoom */
+}
+
+.pass-input-row .pass-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.modal-error {
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err-text);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.archive-feedback {
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.archive-feedback.error {
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err-text);
+}
+
+.archive-feedback.ok {
+  background: var(--hint-bg);
+  border: 1px solid var(--hint-border);
+  color: var(--hint-text);
+}
+
 /* Drawer Overlay (Bottom sheet on mobile, Right drawer on desktop) */
 .drawer-overlay {
   position: fixed;
