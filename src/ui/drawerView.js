@@ -4,6 +4,14 @@
 //   2. 剧情手账 (story_journal - explicitly marked non-factual / excluded from retrieval)
 //   3. 档案与诊断 (export/import .xiaotao.json, offline read-only viewer, sanitized diagnostics, clear all)
 
+import { SCENE_ID, listScenes } from '../config/scenes.js';
+import {
+  buildSceneCardUrl,
+  isWebNfcSupported,
+  renderQrSvg,
+  writeSceneToNfcTag
+} from './nfcCardTool.js';
+
 function formatTimestamp(ts) {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return '';
   try {
@@ -31,6 +39,9 @@ export function createDrawerView({
   onUpdateMemory = async () => {},
   onDeleteMemory = async () => {},
   onAddJournal = async () => {},
+  onSwitchScene = async () => {},
+  onCopyCardUrl = async () => {},
+  onNfcFeedback = () => {},
   onExportArchive = async () => {},
   onImportArchive = async () => {},
   onImportOfflinePreview = async () => {},
@@ -45,8 +56,13 @@ export function createDrawerView({
   let isOpen = false;
   let activeTab = 'memories'; // 'memories' | 'journal' | 'archive'
   let editingMemoryId = null;
+  let showQrCode = false;
+  let nfcWriting = false;
+  let nfcFeedback = null; // { type: 'ok' | 'info' | 'error', text: string }
 
   let viewData = {
+    currentSceneId: SCENE_ID,
+    scenes: listScenes(),
     memories: [],
     journal: [],
     isOfflineReadOnly: false,
@@ -370,6 +386,206 @@ export function createDrawerView({
   function renderArchiveTab() {
     const frag = document.createDocumentFragment();
 
+    // Section 0: Scene Switcher & Physical NFC / QR Card Tool
+    const sceneSec = document.createElement('section');
+    sceneSec.className = 'archive-section scene-card-section';
+
+    const sceneTitle = document.createElement('h3');
+    sceneTitle.className = 'archive-section-title';
+    sceneTitle.textContent = '场景切换 & 实体贴片工具';
+
+    const sceneDesc = document.createElement('p');
+    sceneDesc.className = 'archive-section-desc';
+    sceneDesc.textContent =
+      '一键切换 3 集陪伴剧情，或将当前剧集短链写入 NTAG213 NFC 贴纸 / 展示背面二维码。';
+
+    const sceneGrid = document.createElement('div');
+    sceneGrid.className = 'scene-switch-grid';
+
+    const scenes = Array.isArray(viewData.scenes) && viewData.scenes.length > 0
+      ? viewData.scenes
+      : listScenes();
+    const activeSceneId = viewData.currentSceneId || SCENE_ID;
+
+    for (const sc of scenes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isCurrent = sc.id === activeSceneId;
+      btn.className = isCurrent ? 'scene-chip active' : 'scene-chip';
+      btn.disabled = viewData.isOfflineReadOnly;
+      btn.setAttribute('aria-pressed', String(isCurrent));
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'scene-chip-name';
+      nameSpan.textContent = `《${sc.shortTitle}》`;
+
+      const tagSpan = document.createElement('span');
+      tagSpan.className = 'scene-chip-tag';
+      tagSpan.textContent = sc.cardLabel;
+
+      btn.appendChild(nameSpan);
+      btn.appendChild(tagSpan);
+
+      btn.addEventListener('click', async () => {
+        if (viewData.isOfflineReadOnly) return;
+        nfcFeedback = null;
+        await onSwitchScene(sc.id);
+      });
+
+      sceneGrid.appendChild(btn);
+    }
+
+    const cardInfo = buildSceneCardUrl(activeSceneId, 'nfc_card');
+    const qrInfo = buildSceneCardUrl(activeSceneId, 'qr_back');
+
+    const urlBox = document.createElement('div');
+    urlBox.className = 'nfc-url-box';
+
+    const urlHead = document.createElement('div');
+    urlHead.className = 'nfc-url-head';
+
+    const urlLabel = document.createElement('span');
+    urlLabel.className = 'nfc-url-label';
+    urlLabel.textContent = 'NTAG213 贴片短链';
+
+    const byteBadge = document.createElement('span');
+    byteBadge.className = cardInfo.fitsNtag213 ? 'nfc-byte-badge ok' : 'nfc-byte-badge warn';
+    byteBadge.textContent = `${cardInfo.ndefBytes} B / ${cardInfo.maxBytes} B ${cardInfo.fitsNtag213 ? '✓' : '!'}`;
+
+    urlHead.appendChild(urlLabel);
+    urlHead.appendChild(byteBadge);
+
+    const urlCode = document.createElement('div');
+    urlCode.className = 'nfc-url-text';
+    urlCode.textContent = cardInfo.url;
+
+    urlBox.appendChild(urlHead);
+    urlBox.appendChild(urlCode);
+
+    const cardActions = document.createElement('div');
+    cardActions.className = 'archive-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-block';
+    copyBtn.textContent = '复制链接';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(cardInfo.url);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = cardInfo.url;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        nfcFeedback = {
+          type: 'ok',
+          text: `已复制短链（${cardInfo.ndefBytes} B / ${cardInfo.maxBytes} B），可直接贴入 NFC Tools App`
+        };
+        await onCopyCardUrl(cardInfo);
+        onNfcFeedback(nfcFeedback);
+        renderBody();
+      } catch {
+        nfcFeedback = {
+          type: 'error',
+          text: '自动复制失败，请长按上方短链手动复制。'
+        };
+        onNfcFeedback(nfcFeedback);
+        renderBody();
+      }
+    });
+
+    const nfcBtn = document.createElement('button');
+    nfcBtn.type = 'button';
+    nfcBtn.className = isWebNfcSupported() ? 'btn-block primary' : 'btn-block';
+    nfcBtn.disabled = nfcWriting;
+    nfcBtn.textContent = nfcWriting ? '请将贴纸贴近手机背面...' : '写入 NFC 贴纸（安卓 Chrome）';
+    nfcBtn.addEventListener('click', async () => {
+      if (nfcWriting) return;
+      nfcWriting = true;
+      nfcFeedback = {
+        type: 'info',
+        text: isWebNfcSupported()
+          ? '请将空白 NTAG213 贴纸贴近手机背面 NFC 感应区...'
+          : '正在检测 Web NFC 支持...'
+      };
+      renderBody();
+
+      const res = await writeSceneToNfcTag(cardInfo.url, {
+        onStatus: (msg) => {
+          nfcFeedback = { type: 'info', text: msg };
+          if (isOpen && activeTab === 'archive') {
+            renderBody();
+          }
+        }
+      });
+
+      nfcWriting = false;
+      nfcFeedback = {
+        type: res.ok ? 'ok' : res.supported ? 'error' : 'info',
+        text: res.message
+      };
+      onNfcFeedback(nfcFeedback);
+      if (isOpen && activeTab === 'archive') {
+        renderBody();
+      }
+    });
+
+    const qrBtn = document.createElement('button');
+    qrBtn.type = 'button';
+    qrBtn.className = 'btn-block';
+    qrBtn.textContent = showQrCode ? '收起背面二维码' : '显示背面二维码';
+    qrBtn.addEventListener('click', () => {
+      showQrCode = !showQrCode;
+      renderBody();
+    });
+
+    cardActions.appendChild(copyBtn);
+    cardActions.appendChild(nfcBtn);
+    cardActions.appendChild(qrBtn);
+
+    sceneSec.appendChild(sceneTitle);
+    sceneSec.appendChild(sceneDesc);
+    sceneSec.appendChild(sceneGrid);
+    sceneSec.appendChild(urlBox);
+    sceneSec.appendChild(cardActions);
+
+    if (nfcFeedback && nfcFeedback.text) {
+      const fb = document.createElement('div');
+      const kind = nfcFeedback.type === 'error' ? 'error' : 'ok';
+      fb.className = `archive-feedback ${kind}`;
+      fb.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+      fb.textContent = nfcFeedback.text;
+      sceneSec.appendChild(fb);
+    }
+
+    if (showQrCode) {
+      const qrPanel = document.createElement('div');
+      qrPanel.className = 'nfc-qr-panel';
+
+      const svgMarkup = renderQrSvg(qrInfo.url, { size: 176, margin: 3 });
+      if (svgMarkup) {
+        const svgWrap = document.createElement('div');
+        svgWrap.className = 'nfc-qr-svg';
+        svgWrap.innerHTML = svgMarkup;
+        qrPanel.appendChild(svgWrap);
+      }
+
+      const qrCap = document.createElement('div');
+      qrCap.className = 'nfc-qr-caption';
+      const activeScene = scenes.find((s) => s.id === activeSceneId) || scenes[0];
+      qrCap.textContent = `${activeScene?.title || '小涛剧场'} · 离线原生生成（微信/系统相机扫码直达）`;
+      qrPanel.appendChild(qrCap);
+      sceneSec.appendChild(qrPanel);
+    }
+
+    frag.appendChild(sceneSec);
+
     // Section 1: Encrypted Archive Export & Import
     const archiveSec = document.createElement('section');
     archiveSec.className = 'archive-section';
@@ -568,6 +784,12 @@ export function createDrawerView({
   }
 
   function update(patch = {}) {
+    if (typeof patch.currentSceneId === 'string' && patch.currentSceneId.trim()) {
+      viewData.currentSceneId = patch.currentSceneId.trim();
+    }
+    if (Array.isArray(patch.scenes)) {
+      viewData.scenes = patch.scenes;
+    }
     if (Array.isArray(patch.memories)) {
       viewData.memories = patch.memories;
     }

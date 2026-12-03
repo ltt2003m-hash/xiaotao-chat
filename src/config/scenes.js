@@ -70,6 +70,93 @@ export const MOOD_TO_ACTION = Object.freeze({
   soft: 'lower_voice'
 });
 
+export const SCENES = Object.freeze({
+  'rainy-home': Object.freeze({
+    id: 'rainy-home',
+    episodeNumber: 1,
+    shortTitle: '雨夜归家',
+    title: '第一集 · 雨夜归家',
+    cardLabel: '玄关卡',
+    aliases: Object.freeze(['rainy-home', 'rainy_home', 'home', 'rain', 'ep1', '1']),
+    defaultPose: 'towel',
+    defaultNightAmbience: false,
+    gentleHint: null,
+    props: Object.freeze({
+      umbrella: 'by_door',
+      towel: 'warm_in_hand',
+      slippers: 'warmed_on_floor',
+      soup: 'simmering_in_kitchen'
+    })
+  }),
+  'kitchen-dinner': Object.freeze({
+    id: 'kitchen-dinner',
+    episodeNumber: 2,
+    shortTitle: '灶台烟火',
+    title: '第二集 · 灶台烟火',
+    cardLabel: '干饭贴',
+    aliases: Object.freeze(['kitchen-dinner', 'kitchen_dinner', 'kitchen', 'dinner', 'ep2', '2']),
+    defaultPose: 'idle',
+    defaultNightAmbience: false,
+    gentleHint: null,
+    props: Object.freeze({
+      apron: 'tied',
+      soup: 'steaming_on_table',
+      chopsticks: 'set_for_two',
+      fruit: 'washed'
+    })
+  }),
+  'late-night': Object.freeze({
+    id: 'late-night',
+    episodeNumber: 3,
+    shortTitle: '深夜安寝',
+    title: '第三集 · 深夜安寝',
+    cardLabel: '安寝贴',
+    aliases: Object.freeze(['late-night', 'late_night', 'night', 'sleep', 'bedtime', 'ep3', '3']),
+    defaultPose: 'soft',
+    defaultNightAmbience: true,
+    gentleHint: '夜深了，床头暖灯还亮着；想再聊几句随时发消息，不会锁住输入框。',
+    props: Object.freeze({
+      lamp: 'warm_dim',
+      milk: 'warm_on_nightstand',
+      blanket: 'tucked'
+    })
+  })
+});
+
+const SCENE_ALIAS_MAP = Object.freeze(
+  Object.values(SCENES).reduce((acc, scene) => {
+    acc[scene.id] = scene.id;
+    for (const alias of scene.aliases) {
+      acc[alias] = scene.id;
+    }
+    return acc;
+  }, {})
+);
+
+export function resolveSceneId(rawSceneId) {
+  if (typeof rawSceneId !== 'string') return SCENE_ID;
+  const key = rawSceneId.trim().toLowerCase();
+  if (!key) return SCENE_ID;
+  return Object.prototype.hasOwnProperty.call(SCENE_ALIAS_MAP, key)
+    ? SCENE_ALIAS_MAP[key]
+    : SCENE_ID;
+}
+
+export function isKnownSceneId(rawSceneId) {
+  if (typeof rawSceneId !== 'string') return false;
+  const key = rawSceneId.trim().toLowerCase();
+  return key.length > 0 && Object.prototype.hasOwnProperty.call(SCENE_ALIAS_MAP, key);
+}
+
+export function getSceneConfig(sceneId = SCENE_ID) {
+  const resolved = resolveSceneId(sceneId);
+  return SCENES[resolved] || SCENES[SCENE_ID];
+}
+
+export function listScenes() {
+  return Object.values(SCENES);
+}
+
 export const INITIAL_SCENE_STATE = Object.freeze({
   sceneId: SCENE_ID,
   sceneTitle: '第一集 · 雨夜归家',
@@ -91,10 +178,21 @@ export const INITIAL_SCENE_STATE = Object.freeze({
   lastVisitedAt: null
 });
 
-export function cloneInitialSceneState() {
+export function cloneInitialSceneState(sceneId = SCENE_ID) {
+  if (!sceneId || resolveSceneId(sceneId) === SCENE_ID) {
+    return {
+      ...INITIAL_SCENE_STATE,
+      props: { ...INITIAL_SCENE_STATE.props }
+    };
+  }
+  const cfg = getSceneConfig(sceneId);
   return {
     ...INITIAL_SCENE_STATE,
-    props: { ...INITIAL_SCENE_STATE.props }
+    sceneId: cfg.id,
+    sceneTitle: cfg.title,
+    props: { ...cfg.props },
+    pose: cfg.defaultPose,
+    nightAmbience: Boolean(cfg.defaultNightAmbience)
   };
 }
 
@@ -115,8 +213,8 @@ export function parseSceneFromUrl(searchString = '') {
     const params = new URLSearchParams(searchString);
     const raw = (params.get('scene') || '').trim().toLowerCase();
     const source = (params.get('src') || '').trim().toLowerCase();
-    if (raw === SCENE_ID || raw === 'rainy_home' || raw === 'home') {
-      return { sceneId: SCENE_ID, source: source || 'url_entry' };
+    if (isKnownSceneId(raw)) {
+      return { sceneId: resolveSceneId(raw), source: source || 'url_entry' };
     }
   } catch {}
   return { sceneId: SCENE_ID, source: 'web_default' };

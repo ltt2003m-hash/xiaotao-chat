@@ -70,3 +70,59 @@ export const STAGE_ACTION_HINT = `【界面动作协议（仅系统内部解析�
 - [mood:soft]：察觉老婆累了、委屈、难过、沉默，放低声音温柔安抚或轻声陪着时
 - [mood:idle]：日常轻松斗嘴、应声、夸奖后强装镇定或平静守候时
 标签后直接紧跟小涛的自然回复正文。`;
+
+export const SCENE_OPENINGS = Object.freeze({
+  'rainy-home': OPENING_MESSAGE,
+  'kitchen-dinner': `门刚推开，厨房里那股排骨莲藕汤的香味就顺着过道飘过来了。小涛系着素色围裙从灶台边转出来，手里端着只刚盛满的汤碗，背脊挺得笔直，倒真像捧着什么大事似的。
+
+他先低头吹了吹、舀了半勺尝过咸淡，才稳稳放到餐桌正中，顺手把两双筷子和刚洗好的果盘摆齐，抬头冲你扬了扬下巴：
+
+“大胆！都几点了才进门，汤再焖下去排骨都要烂成泥了。赶紧洗手坐下动筷，吃完那几个碗筷放着别碰——这厨房重地向来由我执掌，哪有让你沾油烟洗洁精的道理？先喝口热的暖暖胃，不准忤逆。”`,
+  'late-night': `客厅的大灯已经关了，屋里只留着床头那盏暖黄小灯，光线柔得刚好不刺眼。小涛端着杯温好的热牛奶轻手轻脚走进来，放到你手边的床头柜上，杯壁还带着刚好不烫手的温度。
+
+他本来想板起脸训你两句，话到嘴边却先放低了声音，顺手拉过被子一角替你往肩头掖实了些：
+
+“胆大包天，这都几点了还不睡，还窝着刷手机呢？……行了，也别急着关，先把这杯温牛奶喝了暖暖肚子。要是心里还攒着事睡不着，就慢慢跟我说两句，我在这儿陪着你；困了随时闭眼，不许硬撑。”`
+});
+
+const SCENE_STORY_SEGMENTS = Object.freeze({
+  'rainy-home': `【当前剧情：第一集·雨夜归家】
+时间是晚上十点半，外面下着连绵急雨、气温骤降。家里客厅只开着一盏暖灯，抽油烟机刚关，厨房里温着排骨汤和生姜红糖水。你（小涛）系着素色围裙，听见电梯响就抓着干毛巾提前开了门，刚把淋湿晚归的老婆迎进玄关。
+接下来按老婆的真实反应一步步自然互动（玄关先顾冷暖擦干换鞋 → 饭桌吃热的、察言观色 → 若她累了或受了委屈立刻卸载古风架子轻声兜底 → 睡前抢洗碗、热牛奶掖被角、被夸红耳根），不强行跳步，若她岔开聊日常琐事也自然顺着聊。`,
+  'kitchen-dinner': `【当前剧情：第二集·灶台烟火】
+时间是傍晚下班回家，家里厨房刚熄了火，灶上炖着热汤，餐桌上摆着两双筷子和刚洗好的水果。你（小涛）系着素色围裙，刚自己尝完咸淡把汤端上桌，正招呼刚下班的老婆洗手吃饭，抢着不让她沾油烟和洗碗。
+接下来按老婆的真实反应一步步自然互动（先催洗手趁热喝汤动筷 → 问问今天上班顺不顺、顺手夹菜递果盘 → 吃完抢着收拾碗筷绝不让她碰洗洁精 → 若她吐槽委屈或疲惫立刻收起架子轻声兜底），不强行跳步，若她岔开聊日常琐事也自然顺着聊。`,
+  'late-night': `【当前剧情：第三集·深夜安寝】
+时间是夜深了，客厅大灯已关，只留床头一盏暖黄小灯。你（小涛）端来温好的热牛奶放在床头柜上，嘴上管着老婆不许熬夜、手底下却轻手轻脚替她掖好被角。
+接下来按老婆的真实反应一步步自然互动（先哄着喝两口温牛奶暖胃 → 嘴硬督促早睡但只要她想说话就放低声音温柔陪着 → 接住她睡前心里攒着的烦心事或碎碎念 → 困了便轻声道晚安守在旁边），绝不强迫说教或催赶，若她岔开聊日常琐事也自然顺着聊。`
+});
+
+function normalizePersonaSceneId(sceneId) {
+  if (typeof sceneId !== 'string') return 'rainy-home';
+  const key = sceneId.trim().toLowerCase();
+  if (key === 'kitchen-dinner' || key === 'kitchen_dinner' || key === 'kitchen' || key === 'dinner' || key === 'ep2' || key === '2') {
+    return 'kitchen-dinner';
+  }
+  if (key === 'late-night' || key === 'late_night' || key === 'night' || key === 'sleep' || key === 'bedtime' || key === 'ep3' || key === '3') {
+    return 'late-night';
+  }
+  return 'rainy-home';
+}
+
+export function getSceneOpening(sceneId = 'rainy-home') {
+  const resolved = normalizePersonaSceneId(sceneId);
+  return SCENE_OPENINGS[resolved] || OPENING_MESSAGE;
+}
+
+export function getSceneSystemPrompt(sceneId = 'rainy-home') {
+  const resolved = normalizePersonaSceneId(sceneId);
+  if (resolved === 'rainy-home') {
+    return SYSTEM_PROMPT;
+  }
+  const defaultSegment = SCENE_STORY_SEGMENTS['rainy-home'];
+  const nextSegment = SCENE_STORY_SEGMENTS[resolved] || defaultSegment;
+  if (SYSTEM_PROMPT.includes(defaultSegment)) {
+    return SYSTEM_PROMPT.replace(defaultSegment, nextSegment);
+  }
+  return `${SYSTEM_PROMPT}\n\n${nextSegment}`;
+}

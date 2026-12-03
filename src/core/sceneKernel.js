@@ -4,10 +4,14 @@
 
 import {
   SCENE_ID,
+  SCENES,
   STAGE_POSES,
   ALLOWED_ACTIONS,
   INITIAL_SCENE_STATE,
   cloneInitialSceneState,
+  getSceneConfig,
+  isKnownSceneId,
+  resolveSceneId,
   isAllowedAction,
   getAllowedActionList,
   parseSceneFromUrl
@@ -26,7 +30,11 @@ const VALID_INTERACTION_STATES = new Set([
   'offline_view'
 ]);
 
-const KNOWN_PROP_KEYS = Object.keys(INITIAL_SCENE_STATE.props);
+const KNOWN_PROP_KEYS = Array.from(
+  new Set(
+    Object.values(SCENES).flatMap((scene) => Object.keys(scene.props || {}))
+  )
+);
 
 const ACTION_PROP_PATCHES = Object.freeze({
   hand_towel: Object.freeze({ towel: 'handed_to_user' }),
@@ -76,11 +84,7 @@ function normalizeEntryInput(source, sceneId) {
     resolvedSceneId = parsed.sceneId;
     resolvedSource = parsed.source;
   } else if (rawScene) {
-    const lowered = rawScene.toLowerCase();
-    resolvedSceneId =
-      lowered === SCENE_ID || lowered === 'rainy_home' || lowered === 'home'
-        ? SCENE_ID
-        : rawScene;
+    resolvedSceneId = isKnownSceneId(rawScene) ? resolveSceneId(rawScene) : rawScene;
   }
 
   if (rawSource.startsWith('?') || rawSource.includes('scene=')) {
@@ -316,20 +320,30 @@ export function createSceneKernel({
   } = {}) {
     const normalized = normalizeEntryInput(source, sceneId);
     const previousVisitedAt = state.lastVisitedAt;
+    const sceneConfig = isKnownSceneId(normalized.sceneId)
+      ? getSceneConfig(normalized.sceneId)
+      : null;
 
     state.sceneId = normalized.sceneId;
-    if (normalized.sceneId === SCENE_ID) {
-      state.sceneTitle = INITIAL_SCENE_STATE.sceneTitle;
+    if (sceneConfig) {
+      state.sceneTitle = sceneConfig.title;
+      state.props = { ...sceneConfig.props };
+      state.pose = sceneConfig.defaultPose || 'towel';
+      if (sceneConfig.id === 'late-night') {
+        state.nightAmbience = true;
+      }
+    } else {
+      state.props = { ...INITIAL_SCENE_STATE.props };
+      state.pose = 'towel';
     }
-    state.props = { ...INITIAL_SCENE_STATE.props };
     state.sceneRevision += 1;
     state.activeRunId = null;
     state.currentAction = null;
     state.interactionState = 'idle';
-    state.pose = 'towel';
     state.lastVisitedAt = Date.now();
 
     const catchupHint = buildCatchupHint(latestConfirmedMemory);
+    const gentleHint = sceneConfig?.gentleHint || null;
 
     const event = createEvent({
       sessionId: state.sessionId,
@@ -353,7 +367,8 @@ export function createSceneKernel({
       event,
       state: getSnapshot(),
       allowedActions: getAllowedActionList(),
-      catchupHint
+      catchupHint,
+      gentleHint
     };
   }
 

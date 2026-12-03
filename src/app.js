@@ -2,8 +2,18 @@
 // model adapters (DeepSeek text + Realtime voice fallback), playbackEngine,
 // and minimal mobile-first views (stageView, chatView, drawerView).
 
-import { EPISODE_TITLE, OPENING_MESSAGE, SYSTEM_PROMPT } from './config/persona.js';
-import { parseSceneFromUrl } from './config/scenes.js';
+import {
+  EPISODE_TITLE,
+  OPENING_MESSAGE,
+  getSceneOpening,
+  getSceneSystemPrompt
+} from './config/persona.js';
+import {
+  SCENE_ID,
+  getSceneConfig,
+  listScenes,
+  parseSceneFromUrl
+} from './config/scenes.js';
 import { createId } from './core/events.js';
 import { createSceneKernel } from './core/sceneKernel.js';
 import {
@@ -59,15 +69,44 @@ const SESSION_ID = 'default';
 const MAX_BOUNDED_MEMORIES = 12;
 const MAX_BOUNDED_TURNS = 8;
 
-function createOpeningHistory() {
+function createOpeningHistory(sceneId = SCENE_ID) {
   return [
     {
       id: createId('msg'),
       role: 'assistant',
-      content: OPENING_MESSAGE,
+      content: getSceneOpening(sceneId) || OPENING_MESSAGE,
       ts: Date.now()
     }
   ];
+}
+
+function updateUrlSceneParam(sceneId, source = '') {
+  try {
+    if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') {
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set('scene', sceneId);
+    if (source) {
+      url.searchParams.set('src', source);
+    }
+    window.history.replaceState(null, '', url.toString());
+  } catch {
+    // Ignore history errors in restricted origins (e.g. file://)
+  }
+}
+
+function registerServiceWorkerSafe() {
+  try {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const { protocol, hostname } = window.location;
+    const isSecureContext =
+      protocol === 'https:' || hostname === 'localhost' || hostname === '127.0.0.1';
+    if (!isSecureContext) return;
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  } catch {
+    // Silently ignore Service Worker registration failures
+  }
 }
 
 function formatFileStamp() {
@@ -353,12 +392,18 @@ async function bootstrap() {
   await memoryStore.init();
   await memoryStore.migrateFromLegacyLocalStorage();
 
+  const urlScene = parseSceneFromUrl(window.location.search);
   const loadedSession = await memoryStore.getSession(SESSION_ID);
   let storeRevision = loadedSession?.revision ?? 0;
+  const savedSceneId = loadedSession?.sceneSnapshot?.sceneId || SCENE_ID;
+  const hasExplicitUrlScene = urlScene.source !== 'web_default';
+  const loadedMessages = Array.isArray(loadedSession?.messages) ? loadedSession.messages : [];
+  const isOnlyInitialOpening =
+    loadedMessages.length === 1 && loadedMessages[0]?.role === 'assistant';
   let history =
-    Array.isArray(loadedSession?.messages) && loadedSession.messages.length > 0
-      ? loadedSession.messages
-      : createOpeningHistory();
+    loadedMessages.length > 0 && !(hasExplicitUrlScene && urlScene.sceneId !== savedSceneId && isOnlyInitialOpening)
+      ? loadedMessages
+      : createOpeningHistory(urlScene.sceneId);
   let confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
   let storyJournal = await memoryStore.listJournalEntries();
 
@@ -373,12 +418,13 @@ async function bootstrap() {
   let latestWeather = null;
   const ambientAudio = createAmbientAudio();
 
-  const urlScene = parseSceneFromUrl(window.location.search);
   const entryResult = kernel.enterScene({
     source: urlScene.source,
-    sceneId: urlScene.sceneId,
+    sceneId: hasExplicitUrlScene ? urlScene.sceneId : savedSceneId,
     latestConfirmedMemory: confirmedMemories[0] || null
   });
+  const initialSceneCfg = getSceneConfig(entryResult.state.sceneId);
+  document.title = `小涛 · ${initialSceneCfg.shortTitle}`;
   // Opt-in audio rule: never autoplay on page load; always start muted until user click
   if (kernel.getSnapshot().rainAudioEnabled) {
     kernel.setPreference({ rainAudioEnabled: false });
@@ -624,7 +670,7 @@ async function bootstrap() {
   function refreshOutboundSummary(recentOverride = null) {
     const snap = kernel.getSnapshot();
     const { outboundSummary } = buildBoundedContext({
-      personaPrompt: SYSTEM_PROMPT,
+      personaPrompt: getSceneSystemPrompt(snap.sceneId),
       includeStageHint: true,
       sceneState: snap,
       confirmedMemories: getActiveMemories(),
@@ -637,7 +683,10 @@ async function bootstrap() {
   }
 
   function syncDrawerData() {
+    const snap = kernel.getSnapshot();
     drawerView?.update({
+      currentSceneId: snap.sceneId,
+      scenes: listScenes(),
       memories: getActiveMemories(),
       journal: getActiveJournal(),
       isOfflineReadOnly: offlineState.active,
@@ -816,7 +865,7 @@ async function bootstrap() {
 
     const preTurnSnap = kernel.getSnapshot();
     const bounded = buildBoundedContext({
-      personaPrompt: SYSTEM_PROMPT,
+      personaPrompt: getSceneSystemPrompt(preTurnSnap.sceneId),
       includeStageHint: true,
       sceneState: preTurnSnap,
       confirmedMemories: prioritizedMemories,
@@ -1353,10 +1402,70 @@ async function bootstrap() {
     }
   });
 
+  async function switchScene(nextSceneId, { source = 'drawer_switch' } = {}) {
+    if (offlineState.active) {
+      showToast('请先退出离线只读模式再切换场景');
+      return;
+    }
+
+    const targetCfg = getSceneConfig(nextSceneId);
+    const currentSnap = kernel.getSnapshot();
+    const isSameScene = currentSnap.sceneId === targetCfg.id;
+
+    if (activeTurn && !activeTurn.settled) {
+      stopActiveTurn('scene_switch');
+    }
+    sessionEpoch += 1;
+
+    updateUrlSceneParam(targetCfg.id, source);
+    document.title = `小涛 · ${targetCfg.shortTitle}`;
+
+    if (!isSameScene || history.length <= 1) {
+      history = createOpeningHistory(targetCfg.id);
+    }
+
+    const switched = kernel.enterScene({
+      source,
+      sceneId: targetCfg.id,
+      latestConfirmedMemory: confirmedMemories[0] || null
+    });
+    await persistSessionSafe({ eventId: createId('scene_switch') });
+
+    stageView.update({
+      sceneTitle: switched.state.sceneTitle,
+      pose: switched.state.pose,
+      nightAmbience: switched.state.nightAmbience,
+      draftWatchEnabled: switched.state.draftWatchEnabled
+    });
+    chatView.renderMessages(history, { episodeTitle: switched.state.sceneTitle });
+    refreshOutboundSummary();
+    syncHeaderAndKeyUI();
+    syncDrawerData();
+
+    if (switched.gentleHint) {
+      showToast(`已切换《${targetCfg.shortTitle}》· ${switched.gentleHint}`, 3600);
+    } else {
+      showToast(`已切换至${targetCfg.title}`);
+    }
+  }
+
   drawerView = createDrawerView({
     overlayEl: els.drawerOverlay,
     backdropEl: els.drawerBackdrop,
     panelEl: els.drawerPanel,
+    onSwitchScene: async (nextSceneId) => {
+      await switchScene(nextSceneId, { source: 'drawer_switch' });
+    },
+    onCopyCardUrl: async (cardInfo) => {
+      if (cardInfo?.url) {
+        showToast(`已复制贴片短链（${cardInfo.ndefBytes} B）`);
+      }
+    },
+    onNfcFeedback: (fb) => {
+      if (fb?.text) {
+        showToast(fb.text, 3200);
+      }
+    },
     onAddMemory: async ({ text, tags }) => {
       if (offlineState.active) return;
       try {
@@ -1666,11 +1775,12 @@ async function bootstrap() {
       confirmedMemories = [];
       storyJournal = [];
       storeRevision = 0;
-      history = createOpeningHistory();
+      const clearSceneId = kernel.getSnapshot().sceneId || urlScene.sceneId;
+      history = createOpeningHistory(clearSceneId);
 
       const freshEntry = kernel.enterScene({
         source: 'clear_all',
-        sceneId: urlScene.sceneId,
+        sceneId: clearSceneId,
         latestConfirmedMemory: null
       });
       await persistSessionSafe({ eventId: createId('clear_init') });
@@ -1738,7 +1848,10 @@ async function bootstrap() {
       showToast('请先退出离线只读模式');
       return;
     }
-    const ok = window.confirm('确定重新开始《雨夜归家》这一集吗？当前对话记录会被重置（已确认记忆与手账保留）。');
+    const activeSceneCfg = getSceneConfig(kernel.getSnapshot().sceneId);
+    const ok = window.confirm(
+      `确定重新开始《${activeSceneCfg.shortTitle}》这一集吗？当前对话记录会被重置（已确认记忆与手账保留）。`
+    );
     if (!ok) return;
 
     if (activeTurn && !activeTurn.settled) {
@@ -1746,10 +1859,10 @@ async function bootstrap() {
     }
     sessionEpoch += 1;
 
-    history = createOpeningHistory();
+    history = createOpeningHistory(activeSceneCfg.id);
     const reEntered = kernel.enterScene({
       source: 'user_reset',
-      sceneId: urlScene.sceneId,
+      sceneId: activeSceneCfg.id,
       latestConfirmedMemory: confirmedMemories[0] || null
     });
     await persistSessionSafe({ eventId: createId('reset_save') });
@@ -1770,7 +1883,7 @@ async function bootstrap() {
     refreshOutboundSummary();
     syncHeaderAndKeyUI();
     syncDrawerData();
-    showToast('已重新开始《雨夜归家》');
+    showToast(`已重新开始《${activeSceneCfg.shortTitle}》`);
   });
 
   els.toggleEyeBtn?.addEventListener('click', () => {
@@ -1965,11 +2078,18 @@ async function bootstrap() {
     stageView?.dispose?.();
   });
 
+  if (entryResult.gentleHint && !offlineState.active) {
+    showToast(entryResult.gentleHint, 3600);
+  }
+
   if (!loadedSession || !Array.isArray(loadedSession.messages) || loadedSession.messages.length === 0) {
     await persistSessionSafe({ eventId: createId('init_open') });
   } else {
     await persistSessionSafe({ eventId: createId('init_scene') });
   }
+
+  // Safely register PWA Service Worker on HTTPS or localhost (silent no-op on failure)
+  registerServiceWorkerSafe();
 }
 
 if (document.readyState === 'loading') {

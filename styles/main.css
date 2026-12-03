@@ -2015,3 +2015,140 @@ textarea {
   }
 }
 
+/* ==========================================================================
+   Phase V3-4A: Multi-Scene Switcher & Physical NFC / QR Card Tool
+   ========================================================================== */
+
+.scene-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.scene-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 7px 4px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.scene-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.scene-chip-name {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.scene-chip-tag {
+  font-size: 10px;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.scene-chip.active {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+}
+
+.scene-chip.active .scene-chip-tag {
+  color: var(--accent-text);
+  opacity: 0.85;
+}
+
+.nfc-url-box {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nfc-url-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nfc-url-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.nfc-byte-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.nfc-byte-badge.ok {
+  background: rgba(46, 125, 82, 0.14);
+  color: var(--ok);
+}
+
+.nfc-byte-badge.warn {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.nfc-url-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text);
+  word-break: break-all;
+  user-select: all;
+}
+
+.nfc-qr-panel {
+  margin-top: 2px;
+  padding: 12px 10px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.nfc-qr-svg {
+  padding: 6px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  line-height: 0;
+}
+
+.nfc-qr-svg svg {
+  display: block;
+  width: 176px;
+  height: 176px;
+}
+
+.nfc-qr-caption {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.4;
+}
+
+

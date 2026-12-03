@@ -1,0 +1,20 @@
+{
+  "name": "小涛 · 具身陪伴",
+  "short_name": "小涛",
+  "description": "雨夜归家、灶台烟火、深夜安寝——随时可唤起的具身陪伴剧场，支持离线查阅档案与 NFC 实体贴片直达。",
+  "start_url": "./?scene=rainy-home&src=pwa_home",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f6f5f2",
+  "theme_color": "#f6f5f2",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "./assets/xiaotao-idle.jpg",
+      "sizes": "384x384",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}
