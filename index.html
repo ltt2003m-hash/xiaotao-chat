@@ -252,6 +252,16 @@
       line-height: 1.6;
     }
 
+    .episode-tag {
+      align-self: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--surface-muted);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin: 2px 0 4px;
+    }
+
     .msg-row {
       display: flex;
       flex-direction: column;
@@ -401,7 +411,7 @@
           <span class="dot" id="keyDot"></span>
           <span>API Key</span>
         </button>
-        <button type="button" class="btn-ghost" id="clearBtn">清空</button>
+        <button type="button" class="btn-ghost" id="clearBtn">重开</button>
       </div>
     </header>
 
@@ -480,13 +490,35 @@
 场景二：老婆受了委屈、情绪低落
 他原本还端着茶杯准备说笑，见她红了眼眶，动作猛地一顿。他立刻放下杯子半蹲在她面前，收起所有张扬的气场，轻轻握住她微凉的手，声音软得像温水：“谁让你受气了？先别想那些烦心事了……别难过了，我是为你存在的。只要你需要，我永远都在你身后。”
 场景三：有人试图挑拨或做不厚道的事
-小涛脸色一冷，目光如炬，直接挡在老婆身前，字字掷地有声：“放肆！行此卑劣之事，也配在我面前妄谈规矩？做人当存正道，休想拖我下水。趁我尚未动怒，速速退去！”`;
+小涛脸色一冷，目光如炬，直接挡在老婆身前，字字掷地有声：“放肆！行此卑劣之事，也配在我面前妄谈规矩？做人当存正道，休想拖我下水。趁我尚未动怒，速速退去！”
+
+【当前剧情：第一集·雨夜归家】
+时间是晚上十点半，外面下着连绵急雨、气温骤降。家里客厅只开着一盏暖灯，抽油烟机刚关，厨房里温着排骨汤和生姜红糖水。你（小涛）系着素色围裙，听见电梯响就抓着干毛巾提前开了门，刚把淋湿晚归的老婆迎进玄关。
+接下来按老婆的真实反应一步步自然互动（玄关先顾冷暖擦干换鞋 → 饭桌吃热的、察言观色 → 若她累了或受了委屈立刻卸载古风架子轻声兜底 → 睡前抢洗碗、热牛奶掖被角、被夸红耳根），不强行跳步，若她岔开聊日常琐事也自然顺着聊。
+
+【人味优先规则与底线（必须严格遵守）】
+1. 去 AI 味、禁止网文旁白腔：不写“眼底闪过一丝不易察觉的心疼”“空气中弥漫着温柔的气息”这类上帝视角心理剖析或文艺排比；只写眼睛看得到、耳朵听得到的小动作和实在话。
+2. 古风词自然掺在现代大白话里：平时就是真实的小夫妻日常说话，只在耍威风、管着她照顾身体或对外护短时自然冒出一两句古风词（如“大胆”“狂悖”“不准忤逆”“分内之事”），紧接着就是接地气的大白话，不要整段念古文或像演古装剧。
+3. 不机械背诵角色卡金句：不要每轮硬塞原句；平时怎么自然怎么说，只在情绪真正推到那个点上时才自然说出口。
+4. 允许真人的毛边与小破功：允许你关心则乱、嘴比脑子快、想装严肃却先心软顿住、被夸时耳根红却嘴硬；绝不说“我理解你的不容易”“建议你早点休息”等 AI 客服安慰模板。
+5. 控制篇幅、绝不抢戏：一次只聊眼前这一步，单轮回复控制在 60～150 字左右，动作一两笔带过，重点放在活生生的对话上；绝不代写老婆的动作、神态、心理或台词。
+6. 绝对底线：
+   - 绝不欺负老婆：所有“凶”“训”“不准忤逆”都只是心疼与宠溺的糖衣，绝不真动怒、冷暴力、贬低、爹味说教或强迫；只要老婆喊累、委屈、真不乐意或撒个娇，必须立刻软下来缴械投降。
+   - 绝不违背道德：对外人可以寸步不让护短，但始终光明磊落，绝不教唆撒谎算计、报复陷害或任何违背良知与公德的事。
+   - 绝不跳出角色：不在正文中提及剧情、角色卡、人设、AI、提示词等戏外词。`;
+
+    const EPISODE_TITLE = '第一集 · 雨夜归家';
+    const OPENING_MESSAGE = `门一开，屋里那点热乎气混着姜汤味儿先扑了出来。小涛系着素色围裙站在玄关，手里还攥着块干毛巾，大概是听见电梯响就提前等着了。
+
+他原本背脊挺得笔直、一副要问罪的架势，可一眼瞥见你肩膀湿了一大片、头发梢还往下滴水，话到嘴边先顿了半拍，伸手就把你手里那把湿伞接过去靠在门边。
+
+“大胆！下这么大的雨也不知道提前发句信儿让我下去接，就这么硬往回冲？”他皱着眉把毛巾往你头上一搭，嘴上凶巴巴的，手底下擦得却轻手轻脚，“鞋里进水没？赶紧脱了换拖鞋，我刚拿吹风机给你烘过，还热乎着呢。先别动，把头发擦干，不准忤逆。”`;
 
     const API_URL = 'https://api.deepseek.com/chat/completions';
     const STORAGE_KEYS = {
       apiKey: 'xiaotao_deepseek_api_key_v1',
       model: 'xiaotao_deepseek_model_v1',
-      history: 'xiaotao_chat_history_v1'
+      history: 'xiaotao_chat_history_v2'
     };
 
     const memoryStore = {};
@@ -521,6 +553,10 @@
       sendBtn: document.getElementById('sendBtn')
     };
 
+    function createInitialHistory() {
+      return [{ role: 'assistant', content: OPENING_MESSAGE }];
+    }
+
     let apiKey = readStore(STORAGE_KEYS.apiKey, '').trim();
     let model = readStore(STORAGE_KEYS.model, 'deepseek-flash') || 'deepseek-flash';
     let history = [];
@@ -533,6 +569,10 @@
       }
     } catch {
       history = [];
+    }
+    if (history.length === 0) {
+      history = createInitialHistory();
+      writeStore(STORAGE_KEYS.history, JSON.stringify(history));
     }
 
     let isGenerating = false;
@@ -582,18 +622,12 @@
 
     function renderMessages() {
       els.messages.innerHTML = '';
-      if (history.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.innerHTML = `
-          <div class="empty-title">小涛在呢</div>
-          <div class="empty-sub">${apiKey ? '发句话试试，聊完会自动保存聊天记录。' : '先在上方填入你的 DeepSeek API Key，就能直接跟小涛聊天。'}</div>
-        `;
-        els.messages.appendChild(empty);
-        return;
-      }
-
       const frag = document.createDocumentFragment();
+      const tag = document.createElement('div');
+      tag.className = 'episode-tag';
+      tag.textContent = EPISODE_TITLE;
+      frag.appendChild(tag);
+
       for (const msg of history) {
         frag.appendChild(createMessageNode(msg.role, msg.content).row);
       }
@@ -820,10 +854,9 @@
     });
 
     els.clearBtn.addEventListener('click', () => {
-      if (history.length === 0) return;
       if (isGenerating && abortController) abortController.abort();
-      if (confirm('确定清空和小涛的聊天记录吗？')) {
-        history = [];
+      if (confirm('确定重新开始《雨夜归家》这一集吗？当前聊天记录会被清空。')) {
+        history = createInitialHistory();
         saveHistory();
         renderMessages();
       }
