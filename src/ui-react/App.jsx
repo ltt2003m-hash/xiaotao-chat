@@ -17,6 +17,7 @@ import {
   extractHeuristicCandidates
 } from '../core/hermesMemory.js';
 import {
+  createDreamLlmCaller,
   runDreamConsolidation,
   shouldTriggerDream
 } from '../core/dreamConsolidator.js';
@@ -24,7 +25,23 @@ import {
   checkLateNightRestNudge,
   evaluateUserInputSafety
 } from '../core/safetyGuardrail.js';
-import { createPluginRegistry } from '../core/pluginRegistry.js';
+import { PLUGIN_SLOTS, createPluginRegistry } from '../core/pluginRegistry.js';
+import {
+  DEEP_LINK_ACTIONS,
+  buildCheckinGreeting,
+  parseDeepLinkParams,
+  resolveDeepLinkCharacter
+} from '../core/deepLinkRouter.js';
+import {
+  FOCUS_POMODORO_PLUGIN_ID,
+  LATE_NIGHT_SLEEP_PLUGIN_ID,
+  WATCH_TOGETHER_PLUGIN_ID,
+  createBrowserScreenSampler,
+  createFocusPomodoroController,
+  createLateNightSleepController,
+  createWatchTogetherController,
+  registerSprint2BuiltinPlugins
+} from '../plugins/index.js';
 import {
   decryptArchivePayload,
   encryptArchivePayload
@@ -77,9 +94,28 @@ import { CharacterStudioDrawer } from './components/CharacterStudioDrawer.jsx';
 import { MemoryDreamDrawer } from './components/MemoryDreamDrawer.jsx';
 import { PluginDockDrawer } from './components/PluginDockDrawer.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
+import { PluginSlotRenderer } from './plugins/PluginSlot.jsx';
 
 const THEME_STORAGE_KEY = 'companion_v4_theme';
 const AVATAR_MODE_STORAGE_KEY = 'companion_v4_avatar_mode';
+const PLUGIN_ENABLED_STORAGE_KEY = 'companion_v4_plugin_enabled_v1';
+
+function loadSavedPluginEnabledMap() {
+  try {
+    const raw = localStorage.getItem(PLUGIN_ENABLED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePluginEnabledMap(map) {
+  try {
+    localStorage.setItem(PLUGIN_ENABLED_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
+}
 
 function detectPetMode() {
   if (typeof window === 'undefined') return false;
@@ -121,6 +157,14 @@ export function App() {
   const handsFreeRef = useRef(null);
   const stageMountRef = useRef(null);
 
+  // Sprint 2 built-in plugin controllers
+  const watchTogetherRef = useRef(null);
+  const screenSamplerRef = useRef(null);
+  const pomodoroRef = useRef(null);
+  const sleepRef = useRef(null);
+  const runDreamRef = useRef(null);
+  const deepLinkAppliedRef = useRef(false);
+
   // Active turn cancellation controller
   const activeAbortRef = useRef(null);
   const activeRunIdRef = useRef(null);
@@ -142,6 +186,37 @@ export function App() {
   const [dreamRunning, setDreamRunning] = useState(false);
 
   const [plugins, setPlugins] = useState([]);
+  const [watchTogetherState, setWatchTogetherState] = useState({
+    active: false,
+    paused: false,
+    framesAccepted: 0,
+    framesSkippedStatic: 0,
+    framesSkippedThrottled: 0,
+    lastDiffRatio: 0,
+    minIntervalMs: 8000,
+    diffThreshold: 0.08
+  });
+  const [pomodoroState, setPomodoroState] = useState({
+    phase: 'idle',
+    presetMinutes: 25,
+    remainingSec: 25 * 60,
+    formattedRemaining: '25:00',
+    progress: 0,
+    taskLabel: '',
+    completedSessions: []
+  });
+  const [sleepState, setSleepState] = useState({
+    phase: 'idle',
+    durationMinutes: 30,
+    remainingSec: 30 * 60,
+    formattedRemaining: '30:00',
+    rainVolume: 1,
+    rainVolumePercent: 100,
+    autoNightTheme: true,
+    enableRainFade: true,
+    autoDreamOnSleep: true
+  });
+  const [checkinCard, setCheckinCard] = useState(null);
 
   // Stage & playback state
   const [avatarMode, setAvatarMode] = useState(() => {
@@ -189,6 +264,7 @@ export function App() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [memoryDrawerTab, setMemoryDrawerTab] = useState('hermes');
   const [pluginDrawerOpen, setPluginDrawerOpen] = useState(false);
+  const [pluginDrawerTab, setPluginDrawerTab] = useState('overview');
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const activeCharacter = useMemo(
@@ -270,12 +346,19 @@ export function App() {
       }
     }
 
-    // Check cross-session idle Dreaming consolidation gently in background
+    // Check cross-session idle Dreaming consolidation gently in background (online LLM if configured -> offline fallback)
     if (shouldTriggerDream(timeline, { minIdleHours: 6, minPendingTurns: 6 })) {
+      const idleLlmCaller = createDreamLlmCaller({
+        apiKey: getApiKey(),
+        model: getModel() || DEFAULT_MODEL,
+        wsEnabled: getWsBackendEnabled(),
+        wsUrl: getSavedWsUrl()
+      });
       runDreamConsolidation({
         characterId: cid,
         character: charObj,
         memoryStore: hermesRef.current,
+        llmCaller: idleLlmCaller,
         pluginRegistry: pluginRegRef.current
       })
         .then(async (res) => {
@@ -297,7 +380,7 @@ export function App() {
     }
   }, [avatarMode]);
 
-  // One-time bootstrap of all core stores, avatar drivers, audio, and voice controllers
+  // One-time bootstrap of all core stores, Sprint 2 plugins, avatar drivers, audio, voice, and deep links
   useEffect(() => {
     let cancelled = false;
 
@@ -317,14 +400,90 @@ export function App() {
       deepseekRef.current = deepseek;
       ambientRef.current = ambient;
 
+      // Instantiate Sprint 2 built-in plugin controllers
+      const watchTogetherCtrl = createWatchTogetherController({
+        onStateChange: (snap) => {
+          if (!cancelled) setWatchTogetherState(snap);
+        }
+      });
+      const screenSampler = createBrowserScreenSampler({
+        controller: watchTogetherCtrl,
+        onError: (err) => {
+          toast.error(err?.message || '无法开启陪我看屏幕共享');
+        }
+      });
+
+      const pomodoroCtrl = createFocusPomodoroController({
+        onStateChange: (snap) => {
+          if (!cancelled) setPomodoroState(snap);
+        },
+        onComplete: (snap) => {
+          ambient.playCue('memory');
+          avatarMgrRef.current?.setPose?.('towel');
+          avatarMgrRef.current?.setExpression?.('gentle');
+          setCurrentPose('towel');
+          setCurrentExpr('gentle');
+          toast.success(`${snap.presetMinutes} 分钟专注完成啦`, {
+            description: '来舞台上方轻轻验收一下这一轮的小成果吧'
+          });
+        }
+      });
+
+      const sleepCtrl = createLateNightSleepController({
+        onStateChange: (snap) => {
+          if (!cancelled) setSleepState(snap);
+        },
+        onThemeChange: (isNight) => {
+          setNightTheme(Boolean(isNight));
+        },
+        onRainVolumeChange: (vol) => {
+          ambient.setVolume(vol, { rampSec: 0.9 });
+        },
+        onRainEnableChange: (shouldEnable) => {
+          setRainEnabled(Boolean(shouldEnable));
+          ambient.setEnabled(Boolean(shouldEnable)).then((res) => {
+            if (shouldEnable && !res?.enabled) {
+              toast.info('已进入深夜伴眠画布，轻点舞台雨声按钮可启动雨声渐弱');
+            }
+          });
+        },
+        onSleepDreamTrigger: () => {
+          runDreamRef.current?.({ source: 'late_night_sleep' });
+        }
+      });
+
+      watchTogetherRef.current = watchTogetherCtrl;
+      screenSamplerRef.current = screenSampler;
+      pomodoroRef.current = pomodoroCtrl;
+      sleepRef.current = sleepCtrl;
+
+      setWatchTogetherState(watchTogetherCtrl.getState());
+      setPomodoroState(pomodoroCtrl.getState());
+      setSleepState(sleepCtrl.getState());
+
+      registerSprint2BuiltinPlugins(pluginReg, {
+        watchTogether: watchTogetherCtrl,
+        focusPomodoro: pomodoroCtrl,
+        lateNightSleep: sleepCtrl,
+        savedEnabledMap: loadSavedPluginEnabledMap()
+      });
+
       setPlugins(pluginReg.listPlugins());
       const unsubPlugins = pluginReg.subscribe((snap) => {
         setPlugins(snap.plugins);
       });
 
+      // Parse URL deep-link (?char=&action=focus|sleep|checkin)
+      const deepLink =
+        typeof window !== 'undefined' ? parseDeepLinkParams(window.location.search) : { hasDeepLink: false };
+
       const list = await charStore.listCharacters();
-      const activeId = (await charStore.getActiveCharacterId()) || list[0]?.id || DEFAULT_CHARACTER_ID;
-      const activeObj = list.find((c) => c.id === activeId) || list[0];
+      const savedActiveId = (await charStore.getActiveCharacterId()) || list[0]?.id || DEFAULT_CHARACTER_ID;
+      const activeObj = resolveDeepLinkCharacter(list, deepLink.charQuery, savedActiveId) || list[0];
+
+      if (deepLink.charQuery && activeObj && activeObj.id !== savedActiveId) {
+        await charStore.setActiveCharacterId(activeObj.id).catch(() => {});
+      }
 
       // Preload character photo thumbnails
       const photoEntries = await Promise.all(
@@ -417,6 +576,49 @@ export function App() {
       setReady(true);
       await loadCharacterWorkspace(activeObj);
 
+      // Execute one-shot deep-link action (?action=focus|sleep|checkin)
+      if (!cancelled && !deepLinkAppliedRef.current && deepLink.action) {
+        deepLinkAppliedRef.current = true;
+        if (deepLink.action === DEEP_LINK_ACTIONS.FOCUS) {
+          pluginReg.setEnabled(FOCUS_POMODORO_PLUGIN_ID, true);
+          const mins = deepLink.minutes === 50 ? 50 : deepLink.minutes || 25;
+          pomodoroCtrl.start({
+            minutes: mins,
+            taskLabel: deepLink.task || '',
+            autoTick: true
+          });
+          toast.success(`已为你开启 ${mins} 分钟专注番茄钟`, {
+            description: `${activeObj.name} 正在安静陪你专注`
+          });
+        } else if (deepLink.action === DEEP_LINK_ACTIONS.SLEEP) {
+          pluginReg.setEnabled(LATE_NIGHT_SLEEP_PLUGIN_ID, true);
+          const mins = deepLink.minutes || 30;
+          sleepCtrl.start({
+            durationMinutes: mins,
+            autoNightTheme: true,
+            enableRainFade: true,
+            autoDreamOnSleep: true,
+            previousNightTheme: nightTheme,
+            autoTick: true
+          });
+          avatarMgr.setPose('soft');
+          avatarMgr.setExpression('gentle');
+          setCurrentPose('soft');
+          setCurrentExpr('gentle');
+          toast.message(`已进入 ${mins} 分钟深夜伴眠`, {
+            description: '夜色画布与雨声渐弱已就绪，入睡后将自动整理记忆'
+          });
+        } else if (deepLink.action === DEEP_LINK_ACTIONS.CHECKIN) {
+          const greeting = buildCheckinGreeting(activeObj);
+          setCheckinCard(greeting);
+          avatarMgr.setPose('towel');
+          avatarMgr.setExpression('gentle');
+          setCurrentPose('towel');
+          setCurrentExpr('gentle');
+          setLiveSubtitle(greeting.message);
+        }
+      }
+
       return () => {
         unsubPlugins();
       };
@@ -431,6 +633,9 @@ export function App() {
       cancelled = true;
       cleanupFn?.();
       activeAbortRef.current?.abort?.();
+      screenSamplerRef.current?.dispose?.();
+      pomodoroRef.current?.dispose?.();
+      sleepRef.current?.dispose?.();
       lipSyncRef.current?.stopAll?.();
       ambientRef.current?.dispose?.();
       handsFreeRef.current?.stop?.();
@@ -596,17 +801,24 @@ export function App() {
 
     // Run plugin before-send hooks (isolated)
     let outgoingText = text || '帮我看看这张图。';
+    let beforeSendHints = [];
+    let volatileWatchFrame = null;
     if (pluginRegRef.current) {
       const hookOut = await pluginRegRef.current.runBeforeSendHooks({
         characterId: activeCharacter.id,
-        text: outgoingText
+        text: outgoingText,
+        hasExplicitVision: Boolean(visionToUse)
       });
-      if (typeof hookOut?.text === 'string' && hookOut.text.trim()) {
-        outgoingText = hookOut.text.trim();
+      const hookPayload = hookOut?.payload || {};
+      if (Array.isArray(hookPayload.contextHints) && hookPayload.contextHints.length > 0) {
+        beforeSendHints = hookPayload.contextHints;
+      }
+      if (!visionToUse && typeof hookPayload.watchFrameDataUrl === 'string' && hookPayload.watchFrameDataUrl.startsWith('data:image/')) {
+        volatileWatchFrame = hookPayload.watchFrameDataUrl;
       }
     }
 
-    // Append user turn to persistent per-character timeline
+    // Append user turn to persistent per-character timeline (NEVER persist volatile watch frames)
     const userMsg = {
       id: createId('usr'),
       role: 'user',
@@ -615,6 +827,7 @@ export function App() {
       ts: Date.now()
     };
     setAttachedVision(null);
+    setCheckinCard(null);
     setMessages((prev) => [...prev, userMsg]);
     await hermesRef.current.appendTurn(activeCharacter.id, {
       id: userMsg.id,
@@ -658,10 +871,16 @@ export function App() {
       pluginRegRef.current
         ? pluginRegRef.current.runContextHooks({
             character: activeCharacter,
+            characterId: activeCharacter.id,
             userText: outgoingText
           })
-        : Promise.resolve({ hints: [] })
+        : Promise.resolve({ segments: [] })
     ]);
+
+    const mergedPluginHints = [
+      ...(Array.isArray(pluginCtx?.segments) ? pluginCtx.segments : []),
+      ...beforeSendHints
+    ];
 
     const activity = resolveCharacterActivity(activeCharacter);
     const contextRecent = [...messages, userMsg]
@@ -677,12 +896,12 @@ export function App() {
         nightAmbience: nightTheme
       },
       recentMessages: contextRecent,
-      pendingImage: visionToUse?.dataUrl || null,
+      pendingImage: visionToUse?.dataUrl || volatileWatchFrame || null,
       hermesUserMd: memoryDocs.userMd,
       hermesMemoryMd: memoryDocs.memoryMd,
       episodicSummary,
       recalledSnippets: recalled,
-      pluginContextHints: pluginCtx?.hints || [],
+      pluginContextHints: mergedPluginHints,
       enableAnchor: true
     });
 
@@ -859,15 +1078,23 @@ export function App() {
     setPendingCandidates(nextCands);
   }, [activeCharacter]);
 
-  // Anthropic Dreaming sleep consolidation trigger & Undo
-  const handleRunDream = useCallback(async () => {
+  // Anthropic Dreaming sleep consolidation trigger (Online LLM -> Offline Heuristic fallback) & Undo
+  const handleRunDream = useCallback(async ({ source = 'manual' } = {}) => {
     if (!activeCharacter || !hermesRef.current || dreamRunning) return;
     setDreamRunning(true);
     try {
+      const llmCaller = createDreamLlmCaller({
+        apiKey,
+        model,
+        wsEnabled,
+        wsUrl
+      });
+
       const res = await runDreamConsolidation({
         characterId: activeCharacter.id,
         character: activeCharacter,
         memoryStore: hermesRef.current,
+        llmCaller,
         pluginRegistry: pluginRegRef.current
       });
 
@@ -893,8 +1120,16 @@ export function App() {
         ]);
       }
 
-      toast.success(`「${activeCharacter.name}」睡醒啦，记忆已整理完成`, {
-        description: res?.dreamNote || `新增 ${res?.added?.length || 0} 条 · 精简 ${res?.pruned?.length || 0} 条`,
+      const modeTitle = res?.usedLlm
+        ? `「${activeCharacter.name}」睡醒啦（在线模型巩固完成）`
+        : llmCaller && res?.fallbackReason
+          ? `「${activeCharacter.name}」睡醒啦（已自动降级为离线巩固）`
+          : source === 'late_night_sleep'
+            ? `伴眠结束，「${activeCharacter.name}」已自动整理今晚记忆`
+            : `「${activeCharacter.name}」睡醒啦，记忆已整理完成`;
+
+      toast.success(modeTitle, {
+        description: res?.dreamNote || `新增 ${res?.added?.length || 0} 条，精简 ${res?.pruned?.length || 0} 条`,
         action: res?.dreamId
           ? {
               label: '撤销',
@@ -907,7 +1142,11 @@ export function App() {
     } finally {
       setDreamRunning(false);
     }
-  }, [activeCharacter, dreamRunning]);
+  }, [activeCharacter, dreamRunning, apiKey, model, wsEnabled, wsUrl]);
+
+  useEffect(() => {
+    runDreamRef.current = handleRunDream;
+  }, [handleRunDream]);
 
   const handleUndoDream = useCallback(async (dreamId) => {
     if (!activeCharacter || !hermesRef.current) return;
@@ -1078,6 +1317,176 @@ export function App() {
     return `本轮上下文：${activeCharacter?.name || '角色'}人设 + 画像 ${userLen}字 + 记忆 ${memLen}字 + 最近 ${turnCount} 轮`;
   }, [activeCharacter?.name, memoryDocs, messages.length]);
 
+  const enabledPluginCount = useMemo(
+    () => plugins.filter((p) => p.enabled && p.status !== 'planned').length,
+    [plugins]
+  );
+
+  // Toggle plugin enabled/disabled state with localStorage persistence & clean runtime teardown
+  const handleTogglePlugin = useCallback((pluginId, nextEnabled) => {
+    pluginRegRef.current?.setEnabled(pluginId, nextEnabled);
+    const saved = loadSavedPluginEnabledMap();
+    saved[pluginId] = Boolean(nextEnabled);
+    savePluginEnabledMap(saved);
+
+    if (!nextEnabled) {
+      if (pluginId === WATCH_TOGETHER_PLUGIN_ID) {
+        screenSamplerRef.current?.stopSharing?.();
+      } else if (pluginId === FOCUS_POMODORO_PLUGIN_ID) {
+        pomodoroRef.current?.cancel?.();
+      } else if (pluginId === LATE_NIGHT_SLEEP_PLUGIN_ID) {
+        sleepRef.current?.stop?.({ restoreTheme: false });
+      }
+    }
+  }, []);
+
+  // Direct-entry daily check-in quick reply handler
+  const handleSelectCheckinReply = useCallback(async (replyText) => {
+    setCheckinCard(null);
+    if (!replyText) return;
+    if ((wsEnabled && wsUrl) || apiKey) {
+      await handleSendMessage(replyText);
+      return;
+    }
+    if (!activeCharacter || !hermesRef.current) return;
+    const userTurn = {
+      id: createId('usr'),
+      role: 'user',
+      content: replyText,
+      ts: Date.now()
+    };
+    const localReply = {
+      id: createId('ast'),
+      role: 'assistant',
+      content: `收到你的今日打卡啦。「${replyText}」，我记在心里了，有空慢慢聊，${activeCharacter.name}随时都在。`,
+      ts: Date.now() + 10
+    };
+    setMessages((prev) => [...prev, userTurn, localReply]);
+    setLiveSubtitle(localReply.content);
+    await hermesRef.current.appendTurn(activeCharacter.id, userTurn);
+    await hermesRef.current.appendTurn(activeCharacter.id, localReply);
+  }, [wsEnabled, wsUrl, apiKey, handleSendMessage, activeCharacter]);
+
+  // Unified context passed to all 4 dynamic plugin UI slots
+  const pluginSlotContext = useMemo(
+    () => ({
+      watchTogetherState,
+      pomodoroState,
+      sleepState,
+      onOpenPluginTab: (tabId) => {
+        setPluginDrawerTab(tabId || 'overview');
+        setPluginDrawerOpen(true);
+      },
+      // Watch-Together actions
+      onStartWatchTogether: async () => {
+        const res = await screenSamplerRef.current?.startSharing?.();
+        if (res?.ok) {
+          toast.success('陪我看已开启（像素差分节流抽帧）', {
+            description: '画面仅存于临时内存，可随时一键暂停或停止共享'
+          });
+        }
+      },
+      onPauseWatchTogether: () => {
+        watchTogetherRef.current?.pause?.();
+        toast.info('陪我看已隐私暂停，临时画面缓存已清空');
+      },
+      onResumeWatchTogether: () => {
+        watchTogetherRef.current?.resume?.();
+        toast.success('已恢复陪我看像素差分采样');
+      },
+      onStopWatchTogether: () => {
+        screenSamplerRef.current?.stopSharing?.();
+        toast.info('已停止屏幕共享并立即清空临时画面缓存');
+      },
+      onConfigureWatchTogether: (cfg) => {
+        watchTogetherRef.current?.configure?.(cfg);
+      },
+      // Focus Pomodoro actions
+      onSetPomodoroTask: (label) => {
+        pomodoroRef.current?.setTaskLabel?.(label);
+      },
+      onStartPomodoro: ({ minutes = 25, taskLabel = '' } = {}) => {
+        pomodoroRef.current?.start?.({ minutes, taskLabel, autoTick: true });
+        avatarMgrRef.current?.setPose?.('idle');
+        avatarMgrRef.current?.setExpression?.('listen');
+        setCurrentPose('idle');
+        setCurrentExpr('listen');
+        toast.success(`专注番茄钟已开启（${minutes} 分钟）`);
+      },
+      onPausePomodoro: () => {
+        pomodoroRef.current?.pause?.();
+      },
+      onResumePomodoro: () => {
+        pomodoroRef.current?.resume?.({ autoTick: true });
+      },
+      onFinishPomodoroEarly: () => {
+        pomodoroRef.current?.finishEarly?.();
+      },
+      onCancelPomodoro: () => {
+        pomodoroRef.current?.cancel?.();
+      },
+      onSubmitPomodoroReview: async ({ outcome = 'completed', note = '' } = {}) => {
+        const res = pomodoroRef.current?.submitReview?.({ outcome, note });
+        if (!res) return;
+        toast.success('专注验收已记录，将在下次睡眠梦境中自动巩固', {
+          description: res.record.reviewNote || `${res.record.minutes} 分钟专注（${res.record.taskLabel}）`
+        });
+        if ((wsEnabled && wsUrl) || apiKey) {
+          await handleSendMessage(res.reviewMessage);
+        } else if (activeCharacter && hermesRef.current) {
+          const summaryMsg = {
+            id: createId('pomo_note'),
+            role: 'assistant',
+            content: `辛苦啦！刚才这轮 ${res.record.minutes} 分钟专注（${res.record.taskLabel}）已经记下小成就了，先站起来喝口温水歇两分钟吧。`,
+            ts: Date.now()
+          };
+          setMessages((prev) => [...prev, summaryMsg]);
+          setLiveSubtitle(summaryMsg.content);
+          await hermesRef.current.appendTurn(activeCharacter.id, summaryMsg);
+        }
+      },
+      // Late-Night Sleep actions
+      onConfigureSleep: (cfg) => {
+        sleepRef.current?.configure?.(cfg);
+      },
+      onStartSleep: ({ durationMinutes = 30 } = {}) => {
+        sleepRef.current?.start?.({
+          durationMinutes,
+          previousNightTheme: nightTheme,
+          autoTick: true
+        });
+        avatarMgrRef.current?.setPose?.('soft');
+        avatarMgrRef.current?.setExpression?.('gentle');
+        setCurrentPose('soft');
+        setCurrentExpr('gentle');
+        toast.message(`深夜伴眠已开启（${durationMinutes} 分钟）`, {
+          description: '暖灯夜色画布与雨声定时渐弱已启动，入睡后将自动整理记忆'
+        });
+      },
+      onSleepNow: () => {
+        sleepRef.current?.triggerSleepNow?.();
+      },
+      onStopSleep: () => {
+        sleepRef.current?.stop?.({ restoreTheme: false });
+      },
+      onTriggerDream: () => {
+        handleRunDream({ source: 'plugin_action' });
+      }
+    }),
+    [
+      watchTogetherState,
+      pomodoroState,
+      sleepState,
+      wsEnabled,
+      wsUrl,
+      apiKey,
+      handleSendMessage,
+      activeCharacter,
+      nightTheme,
+      handleRunDream
+    ]
+  );
+
   if (isPetMode) {
     return (
       <>
@@ -1105,7 +1514,7 @@ export function App() {
 
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)]">
-      <Toaster position="top-center" />
+      <Toaster position="top-center" theme={nightTheme ? 'dark' : 'light'} />
 
       {/* Minimal Top Bar */}
       <header className="shrink-0 h-14 px-4 sm:px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-3 z-20">
@@ -1199,15 +1608,32 @@ export function App() {
           onToggleRain={() => {
             const next = !rainEnabled;
             setRainEnabled(next);
+            if (next) {
+              ambientRef.current?.setVolume?.(sleepState?.phase === 'active' ? sleepState.rainVolume : 1);
+            }
             ambientRef.current?.setEnabled?.(next);
           }}
           onToggleHandsFreeCall={handleToggleHandsFreeCall}
           onStopPlayback={stopCurrentTurn}
           onOpenCharacterStudio={() => setCharDrawerOpen(true)}
-          onTriggerDream={handleRunDream}
+          onTriggerDream={() => handleRunDream({ source: 'stage_button' })}
           onQuickUploadPhoto={handleQuickStagePhoto}
           onQuickUploadVrm={handleQuickStageVrm}
           onResetVrmCamera={() => avatarMgrRef.current?.resetCamera?.()}
+          stageToolbarSlot={
+            <PluginSlotRenderer
+              slot={PLUGIN_SLOTS.STAGE_TOOLBAR}
+              plugins={plugins}
+              context={pluginSlotContext}
+            />
+          }
+          stageOverlaySlot={
+            <PluginSlotRenderer
+              slot={PLUGIN_SLOTS.STAGE_OVERLAY}
+              plugins={plugins}
+              context={pluginSlotContext}
+            />
+          }
         />
 
         <TimelineChat
@@ -1222,6 +1648,17 @@ export function App() {
           isRecordingVoice={isRecordingVoice}
           voiceInterimText={voiceInterimText}
           pluginCount={plugins.length}
+          enabledPluginCount={enabledPluginCount}
+          checkinCard={checkinCard}
+          onSelectCheckinReply={handleSelectCheckinReply}
+          onDismissCheckinCard={() => setCheckinCard(null)}
+          composerDockSlot={
+            <PluginSlotRenderer
+              slot={PLUGIN_SLOTS.COMPOSER_DOCK}
+              plugins={plugins}
+              context={pluginSlotContext}
+            />
+          }
           onSendMessage={handleSendMessage}
           onStopStreaming={stopCurrentTurn}
           onConfirmCandidate={handleConfirmCandidate}
@@ -1235,7 +1672,10 @@ export function App() {
           onCaptureVisionScreen={handleCaptureScreen}
           onClearVision={() => setAttachedVision(null)}
           onToggleVoiceRecord={handleToggleVoiceRecord}
-          onOpenPluginDock={() => setPluginDrawerOpen(true)}
+          onOpenPluginDock={() => {
+            setPluginDrawerTab('overview');
+            setPluginDrawerOpen(true);
+          }}
         />
       </div>
 
@@ -1280,7 +1720,7 @@ export function App() {
           setTombstones(nextTombs);
           setPendingCandidates(nextCands);
         }}
-        onRunDream={handleRunDream}
+        onRunDream={() => handleRunDream({ source: 'memory_drawer' })}
         onUndoDream={handleUndoDream}
         onSearchSessions={async (query) => {
           if (!activeCharacter) return [];
@@ -1300,10 +1740,10 @@ export function App() {
       <PluginDockDrawer
         open={pluginDrawerOpen}
         onOpenChange={setPluginDrawerOpen}
+        initialTab={pluginDrawerTab}
         plugins={plugins}
-        onTogglePlugin={(id, enabled) => {
-          pluginRegRef.current?.setEnabled(id, enabled);
-        }}
+        pluginSlotContext={pluginSlotContext}
+        onTogglePlugin={handleTogglePlugin}
       />
 
       <SettingsModal

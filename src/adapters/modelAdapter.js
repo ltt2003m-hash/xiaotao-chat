@@ -427,9 +427,13 @@ export function buildBoundedContext({
     systemSections.push(anchorResult.line);
   }
 
-  const pendingImageUrl = (pendingImage && typeof pendingImage === 'object' && isValidImageDataUrl(pendingImage.dataUrl))
-    ? pendingImage.dataUrl.trim()
-    : null;
+  const rawPendingUrl =
+    typeof pendingImage === 'string'
+      ? pendingImage
+      : pendingImage && typeof pendingImage === 'object'
+        ? pendingImage.dataUrl
+        : null;
+  const pendingImageUrl = isValidImageDataUrl(rawPendingUrl) ? rawPendingUrl.trim() : null;
   const hasImage = Boolean(pendingImageUrl);
 
   if (hasImage) {

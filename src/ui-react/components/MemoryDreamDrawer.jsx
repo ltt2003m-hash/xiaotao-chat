@@ -18,7 +18,7 @@ import {
   MEMORY_MD_CHAR_LIMIT
 } from '../../core/hermesMemory.js';
 import {
-  buildSceneCardUrl,
+  buildCharacterActionCardUrl,
   isWebNfcSupported,
   renderQrSvg,
   writeSceneToNfcTag
@@ -74,6 +74,7 @@ export function MemoryDreamDrawer({
   const [archivePass, setArchivePass] = useState('');
   const [archivePassConfirm, setArchivePassConfirm] = useState('');
   const [archiveBusy, setArchiveBusy] = useState(false);
+  const [nfcAction, setNfcAction] = useState('checkin');
   const importArchiveRef = useRef(null);
 
   useEffect(() => {
@@ -177,7 +178,10 @@ export function MemoryDreamDrawer({
     }
   };
 
-  const nfcCard = buildSceneCardUrl('rainy-home', 'nfc_card');
+  const nfcCard = buildCharacterActionCardUrl({
+    charId: character?.id || 'char_xiaotao',
+    action: nfcAction
+  });
   const qrSvg = renderQrSvg(nfcCard.url, { size: 132, fg: '#181A1E', bg: '#FFFFFF' });
 
   const userPct = Math.min(100, Math.round((userMdDraft.length / USER_MD_CHAR_LIMIT) * 100));
@@ -369,9 +373,21 @@ export function MemoryDreamDrawer({
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="tabular-nums text-[12px] text-[var(--text-muted)]">
-                      {formatTime(log.createdAt)}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="tabular-nums text-[12px] text-[var(--text-muted)]">
+                        {formatTime(log.createdAt)}
+                      </span>
+                      <span
+                        className={cn(
+                          'rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-medium',
+                          log.usedLlm
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
+                            : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                        )}
+                      >
+                        {log.usedLlm ? '在线模型巩固' : '离线启发式'}
+                      </span>
+                    </div>
                     {log.undone ? (
                       <span className="rounded-[6px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                         已撤销回滚
@@ -525,13 +541,34 @@ export function MemoryDreamDrawer({
                 dangerouslySetInnerHTML={{ __html: qrSvg }}
               />
             )}
-            <div className="min-w-0 space-y-2">
+            <div className="min-w-0 flex-1 space-y-2">
               <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-[var(--text-ink)]">
                 <QrCode className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
                 实体桌面 NFC / 扫码直达
               </div>
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { id: 'checkin', label: '每日打卡' },
+                  { id: 'focus', label: '专注番茄' },
+                  { id: 'sleep', label: '深夜伴眠' }
+                ].map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => setNfcAction(act.id)}
+                    className={cn(
+                      'tx-surface h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer',
+                      nfcAction === act.id
+                        ? 'bg-[var(--accent-main)] text-white'
+                        : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                    )}
+                  >
+                    {act.label}
+                  </button>
+                ))}
+              </div>
               <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                手机一碰 NTAG213 贴纸或扫码即可唤醒伴侣。当前链接 {nfcCard.ndefBytes}/{nfcCard.maxBytes} 字节。
+                手机一碰 NTAG213 贴纸或扫码即可直达（<span className="tabular-nums">{nfcCard.ndefBytes}/{nfcCard.maxBytes}</span> 字节）。
               </p>
               {isWebNfcSupported() && (
                 <button

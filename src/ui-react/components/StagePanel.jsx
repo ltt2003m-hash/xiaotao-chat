@@ -66,7 +66,9 @@ export function StagePanel({
   onTriggerDream,
   onQuickUploadPhoto,
   onQuickUploadVrm,
-  onResetVrmCamera
+  onResetVrmCamera,
+  stageToolbarSlot = null,
+  stageOverlaySlot = null
 }) {
   const [mobileExpanded, setMobileExpanded] = useState(true);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -324,6 +326,16 @@ export function StagePanel({
               {avatarStatus.message}
             </div>
           )}
+
+          {/* Dynamic Plugin Slot: stage_overlay */}
+          {(mobileExpanded || isFullscreenCall) && stageOverlaySlot && (
+            <div
+              data-slot-host="stage_overlay"
+              className="pointer-events-none absolute top-14 left-3 right-3 z-20 flex flex-col gap-2 max-w-[380px]"
+            >
+              {stageOverlaySlot}
+            </div>
+          )}
         </div>
 
         {/* Bottom overlay: Fullscreen Call controls OR Everyday Living Room status bar */}
@@ -395,38 +407,46 @@ export function StagePanel({
               </div>
 
               {/* Character living-room status + calm stage utility controls */}
-              <div className="flex items-end justify-between gap-2.5 rounded-[16px] bg-black/42 backdrop-blur-md px-3.5 py-2.5 text-white">
+              <div className="flex items-center justify-between gap-2 rounded-[16px] bg-black/42 backdrop-blur-md px-3 py-2 text-white">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-[11.5px] text-white/80">
-                    <span className="font-medium text-white">{activity.periodLabel}</span>
-                    <span>·</span>
-                    <span>{POSE_CAPTION[currentPose] || '守候'}</span>
+                  <div className="flex items-center gap-1 whitespace-nowrap truncate text-[11.5px] text-white/80">
+                    <span className="font-medium text-white shrink-0">{activity.periodLabel}</span>
+                    <span className="shrink-0">/</span>
+                    <span className="truncate">{POSE_CAPTION[currentPose] || '守候'}</span>
                     {currentExpr && currentExpr !== 'neutral' && (
-                      <>
-                        <span>·</span>
-                        <span>{EXPR_CAPTION[currentExpr] || currentExpr}</span>
-                      </>
+                      <span className="hidden sm:inline truncate">
+                        {' / '}{EXPR_CAPTION[currentExpr] || currentExpr}
+                      </span>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate text-[12.5px] text-white/92">
+                  <p className="mt-0.5 truncate text-[12px] sm:text-[12.5px] text-white/92">
                     {activity.activity}
                   </p>
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
+                  {/* Dynamic Plugin Slot: stage_toolbar */}
+                  {stageToolbarSlot && (
+                    <div
+                      data-slot-host="stage_toolbar"
+                      className="flex items-center gap-1 pr-1 mr-0.5 border-r border-white/15"
+                    >
+                      {stageToolbarSlot}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={onTriggerDream}
                     disabled={dreamRunning}
-                    title="让 TA 睡一觉 · 运行 Dreaming 睡眠记忆巩固"
+                    title="让 TA 睡一觉，运行 Dreaming 睡眠记忆巩固"
                     aria-label="睡眠记忆巩固"
-                    className="tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
+                    className="tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
                   >
-                    {dreamRunning ? (
-                      <Sparkles className="h-3.5 w-3.5 animate-pulse" strokeWidth={1.8} />
-                    ) : (
-                      <MoonStar className="h-3.5 w-3.5" strokeWidth={1.8} />
-                    )}
+                    <Sparkles
+                      className={cn('h-3.5 w-3.5', dreamRunning && 'animate-pulse')}
+                      strokeWidth={1.8}
+                    />
                   </button>
 
                   <button
@@ -435,7 +455,7 @@ export function StagePanel({
                     title={isCallActive ? '关闭免提语音通话' : '开启免提语音通话'}
                     aria-label="免提语音通话"
                     className={cn(
-                      'tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] cursor-pointer',
+                      'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
                       isCallActive
                         ? 'bg-[var(--danger-main)] text-white'
                         : 'bg-white/14 text-white hover:bg-white/24'
@@ -454,7 +474,7 @@ export function StagePanel({
                     title={rainEnabled ? '关闭窗外雨声' : '开启窗外雨声氛围'}
                     aria-label="切换窗外雨声"
                     className={cn(
-                      'tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] cursor-pointer',
+                      'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
                       rainEnabled
                         ? 'bg-[var(--accent-main)] text-white'
                         : 'bg-white/14 text-white hover:bg-white/24'
@@ -468,7 +488,7 @@ export function StagePanel({
                     onClick={onToggleNightTheme}
                     title={nightTheme ? '切回日间居室画布' : '切换深色伴眠画布'}
                     aria-label="切换日夜画布"
-                    className="tx-surface inline-flex h-8 w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
+                    className="tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
                   >
                     {nightTheme ? (
                       <Sun className="h-3.5 w-3.5" strokeWidth={1.8} />

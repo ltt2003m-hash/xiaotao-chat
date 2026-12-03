@@ -39,6 +39,11 @@ export function TimelineChat({
   isRecordingVoice = false,
   voiceInterimText = '',
   pluginCount = 0,
+  enabledPluginCount = 0,
+  composerDockSlot = null,
+  checkinCard = null,
+  onSelectCheckinReply,
+  onDismissCheckinCard,
   onSendMessage,
   onStopStreaming,
   onConfirmCandidate,
@@ -138,6 +143,52 @@ export function TimelineChat({
                 >
                   <X className="h-4 w-4" strokeWidth={1.7} />
                 </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Direct-entry Daily Check-in Card (?action=checkin) */}
+          <AnimatePresence>
+            {checkinCard && (
+              <motion.div
+                data-deep-link-card="checkin"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+                className="rounded-[16px] border border-[var(--safety-border)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--accent-main)]">
+                    <Sparkles className="h-4 w-4 shrink-0" strokeWidth={1.8} />
+                    <span>{checkinCard.title || '每日打卡'}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onDismissCheckinCard}
+                    aria-label="收起打卡卡片"
+                    className="text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer"
+                  >
+                    <X className="h-4 w-4" strokeWidth={1.7} />
+                  </button>
+                </div>
+                <p className="text-[13.5px] leading-relaxed text-[var(--text-ink)]">
+                  {checkinCard.message}
+                </p>
+                {Array.isArray(checkinCard.quickReplies) && checkinCard.quickReplies.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {checkinCard.quickReplies.map((reply) => (
+                      <button
+                        key={reply}
+                        type="button"
+                        onClick={() => onSelectCheckinReply?.(reply)}
+                        className="tx-surface h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-main)] hover:border-[var(--safety-border)] cursor-pointer"
+                      >
+                        {reply}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -379,7 +430,7 @@ export function TimelineChat({
             onSubmit={handleSubmit}
             className="flex items-end gap-1.5 rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-float)]"
           >
-            {/* Left dock tools: Vision + Plugin Dock */}
+            {/* Left dock tools: Vision + Dynamic composer_dock Slot + Plugin Dock */}
             <div className="flex items-center gap-1 pb-0.5 shrink-0">
               <button
                 type="button"
@@ -396,14 +447,26 @@ export function TimelineChat({
                 <ImageIcon className="h-4 w-4" strokeWidth={1.75} />
               </button>
 
+              {composerDockSlot && (
+                <div data-slot-host="composer_dock" className="flex items-center gap-1">
+                  {composerDockSlot}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={onOpenPluginDock}
                 aria-label="打开玩法与插件扩展坞"
-                title={`玩法与插件扩展坞（${pluginCount} 个插槽契约）`}
-                className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+                title={`玩法与插件扩展坞（已启用 ${enabledPluginCount} / 共 ${pluginCount} 项）`}
+                className="tx-surface relative inline-flex h-9 w-9 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
               >
                 <Blocks className="h-4 w-4" strokeWidth={1.75} />
+                {enabledPluginCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent-main)]"
+                  />
+                )}
               </button>
             </div>
 

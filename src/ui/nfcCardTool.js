@@ -115,6 +115,41 @@ export function buildSceneCardUrl(sceneId = SCENE_ID, source = 'nfc_card', baseH
   };
 }
 
+export function buildCharacterActionCardUrl({
+  charId = 'char_xiaotao',
+  action = 'checkin',
+  minutes = null,
+  baseHref = ''
+} = {}) {
+  const cleanChar = typeof charId === 'string' && charId.trim() ? charId.trim() : 'char_xiaotao';
+  const cleanAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+  const validAction = ['focus', 'sleep', 'checkin'].includes(cleanAction) ? cleanAction : '';
+
+  const base = resolveCardBaseUrl(baseHref);
+  const u = new URL(base);
+  u.search = '';
+  u.hash = '';
+  u.searchParams.set('char', cleanChar);
+  if (validAction) {
+    u.searchParams.set('action', validAction);
+  }
+  if (Number.isFinite(Number(minutes)) && Number(minutes) > 0) {
+    u.searchParams.set('minutes', String(Math.round(Number(minutes))));
+  }
+
+  const url = u.toString();
+  const ndefBytes = measureNdefUriBytes(url);
+
+  return {
+    charId: cleanChar,
+    action: validAction || null,
+    url,
+    ndefBytes,
+    maxBytes: NTAG213_MAX_BYTES,
+    fitsNtag213: ndefBytes <= NTAG213_MAX_BYTES
+  };
+}
+
 export function isWebNfcSupported() {
   return typeof window !== 'undefined' && 'NDEFReader' in window;
 }

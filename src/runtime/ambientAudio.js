@@ -40,14 +40,22 @@ function createPinkNoiseBuffer(ctx, durationSec = 4) {
 }
 
 export function createAmbientAudio() {
+  const BASE_RAIN_GAIN = 0.16;
   let ctx = null;
   let enabled = false;
+  let volumeScale = 1;
   let rainSource = null;
   let rainGain = null;
   let rainFilterLow = null;
   let rainFilterHigh = null;
   let dropletTimer = null;
   let pausedByVisibility = false;
+
+  function clampVolume(level) {
+    const num = Number(level);
+    if (!Number.isFinite(num)) return 1;
+    return Math.max(0, Math.min(1, num));
+  }
 
   function ensureContext() {
     if (ctx) return ctx;
@@ -67,6 +75,10 @@ export function createAmbientAudio() {
     dropletTimer = setTimeout(() => {
       dropletTimer = null;
       if (!enabled || !ctx || ctx.state !== 'running') return;
+      if (volumeScale <= 0.02) {
+        scheduleRainDroplet();
+        return;
+      }
       try {
         const now = ctx.currentTime;
         const osc = ctx.createOscillator();
@@ -76,8 +88,9 @@ export function createAmbientAudio() {
         osc.frequency.setValueAtTime(baseFreq, now);
         osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.62, now + 0.055);
 
+        const peak = Math.max(0.0002, (0.012 + Math.random() * 0.01) * volumeScale);
         gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(0.012 + Math.random() * 0.01, now + 0.008);
+        gain.gain.linearRampToValueAtTime(peak, now + 0.008);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
 
         osc.connect(gain);
@@ -114,7 +127,7 @@ export function createAmbientAudio() {
         src.stop(now + 0.01);
       } else {
         gain.gain.cancelScheduledValues(now);
-        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || 0.14), now);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value || BASE_RAIN_GAIN * volumeScale), now);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
         src.stop(now + 0.38);
       }
@@ -147,8 +160,9 @@ export function createAmbientAudio() {
 
       const gain = ctx.createGain();
       const now = ctx.currentTime;
+      const targetGain = Math.max(0.0001, BASE_RAIN_GAIN * volumeScale);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.16, now + 0.5);
+      gain.gain.linearRampToValueAtTime(targetGain, now + 0.5);
 
       src.connect(highPass);
       highPass.connect(lowPass);
@@ -167,6 +181,23 @@ export function createAmbientAudio() {
       stopRainNodes({ immediate: true });
       return false;
     }
+  }
+
+  function setVolume(level, { rampSec = 0.25 } = {}) {
+    volumeScale = clampVolume(level);
+    if (rainGain && ctx && ctx.state === 'running') {
+      try {
+        const now = ctx.currentTime;
+        const safeRamp = Math.max(0.02, Math.min(10, Number(rampSec) || 0.25));
+        const targetGain = Math.max(0.0001, BASE_RAIN_GAIN * volumeScale);
+        rainGain.gain.cancelScheduledValues(now);
+        rainGain.gain.setValueAtTime(Math.max(0.0001, rainGain.gain.value || targetGain), now);
+        rainGain.gain.linearRampToValueAtTime(targetGain, now + safeRamp);
+      } catch {
+        // Ignore transient audio param errors
+      }
+    }
+    return volumeScale;
   }
 
   async function setEnabled(nextEnabled) {
@@ -293,6 +324,8 @@ export function createAmbientAudio() {
   return {
     isEnabled: () => enabled,
     isSupported: () => Boolean(getAudioContextCtor()),
+    getVolume: () => volumeScale,
+    setVolume,
     setEnabled,
     playCue,
     dispose

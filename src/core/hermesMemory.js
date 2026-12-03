@@ -978,11 +978,19 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
     return existing || createEmptyTimeline(cid);
   }
 
-  async function appendTurn(characterId, { userMsg = null, assistantMsg = null, ts = Date.now() } = {}) {
+  async function appendTurn(characterId, payload = {}) {
     await ensureInit();
     const cid = requireCharacterId(characterId);
     const current = (await engine.getTimeline(cid)) || createEmptyTimeline(cid);
-    const baseTs = typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+    const isSingleMsg =
+      payload &&
+      typeof payload === 'object' &&
+      (payload.role === 'user' || payload.role === 'assistant') &&
+      payload.userMsg === undefined &&
+      payload.assistantMsg === undefined;
+    const userMsg = isSingleMsg ? (payload.role === 'user' ? payload : null) : (payload?.userMsg ?? null);
+    const assistantMsg = isSingleMsg ? (payload.role === 'assistant' ? payload : null) : (payload?.assistantMsg ?? null);
+    const baseTs = typeof payload?.ts === 'number' && Number.isFinite(payload.ts) ? payload.ts : Date.now();
     const turnIndex = Math.floor(current.messages.length / 2) + 1;
 
     const uMsg = normalizeMessageInput(userMsg, 'user', baseTs);
@@ -1327,6 +1335,8 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       added: Array.isArray(log.added) ? log.added.map((x) => sanitizeMemoryText(String(x))).filter(Boolean) : [],
       updated: Array.isArray(log.updated) ? log.updated.map((x) => sanitizeMemoryText(String(x))).filter(Boolean) : [],
       pruned: Array.isArray(log.pruned) ? log.pruned.map((x) => sanitizeMemoryText(String(x))).filter(Boolean) : [],
+      usedLlm: Boolean(log.usedLlm),
+      fallbackReason: typeof log.fallbackReason === 'string' && log.fallbackReason.trim() ? sanitizeMemoryText(log.fallbackReason.trim()) : null,
       undone: Boolean(log.undone),
       undoneAt: log.undoneAt ?? null
     };

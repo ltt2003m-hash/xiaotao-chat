@@ -381,11 +381,31 @@ function runDeterministicHeuristicDream({
   prevEpisodicSummary,
   recentTurns,
   tombstones,
+  pluginHints = [],
   now
 }) {
   const facts = extractDreamFactsFromTurns(recentTurns, now);
   const userFacts = facts.filter((f) => f.target === 'user');
   const memoryFacts = facts.filter((f) => f.target === 'memory');
+
+  if (Array.isArray(pluginHints) && pluginHints.length > 0) {
+    const seenNorms = new Set(memoryFacts.map((f) => normalizeFactForComparison(f.text)));
+    for (const item of pluginHints) {
+      const rawText = typeof item === 'string' ? item : item?.text || '';
+      const clean = sanitizeMemoryText(rawText).trim();
+      if (!clean) continue;
+      const norm = normalizeFactForComparison(clean);
+      if (!norm || seenNorms.has(norm)) continue;
+      seenNorms.add(norm);
+      memoryFacts.push({
+        target: 'memory',
+        text: clean,
+        category: 'plugin_ritual',
+        validUntil: null,
+        ts: now
+      });
+    }
+  }
 
   const userMerge = mergeSectionLines(prevUserMd, userFacts, { now, tombstones });
   const memoryMerge = mergeSectionLines(prevMemoryMd, memoryFacts, { now, tombstones });
@@ -550,6 +570,7 @@ export async function runDreamConsolidation({
   // Step 2 & 3: Prune, Resolve & Consolidate (LLM path -> deterministic offline fallback)
   let rawDraft = null;
   let usedLlm = false;
+  let fallbackReason = null;
 
   if (typeof llmCaller === 'function') {
     const prompt = buildDreamConsolidationPrompt({
@@ -567,16 +588,20 @@ export async function runDreamConsolidation({
         prevUserMd,
         prevMemoryMd,
         recentTurns,
-        tombstones
+        tombstones,
+        pluginHints
       });
       const parsed = parseLlmDreamOutput(llmResponse);
       if (parsed) {
         rawDraft = parsed;
         usedLlm = true;
+      } else {
+        fallbackReason = 'invalid_llm_json';
       }
-    } catch {
+    } catch (err) {
       // Gracefully fall back to deterministic local consolidator below
       usedLlm = false;
+      fallbackReason = err instanceof Error ? err.message : String(err || 'llm_error');
     }
   }
 
@@ -588,6 +613,7 @@ export async function runDreamConsolidation({
       prevEpisodicSummary,
       recentTurns,
       tombstones,
+      pluginHints,
       now
     });
   }
@@ -667,6 +693,8 @@ export async function runDreamConsolidation({
     added,
     updated,
     pruned,
+    usedLlm,
+    fallbackReason,
     undone: false
   });
 
@@ -680,6 +708,131 @@ export async function runDreamConsolidation({
     userMd: savedDocs.userMd,
     memoryMd: savedDocs.memoryMd,
     episodicSummary: nextEpisodicSummary,
-    usedLlm
+    usedLlm,
+    fallbackReason
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Optional Online LLM Consolidation Caller (DeepSeek / OpenAI-Compat Backend)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_DREAM_API_URL = 'https://api.deepseek.com/chat/completions';
+const DREAM_NO_REASONING_MODELS = new Set(['deepseek-flash', 'deepseek-v4-pro']);
+
+export function deriveOpenAiCompatUrlFromWs(wsUrl) {
+  const raw = typeof wsUrl === 'string' ? wsUrl.trim() : '';
+  if (!raw) return '';
+  try {
+    const httpLike = raw.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+    const u = new URL(httpLike);
+    u.pathname = '/v1/chat/completions';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Create an online LLM caller compatible with `runDreamConsolidation({ llmCaller })`.
+ * Returns `null` if neither an API key nor a local OpenAI-compat backend URL is configured,
+ * allowing callers to cleanly skip online requests.
+ * On HTTP/network/timeout errors, throws so `runDreamConsolidation` automatically falls back
+ * to the deterministic offline heuristic consolidator.
+ */
+export function createDreamLlmCaller({
+  apiKey = '',
+  model = 'deepseek-flash',
+  apiUrl = DEFAULT_DREAM_API_URL,
+  wsEnabled = false,
+  wsUrl = '',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 25000
+} = {}) {
+  const normalizedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  const compatUrl = wsEnabled ? deriveOpenAiCompatUrlFromWs(wsUrl) : '';
+  const useCompatBackend = Boolean(wsEnabled && compatUrl);
+  const endpoint = useCompatBackend ? compatUrl : (typeof apiUrl === 'string' && apiUrl.trim() ? apiUrl.trim() : DEFAULT_DREAM_API_URL);
+
+  if (!useCompatBackend && !normalizedKey) {
+    return null;
+  }
+  if (typeof fetchImpl !== 'function') {
+    return null;
+  }
+
+  const resolvedModel = typeof model === 'string' && model.trim() ? model.trim() : 'deepseek-flash';
+  const safeTimeoutMs = Math.max(1000, Math.min(120000, Number(timeoutMs) || 25000));
+
+  async function postCompletion(messages, { useJsonFormat = true } = {}) {
+    const payload = {
+      model: resolvedModel,
+      messages,
+      stream: false,
+      temperature: 0.3
+    };
+    if (DREAM_NO_REASONING_MODELS.has(resolvedModel)) {
+      payload.reasoning_effort = 'none';
+    }
+    if (useJsonFormat) {
+      payload.response_format = { type: 'json_object' };
+    }
+
+    const headers = {
+      'Content-Type': 'application/json'
+    };
+    if (normalizedKey) {
+      headers.Authorization = `Bearer ${normalizedKey}`;
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), safeTimeoutMs) : null;
+
+    try {
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller?.signal
+      });
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errJson = await res.json();
+          detail = errJson?.error?.message || errJson?.message || '';
+        } catch {
+          detail = await res.text().catch(() => '');
+        }
+        const err = new Error(`Dream LLM HTTP ${res.status}${detail ? `: ${detail.slice(0, 120)}` : ''}`);
+        err.status = res.status;
+        throw err;
+      }
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) {
+        throw new Error('Dream LLM returned empty content');
+      }
+      return content;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  return async function callDreamLlm({ prompt } = {}) {
+    const messages = Array.isArray(prompt?.messages) ? prompt.messages : [];
+    if (messages.length === 0) {
+      throw new Error('Dream LLM prompt messages empty');
+    }
+    try {
+      return await postCompletion(messages, { useJsonFormat: true });
+    } catch (err) {
+      // Retry once without response_format if the provider rejects json_object with HTTP 400
+      if (err && err.status === 400) {
+        return postCompletion(messages, { useJsonFormat: false });
+      }
+      throw err;
+    }
   };
 }
