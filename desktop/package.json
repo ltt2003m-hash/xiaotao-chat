@@ -1,0 +1,15 @@
+{
+  "name": "xiaotao-desktop-pet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "小涛 3D 透明桌面桌宠轻量 Electron 外壳（支持透明置顶、鼠标穿透、托盘菜单与工作台一键切换）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:pet": "electron . --pet",
+    "start:local": "electron . --pet --local"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
+  }
+}

@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 class EVENT_TYPES:
@@ -94,7 +94,31 @@ class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     role: Literal["system", "user", "assistant"]
-    content: str = Field(min_length=1)
+    content: str | list[dict[str, Any]]
+
+    @field_validator("content")
+    @classmethod
+    def validate_non_empty_content(
+        cls, value: str | list[dict[str, Any]]
+    ) -> str | list[dict[str, Any]]:
+        if isinstance(value, str):
+            if len(value) < 1:
+                raise ValueError("content 字符串不能为空")
+            return value
+        if isinstance(value, list):
+            if len(value) < 1:
+                raise ValueError("content 多模态内容列表不能为空")
+            for idx, part in enumerate(value):
+                if not isinstance(part, dict) or not part:
+                    raise ValueError(f"content[{idx}] 必须为非空对象")
+                part_type = part.get("type")
+                if part_type == "image_url":
+                    img = part.get("image_url")
+                    url = img.get("url") if isinstance(img, dict) else img
+                    if not isinstance(url, str) or not url.strip():
+                        raise ValueError(f"content[{idx}].image_url.url 不能为空")
+            return value
+        raise ValueError("content 必须为字符串或非空多模态对象列表")
 
 
 class TurnStartMessage(BaseModel):

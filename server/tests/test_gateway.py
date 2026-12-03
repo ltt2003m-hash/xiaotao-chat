@@ -720,6 +720,104 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
         sv_http = SenseVoiceHTTPASRProvider()
         self.assertTrue(sv_http.supports_emotion_asr)
 
+    async def test_10_multimodal_image_turn_roundtrip(self) -> None:
+        tiny_jpeg_data_url = (
+            "data:image/jpeg;base64,"
+            "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////"
+            "wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
+        )
+
+        # Verify OpenAICompatLLMProvider preserves multimodal content arrays intact
+        compat_llm = OpenAICompatLLMProvider(
+            base_url="https://api.deepseek.com/chat/completions",
+            api_key="sk-test-multimodal",
+            default_model="deepseek-flash",
+        )
+        multimodal_messages = [
+            {"role": "system", "content": "你是小桃"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "帮我看看这张照片"},
+                    {"type": "image_url", "image_url": {"url": tiny_jpeg_data_url}},
+                ],
+            },
+        ]
+        built_payload = compat_llm._build_payload(multimodal_messages, "deepseek-flash")
+        self.assertEqual(built_payload["messages"], multimodal_messages)
+        self.assertIsInstance(built_payload["messages"][1]["content"], list)
+        self.assertEqual(
+            built_payload["messages"][1]["content"][1]["image_url"]["url"],
+            tiny_jpeg_data_url,
+        )
+
+        # Verify end-to-end WS roundtrip with image_url turn_start
+        app = create_app(
+            llm_provider=MockLLMProvider(chunk_delay_ms=2, chunk_size=5),
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+
+        async with ASGIWebSocketSession(app) as ws:
+            cap_evt = await ws.recv_json()
+            self.assertEqual(cap_evt["type"], EVENT_TYPES.CAPABILITIES)
+
+            run_id = "run_vision_010"
+            session_id = "sess_vision"
+            turn_id = 1
+            scene_rev = 2
+
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "runId": run_id,
+                    "sceneRevision": scene_rev,
+                    "enableTts": True,
+                    "messages": multimodal_messages,
+                }
+            )
+
+            events: list[dict[str, Any]] = []
+            while True:
+                evt = await ws.recv_json(timeout=3.0)
+                events.append(evt)
+                if evt["type"] == EVENT_TYPES.MODEL_DONE:
+                    break
+
+            types = [e["type"] for e in events]
+            self.assertIn(EVENT_TYPES.MODEL_ACTION, types)
+            self.assertIn(EVENT_TYPES.MODEL_CHUNK, types)
+            self.assertIn(EVENT_TYPES.MODEL_AUDIO_CHUNK, types)
+            self.assertEqual(types[-1], EVENT_TYPES.MODEL_DONE)
+
+            action_evt = next(e for e in events if e["type"] == EVENT_TYPES.MODEL_ACTION)
+            self.assertEqual(action_evt["actionId"], "idle")
+            self.assertEqual(action_evt["payload"]["mood"], "idle")
+
+            chunk_text = "".join(
+                e["payload"]["delta"] for e in events if e["type"] == EVENT_TYPES.MODEL_CHUNK
+            )
+            self.assertNotIn("[mood:", chunk_text)
+            self.assertIn("烟火气", chunk_text)
+            self.assertEqual(chunk_text, events[-1]["payload"]["text"])
+
+            # Verify empty multimodal content list is rejected cleanly by protocol validation
+            await ws.send_json(
+                {
+                    "type": EVENT_TYPES.TURN_START,
+                    "sessionId": session_id,
+                    "turnId": 2,
+                    "runId": "run_vision_invalid",
+                    "sceneRevision": scene_rev,
+                    "messages": [{"role": "user", "content": []}],
+                }
+            )
+            err_evt = await ws.recv_json(timeout=2.0)
+            self.assertEqual(err_evt["type"], EVENT_TYPES.MODEL_ERROR)
+            self.assertEqual(err_evt["payload"]["code"], "validation_error")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -370,6 +370,18 @@ export function createAvatarDriverManager({
     } catch {}
   }
 
+  function resetCamera() {
+    try {
+      activeDriver?.resetCamera?.();
+    } catch {}
+  }
+
+  function setTransparentBackground(enabled) {
+    try {
+      activeDriver?.setTransparentBackground?.(Boolean(enabled));
+    } catch {}
+  }
+
   function getMode() {
     return state.mode;
   }
@@ -407,6 +419,8 @@ export function createAvatarDriverManager({
     setWatching,
     setNightAmbience,
     loadCustomVrm,
+    resetCamera,
+    setTransparentBackground,
     resize,
     dispose
   };

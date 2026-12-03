@@ -1,9 +1,11 @@
 // Tier 2 AvatarDriver: Open-source 3D VRM Driver (Three.js + @pixiv/three-vrm).
-// - Lazily imports Three.js, GLTFLoader, and @pixiv/three-vrm via standard ESM CDN ONLY when mounted
-//   (zero first-screen bandwidth cost, safe to statically import in Node 22).
+// - Lazily imports Three.js, GLTFLoader, OrbitControls, and @pixiv/three-vrm via standard ESM CDN
+//   ONLY when mounted (zero first-screen bandwidth cost, safe to statically import in Node 22).
 // - Dual-source open-source CC0/MIT placeholder VRM URLs with 10s timeout.
 // - Supports local .vrm file loading (button or drag-and-drop).
-// - Supports setPose / setExpression / setMouthOpen (real-time LipSync) / auto-blink / breathing / gaze.
+// - Supports OrbitControls camera interaction (damped drag/zoom with safe angle & distance clamps) + resetCamera().
+// - Refined upper-body humanoid bone state machine (idle / towel / soft / watching) + smooth transient playMotion() pulses.
+// - Three-point studio soft lighting (warm key + cool fill + rim light) with night amber boost & transparent pet mode.
 // - Gracefully returns { ok: false, reason, userMessage } on WebGL/network failure for silent fallback.
 
 import { clamp, mapActionToPose, normalizePose } from './avatarDriver.js';
@@ -11,6 +13,7 @@ import { clamp, mapActionToPose, normalizePose } from './avatarDriver.js';
 export const VRM_CDN_MODULES = Object.freeze({
   three: 'https://esm.sh/three@0.170.0',
   gltfLoader: 'https://esm.sh/three@0.170.0/examples/jsm/loaders/GLTFLoader.js',
+  orbitControls: 'https://esm.sh/three@0.170.0/examples/jsm/controls/OrbitControls.js',
   threeVrm: 'https://esm.sh/@pixiv/three-vrm@3.3.3'
 });
 
@@ -44,6 +47,20 @@ function withTimeout(promise, ms, timeoutCode = 'timeout') {
   });
 }
 
+function dampAlpha(speed, dt) {
+  return 1 - Math.exp(-Math.max(0.01, speed) * Math.max(0.001, dt));
+}
+
+function detectPetModeFromLocation() {
+  if (typeof window === 'undefined' || !window.location?.search) return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('mode') === 'pet';
+  } catch {
+    return false;
+  }
+}
+
 export function isWebGLAvailable() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   try {
@@ -63,13 +80,15 @@ async function loadThreeVrmLibs(timeoutMs = DEFAULT_TIMEOUT_MS) {
     cachedLibsPromise = Promise.all([
       import(/* @vite-ignore */ VRM_CDN_MODULES.three),
       import(/* @vite-ignore */ VRM_CDN_MODULES.gltfLoader),
-      import(/* @vite-ignore */ VRM_CDN_MODULES.threeVrm)
+      import(/* @vite-ignore */ VRM_CDN_MODULES.threeVrm),
+      import(/* @vite-ignore */ VRM_CDN_MODULES.orbitControls).catch(() => null)
     ])
-      .then(([THREE, gltfMod, vrmMod]) => ({
+      .then(([THREE, gltfMod, vrmMod, orbitMod]) => ({
         THREE,
         GLTFLoader: gltfMod.GLTFLoader,
         VRMLoaderPlugin: vrmMod.VRMLoaderPlugin,
-        VRMUtils: vrmMod.VRMUtils
+        VRMUtils: vrmMod.VRMUtils,
+        OrbitControls: orbitMod?.OrbitControls || null
       }))
       .catch((err) => {
         cachedLibsPromise = null;
@@ -79,66 +98,175 @@ async function loadThreeVrmLibs(timeoutMs = DEFAULT_TIMEOUT_MS) {
   return withTimeout(cachedLibsPromise, timeoutMs, 'cdn_timeout');
 }
 
+// Upper-body humanoid normalized bone pose targets (radians).
+// Designed for VRM 1.0 / rotated VRM 0.x normalized rig conventions.
 function getPoseBoneTargets(poseId, isWatching) {
   if (isWatching) {
     return {
-      headX: 0.08,
-      headY: 0,
-      headZ: 0.06,
-      spineX: 0.06,
-      leftUpperArmZ: 1.15,
-      rightUpperArmZ: -1.15,
-      rightUpperArmX: 0.12
+      spine: { x: 0.055, y: 0, z: 0 },
+      chest: { x: 0.03, y: 0, z: 0 },
+      neck: { x: 0.03, y: 0, z: 0.025 },
+      head: { x: 0.06, y: 0, z: 0.055 },
+      leftShoulder: { x: 0, y: 0, z: -0.02 },
+      rightShoulder: { x: 0, y: 0, z: 0.02 },
+      leftUpperArm: { x: 0.08, y: 0.06, z: 1.16 },
+      rightUpperArm: { x: 0.14, y: -0.06, z: -1.16 },
+      leftLowerArm: { x: 0.12, y: 0.16, z: 0.12 },
+      rightLowerArm: { x: 0.14, y: -0.18, z: -0.12 },
+      leftHand: { x: 0, y: 0, z: -0.04 },
+      rightHand: { x: 0, y: 0, z: 0.04 }
     };
   }
+
   if (poseId === 'towel') {
+    // Caring "handing over a towel" posture:
+    // Both upper arms and forearms lift gently forward to hold/offer a towel,
+    // chin slightly raised with a subtle tsundere seriousness.
     return {
-      headX: 0.04,
-      headY: -0.06,
-      headZ: -0.05,
-      spineX: 0.05,
-      leftUpperArmZ: 1.05,
-      rightUpperArmZ: -0.78,
-      rightUpperArmX: 0.45
+      spine: { x: 0.035, y: -0.02, z: 0 },
+      chest: { x: 0.025, y: -0.02, z: 0 },
+      neck: { x: -0.035, y: -0.02, z: -0.02 },
+      head: { x: -0.05, y: -0.065, z: -0.045 },
+      leftShoulder: { x: 0.04, y: 0.06, z: 0.03 },
+      rightShoulder: { x: 0.04, y: -0.06, z: -0.03 },
+      leftUpperArm: { x: 0.56, y: 0.28, z: 0.86 },
+      rightUpperArm: { x: 0.62, y: -0.28, z: -0.82 },
+      leftLowerArm: { x: 0.34, y: 0.58, z: 0.26 },
+      rightLowerArm: { x: 0.36, y: -0.62, z: -0.26 },
+      leftHand: { x: 0.12, y: 0.1, z: -0.14 },
+      rightHand: { x: 0.12, y: -0.1, z: 0.14 }
     };
   }
+
   if (poseId === 'soft') {
+    // Gentle soothing posture:
+    // Spine leans softly forward, head tilts warmly, shoulders completely relaxed.
     return {
-      headX: 0.09,
-      headY: 0.04,
-      headZ: 0.08,
-      spineX: 0.07,
-      leftUpperArmZ: 1.18,
-      rightUpperArmZ: -1.18,
-      rightUpperArmX: 0.08
+      spine: { x: 0.075, y: 0.015, z: 0.01 },
+      chest: { x: 0.045, y: 0.01, z: 0.012 },
+      neck: { x: 0.035, y: 0.02, z: 0.045 },
+      head: { x: 0.065, y: 0.045, z: 0.09 },
+      leftShoulder: { x: -0.02, y: 0, z: -0.06 },
+      rightShoulder: { x: -0.02, y: 0, z: 0.06 },
+      leftUpperArm: { x: 0.08, y: 0.08, z: 1.24 },
+      rightUpperArm: { x: 0.1, y: -0.08, z: -1.24 },
+      leftLowerArm: { x: 0.08, y: 0.18, z: 0.08 },
+      rightLowerArm: { x: 0.08, y: -0.18, z: -0.08 },
+      leftHand: { x: 0.02, y: 0, z: -0.06 },
+      rightHand: { x: 0.02, y: 0, z: 0.06 }
     };
   }
-  // idle
+
+  // idle: natural relaxed standing posture
   return {
-    headX: 0.01,
-    headY: 0,
-    headZ: 0,
-    spineX: 0.01,
-    leftUpperArmZ: 1.22,
-    rightUpperArmZ: -1.22,
-    rightUpperArmX: 0.02
+    spine: { x: 0.012, y: 0, z: 0 },
+    chest: { x: 0.008, y: 0, z: 0 },
+    neck: { x: 0.006, y: 0, z: 0 },
+    head: { x: 0.01, y: 0, z: 0 },
+    leftShoulder: { x: 0, y: 0, z: -0.025 },
+    rightShoulder: { x: 0, y: 0, z: 0.025 },
+    leftUpperArm: { x: 0.04, y: 0.04, z: 1.24 },
+    rightUpperArm: { x: 0.04, y: -0.04, z: -1.24 },
+    leftLowerArm: { x: 0.06, y: 0.14, z: 0.08 },
+    rightLowerArm: { x: 0.06, y: -0.14, z: -0.08 },
+    leftHand: { x: 0, y: 0, z: -0.05 },
+    rightHand: { x: 0, y: 0, z: 0.05 }
   };
 }
 
-function getExpressionPresetWeights(exprId) {
+function getTransientMotionOffsets(transient) {
+  if (!transient || transient.duration <= 0) return null;
+  const t = clamp(transient.elapsed / transient.duration, 0, 1);
+  // Smooth bell envelope: 0 -> 1 -> 0 with gentle ease
+  const env = Math.sin(Math.PI * t);
+  const smoothEnv = env * env * (3 - 2 * env);
+
+  if (transient.id === 'hand_towel') {
+    // Forward offering pulse with a slight proud chin lift
+    return {
+      spine: { x: 0.05 * smoothEnv, y: 0, z: 0 },
+      chest: { x: 0.04 * smoothEnv, y: 0, z: 0 },
+      head: { x: -0.055 * smoothEnv, y: -0.04 * smoothEnv, z: -0.03 * smoothEnv },
+      leftUpperArm: { x: 0.24 * smoothEnv, y: 0.1 * smoothEnv, z: -0.14 * smoothEnv },
+      rightUpperArm: { x: 0.26 * smoothEnv, y: -0.1 * smoothEnv, z: 0.14 * smoothEnv },
+      leftLowerArm: { x: 0.14 * smoothEnv, y: 0.16 * smoothEnv, z: 0.06 * smoothEnv },
+      rightLowerArm: { x: 0.14 * smoothEnv, y: -0.16 * smoothEnv, z: -0.06 * smoothEnv }
+    };
+  }
+
+  if (transient.id === 'lower_voice') {
+    // Gentle comforting nod + shoulder drop
+    const nodWave = Math.sin(Math.PI * Math.min(1, t * 1.65)) * (1 - t * 0.35);
+    return {
+      spine: { x: 0.04 * smoothEnv, y: 0, z: 0 },
+      neck: { x: 0.055 * nodWave, y: 0, z: 0.03 * smoothEnv },
+      head: { x: 0.11 * nodWave, y: 0.03 * smoothEnv, z: 0.05 * smoothEnv },
+      leftShoulder: { x: -0.02 * smoothEnv, y: 0, z: -0.04 * smoothEnv },
+      rightShoulder: { x: -0.02 * smoothEnv, y: 0, z: 0.04 * smoothEnv }
+    };
+  }
+
+  if (transient.id === 'listen') {
+    // Attentive head tilt + subtle lean-in
+    return {
+      spine: { x: 0.035 * smoothEnv, y: 0, z: 0.015 * smoothEnv },
+      neck: { x: 0.03 * smoothEnv, y: 0.03 * smoothEnv, z: 0.055 * smoothEnv },
+      head: { x: 0.045 * smoothEnv, y: 0.05 * smoothEnv, z: 0.12 * smoothEnv }
+    };
+  }
+
+  // Generic gentle acknowledgement pulse
+  return {
+    spine: { x: 0.025 * smoothEnv, y: 0, z: 0 },
+    head: { x: 0.07 * smoothEnv, y: 0, z: 0.025 * smoothEnv }
+  };
+}
+
+function getExpressionPresetWeights(exprId, poseId) {
+  let base;
   switch (exprId) {
     case 'proud':
-      return { happy: 0.38, relaxed: 0.2, neutral: 0.25 };
+      base = { happy: 0.38, relaxed: 0.2, neutral: 0.25 };
+      break;
     case 'blush':
-      return { happy: 0.48, relaxed: 0.35, neutral: 0.1 };
+      base = { happy: 0.48, relaxed: 0.35, neutral: 0.1 };
+      break;
     case 'gentle':
-      return { happy: 0.24, relaxed: 0.62, neutral: 0.1 };
+      base = { happy: 0.32, relaxed: 0.64, neutral: 0.08 };
+      break;
     case 'listen':
-      return { happy: 0.15, relaxed: 0.42, neutral: 0.35 };
+      base = { happy: 0.18, relaxed: 0.44, neutral: 0.32 };
+      break;
     default:
-      return { happy: 0.1, relaxed: 0.18, neutral: 0.7 };
+      base = { happy: 0.1, relaxed: 0.18, neutral: 0.7 };
+      break;
   }
+
+  // Soft posture gently softens the smile even when expression is neutral/listen
+  if (poseId === 'soft') {
+    return {
+      happy: clamp(Math.max(base.happy, 0.28), 0, 1),
+      relaxed: clamp(Math.max(base.relaxed, 0.56), 0, 1),
+      neutral: clamp(base.neutral * 0.65, 0, 1)
+    };
+  }
+  return base;
 }
+
+const UPPER_BODY_BONES = [
+  'spine',
+  'chest',
+  'neck',
+  'head',
+  'leftShoulder',
+  'rightShoulder',
+  'leftUpperArm',
+  'rightUpperArm',
+  'leftLowerArm',
+  'rightLowerArm',
+  'leftHand',
+  'rightHand'
+];
 
 export function createVrmDriver({
   placeholderUrls = DEFAULT_PLACEHOLDER_VRM_URLS,
@@ -151,9 +279,12 @@ export function createVrmDriver({
   let renderer = null;
   let scene = null;
   let camera = null;
+  let controls = null;
   let keyLight = null;
+  let fillLight = null;
   let rimLight = null;
   let ambientLight = null;
+  let hemiLight = null;
   let currentVrm = null;
   let currentBlobUrl = null;
   let resizeObserver = null;
@@ -175,6 +306,23 @@ export function createVrmDriver({
   let smoothGaze = { x: 0, y: 0 };
   let isWatching = false;
   let nightAmbience = false;
+  let transparentBackground = detectPetModeFromLocation();
+
+  // Default camera framing state for resetCamera()
+  let defaultCameraPos = { x: 0, y: 1.32, z: 1.45 };
+  let defaultCameraTarget = { x: 0, y: 1.22, z: 0 };
+  let cameraResetActive = false;
+
+  // Transient motion pulse state triggered by playMotion(actionId)
+  let activeTransient = null;
+
+  // Natural idle micro-behavior (occasional gentle head tilt & micro gaze shift)
+  let nextIdleQuirkAt = 0;
+  let idleQuirkElapsed = -1;
+  let idleQuirkDuration = 2.6;
+  let idleQuirkTiltZ = 0;
+  let idleQuirkGazeX = 0;
+  let idleQuirkGazeY = 0;
 
   // Natural auto-blink state
   let nextBlinkAt = 0;
@@ -185,22 +333,78 @@ export function createVrmDriver({
     nextBlinkAt = nowSec + 2.4 + Math.random() * 3.0;
   }
 
+  function scheduleNextIdleQuirk(nowSec) {
+    nextIdleQuirkAt = nowSec + 4.2 + Math.random() * 4.5;
+  }
+
+  function applyBackgroundTransparency() {
+    if (scene) {
+      scene.background = null;
+    }
+    if (renderer) {
+      try {
+        renderer.setClearColor(0x000000, 0);
+        if (typeof renderer.setClearAlpha === 'function') {
+          renderer.setClearAlpha(0);
+        }
+        if (renderer.domElement?.style) {
+          renderer.domElement.style.background = 'transparent';
+        }
+      } catch {}
+    }
+    if (canvasWrapEl) {
+      canvasWrapEl.dataset.transparentPet = transparentBackground ? 'true' : 'false';
+      if (transparentBackground && canvasWrapEl.style) {
+        canvasWrapEl.style.background = 'transparent';
+      }
+    }
+  }
+
   function applyLightingForAmbience() {
     if (!keyLight || !rimLight || !ambientLight) return;
+
     if (nightAmbience) {
-      keyLight.color.setHex(0xffd7a3);
-      keyLight.intensity = 1.65;
-      rimLight.color.setHex(0xffb86b);
-      rimLight.intensity = 1.05;
-      ambientLight.color.setHex(0xffe7c7);
-      ambientLight.intensity = 0.72;
+      // Warm amber night studio ambience
+      keyLight.color.setHex(0xffc98b);
+      keyLight.intensity = 1.82;
+
+      if (fillLight) {
+        fillLight.color.setHex(0x88a8e6);
+        fillLight.intensity = 0.42;
+      }
+
+      rimLight.color.setHex(0xffa954);
+      rimLight.intensity = 1.22;
+
+      ambientLight.color.setHex(0xffe1be);
+      ambientLight.intensity = 0.56;
+
+      if (hemiLight) {
+        hemiLight.color.setHex(0xffd7ab);
+        hemiLight.groundColor.setHex(0x2d2438);
+        hemiLight.intensity = 0.45;
+      }
     } else {
-      keyLight.color.setHex(0xfff7ee);
-      keyLight.intensity = 1.45;
-      rimLight.color.setHex(0xffe1be);
-      rimLight.intensity = 0.65;
+      // Crisp 3-point studio soft lighting: warm key + cool-blue subtle fill + rim contour light
+      keyLight.color.setHex(0xfff4e6);
+      keyLight.intensity = 1.55;
+
+      if (fillLight) {
+        fillLight.color.setHex(0xb8d4ff);
+        fillLight.intensity = 0.52;
+      }
+
+      rimLight.color.setHex(0xffe2c2);
+      rimLight.intensity = 0.85;
+
       ambientLight.color.setHex(0xffffff);
-      ambientLight.intensity = 0.9;
+      ambientLight.intensity = 0.62;
+
+      if (hemiLight) {
+        hemiLight.color.setHex(0xf6f9ff);
+        hemiLight.groundColor.setHex(0x524b5c);
+        hemiLight.intensity = 0.42;
+      }
     }
   }
 
@@ -235,6 +439,17 @@ export function createVrmDriver({
     currentBlobUrl = null;
   }
 
+  function applyCameraImmediately(pos, target) {
+    if (!camera) return;
+    camera.position.set(pos.x, pos.y, pos.z);
+    if (controls && controls.target) {
+      controls.target.set(target.x, target.y, target.z);
+      controls.update();
+    } else {
+      camera.lookAt(target.x, target.y, target.z);
+    }
+  }
+
   function frameCameraToVrm(vrm) {
     if (!camera || !vrm?.scene || !libs?.THREE) return;
     const { THREE } = libs;
@@ -243,11 +458,48 @@ export function createVrmDriver({
       const headPos = new THREE.Vector3();
       headNode.getWorldPosition(headPos);
       // Frame upper-body bust nicely like AIRI stage
-      camera.position.set(0, headPos.y - 0.04, 1.38);
-      camera.lookAt(0, headPos.y - 0.12, 0);
+      defaultCameraPos = { x: 0, y: headPos.y - 0.04, z: 1.38 };
+      defaultCameraTarget = { x: 0, y: headPos.y - 0.12, z: 0 };
     } else {
-      camera.position.set(0, 1.32, 1.45);
-      camera.lookAt(0, 1.22, 0);
+      defaultCameraPos = { x: 0, y: 1.32, z: 1.45 };
+      defaultCameraTarget = { x: 0, y: 1.22, z: 0 };
+    }
+    cameraResetActive = false;
+    applyCameraImmediately(defaultCameraPos, defaultCameraTarget);
+  }
+
+  function resetCamera() {
+    if (!camera) return;
+    if (controls) {
+      cameraResetActive = true;
+    } else {
+      applyCameraImmediately(defaultCameraPos, defaultCameraTarget);
+    }
+  }
+
+  function setupOrbitControls() {
+    if (!libs?.OrbitControls || !camera || !renderer?.domElement) return;
+    try {
+      controls = new libs.OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.enablePan = false;
+      controls.rotateSpeed = 0.62;
+      controls.zoomSpeed = 0.72;
+      // Restrict orbit range to prevent rotating behind the model or clipping
+      controls.minAzimuthAngle = -Math.PI * 0.34;
+      controls.maxAzimuthAngle = Math.PI * 0.34;
+      controls.minPolarAngle = Math.PI * 0.34;
+      controls.maxPolarAngle = Math.PI * 0.62;
+      controls.minDistance = 0.85;
+      controls.maxDistance = 2.25;
+      controls.target.set(defaultCameraTarget.x, defaultCameraTarget.y, defaultCameraTarget.z);
+      controls.addEventListener('start', () => {
+        cameraResetActive = false;
+      });
+      controls.update();
+    } catch {
+      controls = null;
     }
   }
 
@@ -305,14 +557,40 @@ export function createVrmDriver({
     return { ok: true, statusMessage: `3D 具身 · ${label}` };
   }
 
+  function updateCameraReset(dt) {
+    if (!cameraResetActive || !camera || !controls) return;
+    const alpha = dampAlpha(8.5, dt);
+    camera.position.x += (defaultCameraPos.x - camera.position.x) * alpha;
+    camera.position.y += (defaultCameraPos.y - camera.position.y) * alpha;
+    camera.position.z += (defaultCameraPos.z - camera.position.z) * alpha;
+    controls.target.x += (defaultCameraTarget.x - controls.target.x) * alpha;
+    controls.target.y += (defaultCameraTarget.y - controls.target.y) * alpha;
+    controls.target.z += (defaultCameraTarget.z - controls.target.z) * alpha;
+
+    const posDist =
+      Math.abs(defaultCameraPos.x - camera.position.x) +
+      Math.abs(defaultCameraPos.y - camera.position.y) +
+      Math.abs(defaultCameraPos.z - camera.position.z);
+    const targetDist =
+      Math.abs(defaultCameraTarget.x - controls.target.x) +
+      Math.abs(defaultCameraTarget.y - controls.target.y) +
+      Math.abs(defaultCameraTarget.z - controls.target.z);
+
+    if (posDist < 0.002 && targetDist < 0.002) {
+      camera.position.set(defaultCameraPos.x, defaultCameraPos.y, defaultCameraPos.z);
+      controls.target.set(defaultCameraTarget.x, defaultCameraTarget.y, defaultCameraTarget.z);
+      cameraResetActive = false;
+    }
+  }
+
   function updateVrmProcedural(dt, nowSec) {
     if (!currentVrm) return;
 
-    const mouthLerp = Math.min(1, dt * 18);
+    const mouthLerp = dampAlpha(18, dt);
     smoothMouth += (targetMouth - smoothMouth) * mouthLerp;
     if (smoothMouth < 0.004 && targetMouth === 0) smoothMouth = 0;
 
-    const visemeLerp = Math.min(1, dt * 20);
+    const visemeLerp = dampAlpha(20, dt);
     smoothVisemes.open += (targetVisemes.open - smoothVisemes.open) * visemeLerp;
     if (smoothVisemes.open < 0.004 && targetVisemes.open === 0) smoothVisemes.open = 0;
     for (const key of VISEME_KEYS) {
@@ -322,49 +600,108 @@ export function createVrmDriver({
       }
     }
 
-    smoothGaze.x += (targetGaze.x - smoothGaze.x) * Math.min(1, dt * 7);
-    smoothGaze.y += (targetGaze.y - smoothGaze.y) * Math.min(1, dt * 7);
+    // Idle micro-quirk: occasional gentle head tilt & subtle gaze drift
+    if (nextIdleQuirkAt === 0) {
+      scheduleNextIdleQuirk(nowSec);
+    }
+    if (idleQuirkElapsed < 0 && currentPose === 'idle' && !isWatching && nowSec >= nextIdleQuirkAt) {
+      idleQuirkElapsed = 0;
+      idleQuirkDuration = 2.2 + Math.random() * 1.4;
+      idleQuirkTiltZ = (Math.random() > 0.5 ? 1 : -1) * (0.045 + Math.random() * 0.045);
+      idleQuirkGazeX = (Math.random() - 0.5) * 0.28;
+      idleQuirkGazeY = (Math.random() - 0.5) * 0.14;
+    }
+    let quirkFactor = 0;
+    if (idleQuirkElapsed >= 0) {
+      idleQuirkElapsed += dt;
+      if (idleQuirkElapsed >= idleQuirkDuration) {
+        idleQuirkElapsed = -1;
+        scheduleNextIdleQuirk(nowSec);
+      } else {
+        const qt = clamp(idleQuirkElapsed / idleQuirkDuration, 0, 1);
+        quirkFactor = Math.sin(Math.PI * qt);
+      }
+    }
 
-    // 1. Natural breathing + pose blend on humanoid bones
+    const effGazeX = clamp(targetGaze.x + idleQuirkGazeX * quirkFactor, -1, 1);
+    const effGazeY = clamp(targetGaze.y + idleQuirkGazeY * quirkFactor, -1, 1);
+    const gazeLerp = dampAlpha(7, dt);
+    smoothGaze.x += (effGazeX - smoothGaze.x) * gazeLerp;
+    smoothGaze.y += (effGazeY - smoothGaze.y) * gazeLerp;
+
+    // Advance transient motion pulse
+    if (activeTransient) {
+      activeTransient.elapsed += dt;
+      if (activeTransient.elapsed >= activeTransient.duration) {
+        activeTransient = null;
+      }
+    }
+    const transientOffsets = getTransientMotionOffsets(activeTransient);
+
+    // 1. Upper-body humanoid bone state machine with smooth damped interpolation
     const humanoid = currentVrm.humanoid;
     if (humanoid && typeof humanoid.getNormalizedBoneNode === 'function') {
       const targets = getPoseBoneTargets(currentPose, isWatching);
-      const breath = Math.sin(nowSec * 1.9);
-      const sway = Math.sin(nowSec * 0.85) * 0.018;
-      const lerpAlpha = Math.min(1, dt * 6);
+      const breathPrimary = Math.sin(nowSec * 1.85);
+      const breathSecondary = Math.sin(nowSec * 0.92 + 0.6);
+      const bodySway = Math.sin(nowSec * 0.78) * 0.016;
+      const armSway = Math.sin(nowSec * 1.15) * 0.024;
+      const armBreath = breathPrimary * 0.014;
+      const boneAlpha = dampAlpha(6.5, dt);
 
-      const spine = humanoid.getNormalizedBoneNode('spine');
-      if (spine) {
-        const goalX = targets.spineX + breath * 0.016;
-        spine.rotation.x += (goalX - spine.rotation.x) * lerpAlpha;
-        spine.rotation.z += (sway - spine.rotation.z) * lerpAlpha;
-      }
+      for (const boneName of UPPER_BODY_BONES) {
+        const node = humanoid.getNormalizedBoneNode(boneName);
+        if (!node) continue;
 
-      const head = humanoid.getNormalizedBoneNode('head');
-      if (head) {
-        const goalX = targets.headX + smoothGaze.y * 0.14 + smoothMouth * 0.04;
-        const goalY = targets.headY + smoothGaze.x * 0.24;
-        const goalZ = targets.headZ + smoothGaze.x * -0.05;
-        head.rotation.x += (goalX - head.rotation.x) * lerpAlpha;
-        head.rotation.y += (goalY - head.rotation.y) * lerpAlpha;
-        head.rotation.z += (goalZ - head.rotation.z) * lerpAlpha;
-      }
+        const base = targets[boneName] || { x: 0, y: 0, z: 0 };
+        const pulse = transientOffsets?.[boneName] || { x: 0, y: 0, z: 0 };
 
-      const leftUpperArm = humanoid.getNormalizedBoneNode('leftUpperArm');
-      if (leftUpperArm) {
-        leftUpperArm.rotation.z += (targets.leftUpperArmZ - leftUpperArm.rotation.z) * lerpAlpha;
-      }
-      const rightUpperArm = humanoid.getNormalizedBoneNode('rightUpperArm');
-      if (rightUpperArm) {
-        rightUpperArm.rotation.z += (targets.rightUpperArmZ - rightUpperArm.rotation.z) * lerpAlpha;
-        rightUpperArm.rotation.x += (targets.rightUpperArmX - rightUpperArm.rotation.x) * lerpAlpha;
+        let goalX = base.x + pulse.x;
+        let goalY = base.y + pulse.y;
+        let goalZ = base.z + pulse.z;
+
+        // Procedural breathing, natural sway, and gaze tracking layered per bone
+        if (boneName === 'spine') {
+          goalX += breathPrimary * 0.015;
+          goalZ += bodySway;
+        } else if (boneName === 'chest') {
+          goalX += breathPrimary * 0.014 + breathSecondary * 0.006;
+          goalZ += bodySway * 0.55;
+        } else if (boneName === 'neck') {
+          goalX += smoothGaze.y * 0.05;
+          goalY += smoothGaze.x * 0.08;
+        } else if (boneName === 'head') {
+          goalX += smoothGaze.y * 0.13 + smoothMouth * 0.036;
+          goalY += smoothGaze.x * 0.22;
+          goalZ += smoothGaze.x * -0.045 + idleQuirkTiltZ * quirkFactor;
+        } else if (boneName === 'leftShoulder') {
+          goalZ += -breathPrimary * 0.012;
+        } else if (boneName === 'rightShoulder') {
+          goalZ += breathPrimary * 0.012;
+        } else if (boneName === 'leftUpperArm') {
+          const swayScale = currentPose === 'idle' ? 1 : 0.45;
+          goalX += armSway * swayScale;
+          goalZ += armBreath * swayScale;
+        } else if (boneName === 'rightUpperArm') {
+          const swayScale = currentPose === 'idle' ? 1 : 0.45;
+          goalX += -armSway * swayScale;
+          goalZ += -armBreath * swayScale;
+        } else if (boneName === 'leftLowerArm') {
+          goalX += Math.sin(nowSec * 1.15 - 0.5) * 0.015;
+        } else if (boneName === 'rightLowerArm') {
+          goalX += -Math.sin(nowSec * 1.15 - 0.5) * 0.015;
+        }
+
+        node.rotation.x += (goalX - node.rotation.x) * boneAlpha;
+        node.rotation.y += (goalY - node.rotation.y) * boneAlpha;
+        node.rotation.z += (goalZ - node.rotation.z) * boneAlpha;
       }
     }
 
     // 2. Expressions + real-time 5-vowel LipSync + auto-blink
     const exprMgr = currentVrm.expressionManager;
     if (exprMgr && typeof exprMgr.setValue === 'function') {
-      const weights = getExpressionPresetWeights(currentExpression);
+      const weights = getExpressionPresetWeights(currentExpression, currentPose);
       for (const preset of ['happy', 'relaxed', 'neutral']) {
         try {
           exprMgr.setValue(preset, weights[preset] ?? 0);
@@ -442,6 +779,11 @@ export function createVrmDriver({
     const dt = lastFrameTs > 0 ? Math.min(0.05, Math.max(0.001, (ts - lastFrameTs) * 0.001)) : 0.016;
     lastFrameTs = ts;
 
+    updateCameraReset(dt);
+    if (controls && typeof controls.update === 'function') {
+      controls.update();
+    }
+
     updateVrmProcedural(dt, nowSec);
     renderer.render(scene, camera);
 
@@ -456,6 +798,7 @@ export function createVrmDriver({
     renderer = new THREE.WebGLRenderer({
       antialias: true,
       alpha: true,
+      premultipliedAlpha: true,
       powerPreference: 'default'
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -467,21 +810,37 @@ export function createVrmDriver({
 
     scene = new THREE.Scene();
     camera = new THREE.PerspectiveCamera(28, 1.25, 0.1, 20);
-    camera.position.set(0, 1.32, 1.45);
-    camera.lookAt(0, 1.22, 0);
+    camera.position.set(defaultCameraPos.x, defaultCameraPos.y, defaultCameraPos.z);
+    camera.lookAt(defaultCameraTarget.x, defaultCameraTarget.y, defaultCameraTarget.z);
 
-    ambientLight = new THREE.AmbientLight(0xffffff, 0.9);
+    // Three-point studio soft lighting + hemisphere ambient lift
+    ambientLight = new THREE.AmbientLight(0xffffff, 0.62);
     scene.add(ambientLight);
 
-    keyLight = new THREE.DirectionalLight(0xfff7ee, 1.45);
-    keyLight.position.set(1.2, 2.0, 2.2);
+    if (typeof THREE.HemisphereLight === 'function') {
+      hemiLight = new THREE.HemisphereLight(0xf6f9ff, 0x524b5c, 0.42);
+      hemiLight.position.set(0, 3.0, 0);
+      scene.add(hemiLight);
+    }
+
+    // 1. Warm Key Light (front-right elevated)
+    keyLight = new THREE.DirectionalLight(0xfff4e6, 1.55);
+    keyLight.position.set(1.35, 2.05, 2.15);
     scene.add(keyLight);
 
-    rimLight = new THREE.DirectionalLight(0xffe1be, 0.65);
-    rimLight.position.set(-1.5, 1.4, -1.6);
+    // 2. Cool-Blue Subtle Fill Light (front-left soft shadow lift)
+    fillLight = new THREE.DirectionalLight(0xb8d4ff, 0.52);
+    fillLight.position.set(-1.6, 1.15, 1.65);
+    scene.add(fillLight);
+
+    // 3. Rim / Contour Light (back-left elevated edge separation)
+    rimLight = new THREE.DirectionalLight(0xffe2c2, 0.85);
+    rimLight.position.set(-1.45, 1.85, -1.75);
     scene.add(rimLight);
 
+    applyBackgroundTransparency();
     applyLightingForAmbience();
+    setupOrbitControls();
     resize();
 
     if (typeof ResizeObserver !== 'undefined' && canvasWrapEl) {
@@ -686,6 +1045,17 @@ export function createVrmDriver({
 
   function playMotion(actionId) {
     setPose(mapActionToPose(actionId));
+    const durationByAction = {
+      hand_towel: 1.15,
+      lower_voice: 1.1,
+      listen: 1.25
+    };
+    const normalizedAction = typeof actionId === 'string' && actionId ? actionId : 'default';
+    activeTransient = {
+      id: normalizedAction,
+      elapsed: 0,
+      duration: durationByAction[normalizedAction] || 0.85
+    };
   }
 
   function setWatching(flag) {
@@ -695,6 +1065,11 @@ export function createVrmDriver({
   function setNightAmbience(enabled) {
     nightAmbience = Boolean(enabled);
     applyLightingForAmbience();
+  }
+
+  function setTransparentBackground(enabled) {
+    transparentBackground = Boolean(enabled);
+    applyBackgroundTransparency();
   }
 
   function dispose() {
@@ -710,6 +1085,13 @@ export function createVrmDriver({
         resizeObserver.disconnect();
       } catch {}
       resizeObserver = null;
+    }
+
+    if (controls) {
+      try {
+        controls.dispose();
+      } catch {}
+      controls = null;
     }
 
     disposeCurrentVrm();
@@ -731,8 +1113,12 @@ export function createVrmDriver({
     scene = null;
     camera = null;
     keyLight = null;
+    fillLight = null;
     rimLight = null;
     ambientLight = null;
+    hemiLight = null;
+    cameraResetActive = false;
+    activeTransient = null;
     targetMouth = 0;
     smoothMouth = 0;
     targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
@@ -740,6 +1126,8 @@ export function createVrmDriver({
     hasExplicitVisemes = false;
     nextBlinkAt = 0;
     blinkElapsed = -1;
+    nextIdleQuirkAt = 0;
+    idleQuirkElapsed = -1;
   }
 
   return {
@@ -754,6 +1142,8 @@ export function createVrmDriver({
     playMotion,
     setWatching,
     setNightAmbience,
+    setTransparentBackground,
+    resetCamera,
     resize,
     dispose
   };

@@ -244,9 +244,33 @@ export function createDeepSeekTextAdapter({
       });
     }
 
+    const normalizedMessages = Array.isArray(messages)
+      ? messages
+        .filter((msg) => msg && typeof msg === 'object' && typeof msg.role === 'string')
+        .map((msg) => {
+          if (typeof msg.content === 'string') {
+            return { role: msg.role, content: msg.content };
+          }
+          if (Array.isArray(msg.content)) {
+            const parts = msg.content.filter((part) => {
+              if (!part || typeof part !== 'object') return false;
+              if (part.type === 'text') return typeof part.text === 'string';
+              if (part.type === 'image_url') {
+                const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+                return typeof url === 'string' && url.trim().length > 0;
+              }
+              return true;
+            });
+            return { role: msg.role, content: parts };
+          }
+          return null;
+        })
+        .filter((msg) => msg && (typeof msg.content === 'string' ? msg.content.length > 0 : msg.content.length > 0))
+      : [];
+
     const payload = {
       model: resolvedModel,
-      messages,
+      messages: normalizedMessages,
       stream: true
     };
     if (REASONING_EFFORT_NONE_MODELS.has(resolvedModel)) {

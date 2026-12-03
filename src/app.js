@@ -53,6 +53,13 @@ import { createDiagnostics } from './runtime/diagnostics.js';
 import { createAmbientAudio } from './runtime/ambientAudio.js';
 import { createVadDetector } from './runtime/vadDetector.js';
 import { createVoiceRecorder } from './runtime/voiceRecorder.js';
+import { createHandsFreeCallController } from './runtime/handsFreeCall.js';
+import {
+  captureCameraSnapshot,
+  captureScreenSnapshot,
+  compressImageBlobToDataUrl,
+  createVisionAttachment
+} from './runtime/visionCapture.js';
 import { createLipSyncController } from './stage/lipSync.js';
 import {
   clearSavedWeatherCity,
@@ -511,6 +518,54 @@ async function bootstrap() {
     }
   });
 
+  let pendingImage = null;
+
+  const handsFreeCall = createHandsFreeCallController({
+    vadDetector,
+    onStateChange: ({ state }) => {
+      stageView?.setHandsFreeState(state);
+    },
+    onInterruptPlayback: (reason) => {
+      if (offlineState.active) return;
+      const isTurnRunning = Boolean(activeTurn && !activeTurn.settled);
+      if (isTurnRunning) {
+        stopActiveTurn(reason || 'handsfree_vad_interrupt');
+      } else if (lipSync.isSpeaking()) {
+        playbackEngine.stopLocal({ reason: reason || 'handsfree_vad_interrupt' });
+      }
+    },
+    onStartSegmentRecord: async () => {
+      if (!isWsModeActive()) {
+        return { ok: false, reason: 'ws_disabled' };
+      }
+      return voiceRecorder.startBackendRecording();
+    },
+    onStopSegmentRecord: async () => {
+      if (voiceRecorder.getMode() === 'recording_backend') {
+        return voiceRecorder.stopBackendRecording();
+      }
+      return { ok: false, reason: 'not_recording', durationMs: 0 };
+    },
+    onRecognizeAudio: async ({ audioBase64, mimeType }) => {
+      const snap = kernel.getSnapshot();
+      return wsBackend.sendAudioInput({
+        audioBase64,
+        mimeType,
+        sessionId: SESSION_ID,
+        turnId: snap.turnCounter,
+        runId: snap.activeRunId,
+        sceneRevision: snap.sceneRevision
+      });
+    },
+    onTranscriptReady: async ({ text, emotionHint }) => {
+      if (offlineState.active || !text) return;
+      await handleSend(text, { emotionHint: emotionHint || '' });
+    },
+    onError: (err) => {
+      if (err?.message) showToast(err.message, 2800);
+    }
+  });
+
   function isWsModeActive() {
     return Boolean(wsBackendEnabled && wsBackend.getUrl());
   }
@@ -667,6 +722,24 @@ async function bootstrap() {
     }
   }
 
+  function setPendingImage(attachment) {
+    pendingImage = attachment || null;
+    const bar = document.getElementById('visionPreviewBar');
+    const thumb = document.getElementById('visionPreviewThumb');
+    const label = document.getElementById('visionPreviewLabel');
+    if (bar && thumb && label) {
+      if (pendingImage && pendingImage.dataUrl) {
+        thumb.src = pendingImage.dataUrl;
+        label.textContent = pendingImage.label || '本轮附带画面';
+        bar.classList.remove('hidden');
+      } else {
+        thumb.removeAttribute('src');
+        bar.classList.add('hidden');
+      }
+    }
+    refreshOutboundSummary();
+  }
+
   function refreshOutboundSummary(recentOverride = null) {
     const snap = kernel.getSnapshot();
     const { outboundSummary } = buildBoundedContext({
@@ -675,6 +748,7 @@ async function bootstrap() {
       sceneState: snap,
       confirmedMemories: getActiveMemories(),
       recentMessages: recentOverride || getActiveHistory(),
+      pendingImage,
       maxMemories: MAX_BOUNDED_MEMORIES,
       maxTurns: MAX_BOUNDED_TURNS
     });
@@ -842,7 +916,9 @@ async function bootstrap() {
       return;
     }
 
-    const text = typeof rawText === 'string' ? rawText.trim() : '';
+    const attachment = pendingImage;
+    const rawTrimmed = typeof rawText === 'string' ? rawText.trim() : '';
+    const text = rawTrimmed || (attachment ? '帮我看看这个画面。' : '');
     if (!text) return;
 
     const useWs = isWsModeActive();
@@ -855,11 +931,16 @@ async function bootstrap() {
       return;
     }
 
+    if (attachment) {
+      setPendingImage(null);
+    }
+
     const prioritizedMemories = await selectPrioritizedMemories(text);
+    const displayContent = attachment ? `${text} [${attachment.label || '附带画面'}]` : text;
     const userMsg = {
       id: createId('msg'),
       role: 'user',
-      content: text,
+      content: displayContent,
       ts: Date.now()
     };
 
@@ -869,7 +950,8 @@ async function bootstrap() {
       includeStageHint: true,
       sceneState: preTurnSnap,
       confirmedMemories: prioritizedMemories,
-      recentMessages: [...history, userMsg],
+      recentMessages: [...history, { ...userMsg, content: text }],
+      pendingImage: attachment,
       maxMemories: MAX_BOUNDED_MEMORIES,
       maxTurns: MAX_BOUNDED_TURNS
     });
@@ -907,6 +989,7 @@ async function bootstrap() {
       stopReason: null
     };
     activeTurn = turnContext;
+    handsFreeCall.notifyPlaybackStart();
 
     chatView.setInputValue('');
     chatView.appendStreamingTurn(runId, userMsg);
@@ -1043,6 +1126,7 @@ async function bootstrap() {
       if (activeTurn === turnContext) {
         activeTurn = null;
         chatView.setGenerating(false);
+        handsFreeCall.notifyPlaybackEnd();
         syncHeaderAndKeyUI();
         refreshOutboundSummary();
         syncDrawerData();
@@ -1328,17 +1412,29 @@ async function bootstrap() {
     },
     onToggleVad: async (enabled) => {
       if (!enabled) {
+        handsFreeCall.stop();
         vadDetector.stop();
-        stageView.setVadListening(false);
-        showToast('已关闭语音打断监听');
+        stageView.setHandsFreeState('idle');
+        showToast('已关闭免提通话');
         return;
       }
+      if (isWsModeActive()) {
+        const res = await handsFreeCall.start();
+        if (res.ok) {
+          showToast('已开启免提通话：开口自动打断，停顿自动识别发送', 3200);
+        } else {
+          stageView.setHandsFreeState('idle');
+          showToast(res.error || '无法开启免提通话，请检查麦克风权限', 3200);
+        }
+        return;
+      }
+      // Without local Python ASR backend, still enable instant VAD barge-in interrupt
       const res = await vadDetector.start();
       if (res.ok) {
-        stageView.setVadListening(true);
-        showToast('已开启语音打断监听：你开口说话小涛会立刻停下');
+        stageView.setHandsFreeState('listening');
+        showToast('已开启语音打断监听（连上本地 Python 后端即可解锁全自动免提通话）', 3600);
       } else {
-        stageView.setVadListening(false);
+        stageView.setHandsFreeState('idle');
         showToast(res.error || '无法开启麦克风语音打断', 3200);
       }
     },
@@ -2069,7 +2165,101 @@ async function bootstrap() {
     refreshCatchupMiniScene({ prevTs: previousVisitedAt, fetchWeather: true }).catch(() => {});
   }
 
+  // Multimodal Vision Capture UI (opt-in only: photo / single camera frame / single screen frame)
+  const visionMenuBtn = document.getElementById('visionMenuBtn');
+  const visionMenu = document.getElementById('visionMenu');
+  const visionPhotoInput = document.getElementById('visionPhotoInput');
+  const visionPickPhotoBtn = document.getElementById('visionPickPhotoBtn');
+  const visionTakeCamBtn = document.getElementById('visionTakeCamBtn');
+  const visionCapScreenBtn = document.getElementById('visionCapScreenBtn');
+  const visionClearBtn = document.getElementById('visionClearBtn');
+
+  function closeVisionMenu() {
+    visionMenu?.classList.add('hidden');
+    visionMenuBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  visionMenuBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (offlineState.active) return;
+    const isHidden = visionMenu?.classList.toggle('hidden');
+    visionMenuBtn.setAttribute('aria-expanded', String(!isHidden));
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!visionMenu || visionMenu.classList.contains('hidden')) return;
+    if (!visionMenu.contains(e.target) && e.target !== visionMenuBtn) {
+      closeVisionMenu();
+    }
+  });
+
+  visionClearBtn?.addEventListener('click', () => {
+    setPendingImage(null);
+  });
+
+  visionPickPhotoBtn?.addEventListener('click', () => {
+    closeVisionMenu();
+    visionPhotoInput?.click();
+  });
+
+  visionPhotoInput?.addEventListener('change', async () => {
+    const file = visionPhotoInput.files?.[0];
+    visionPhotoInput.value = '';
+    if (!file) return;
+    try {
+      const compressed = await compressImageBlobToDataUrl(file);
+      setPendingImage(createVisionAttachment({
+        ...compressed,
+        source: 'photo',
+        label: `照片：${file.name.slice(0, 18)}`
+      }));
+      showToast('已附带照片（仅本轮发送，不存档案）');
+    } catch (err) {
+      showToast(err?.message || '处理照片失败', 3000);
+    }
+  });
+
+  visionTakeCamBtn?.addEventListener('click', async () => {
+    closeVisionMenu();
+    try {
+      showToast('正在开启摄像头拍一帧（拍完立即关闭）...');
+      const snap = await captureCameraSnapshot();
+      setPendingImage(createVisionAttachment({
+        ...snap,
+        source: 'camera',
+        label: '摄像头抓拍'
+      }));
+      showToast('已抓拍 1 帧并关闭摄像头（仅本轮发送）');
+    } catch (err) {
+      showToast(err?.message || '无法使用摄像头拍照', 3200);
+    }
+  });
+
+  visionCapScreenBtn?.addEventListener('click', async () => {
+    closeVisionMenu();
+    try {
+      const snap = await captureScreenSnapshot();
+      setPendingImage(createVisionAttachment({
+        ...snap,
+        source: 'screen',
+        label: '当前屏幕截图'
+      }));
+      showToast('已截取 1 帧屏幕并关闭共享（仅本轮发送）');
+    } catch (err) {
+      showToast(err?.message || '无法截取屏幕画面', 3200);
+    }
+  });
+
+  // Desktop Transparent Pet Mode (?mode=pet)
+  const urlMode = new URLSearchParams(window.location.search).get('mode');
+  if (urlMode === 'pet') {
+    document.documentElement.dataset.mode = 'pet';
+    stageView.setTransparentBackground(true);
+    stageView.setAvatarMode('vrm3d').catch(() => {});
+  }
+
   window.addEventListener('beforeunload', () => {
+    handsFreeCall.stop();
     ambientAudio.dispose();
     lipSync.dispose();
     vadDetector.dispose();

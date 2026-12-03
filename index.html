@@ -115,7 +115,30 @@
         <main class="messages" id="messages" aria-live="polite"></main>
 
         <footer class="composer-wrap">
+          <div class="vision-preview-bar hidden" id="visionPreviewBar" role="status">
+            <img class="vision-preview-thumb" id="visionPreviewThumb" alt="本轮待发送画面预览" />
+            <div class="vision-preview-meta">
+              <span class="vision-preview-label" id="visionPreviewLabel">本轮附带画面</span>
+              <span class="vision-preview-hint">仅发本轮对话，不写入记忆与加密档案</span>
+            </div>
+            <button type="button" class="btn-icon vision-clear-btn" id="visionClearBtn" aria-label="移除本轮画面">×</button>
+          </div>
+          <div class="vision-menu hidden" id="visionMenu" role="menu" aria-label="选择画面来源">
+            <button type="button" class="vision-menu-item" id="visionPickPhotoBtn" role="menuitem">选本地照片</button>
+            <button type="button" class="vision-menu-item" id="visionTakeCamBtn" role="menuitem">摄像头拍一张</button>
+            <button type="button" class="vision-menu-item" id="visionCapScreenBtn" role="menuitem">截取当前屏幕</button>
+          </div>
+          <input type="file" accept="image/*" class="hidden" id="visionPhotoInput" />
           <form class="composer" id="chatForm">
+            <button
+              type="button"
+              class="btn-vision"
+              id="visionMenuBtn"
+              aria-expanded="false"
+              aria-controls="visionMenu"
+              aria-label="给小涛看画面"
+              title="给小涛看照片、拍一张或截屏（仅本轮发送）"
+            >看图</button>
             <textarea
               id="msgInput"
               class="input-box"

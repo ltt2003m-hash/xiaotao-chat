@@ -9,3 +9,7 @@ server/.env
 # Local private planning docs
 docs/
 .DS_Store
+
+# Desktop Electron dependencies
+node_modules/
+desktop/node_modules/

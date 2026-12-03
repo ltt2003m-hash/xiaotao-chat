@@ -136,7 +136,7 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     async def stream_chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         model: str | None = None,
     ) -> AsyncIterator[str]:
@@ -169,7 +169,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
     def is_configured(self) -> bool:
         return bool(self._api_key) or _is_local_url(self._base_url)
 
-    def _build_payload(self, messages: list[dict[str, str]], model: str | None) -> dict[str, Any]:
+    def _build_payload(self, messages: list[dict[str, Any]], model: str | None) -> dict[str, Any]:
         resolved_model = (model or "").strip() or self._default_model
         payload: dict[str, Any] = {
             "model": resolved_model,
@@ -191,7 +191,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
 
     async def stream_chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         model: str | None = None,
     ) -> AsyncIterator[str]:
@@ -383,12 +383,37 @@ class MockLLMProvider(BaseLLMProvider):
     def is_configured(self) -> bool:
         return True
 
-    def _pick_script(self, messages: list[dict[str, str]]) -> str:
+    @staticmethod
+    def _extract_user_text_and_image(content: Any) -> tuple[str, bool]:
+        if isinstance(content, str):
+            return content, False
+        if isinstance(content, list):
+            texts: list[str] = []
+            has_image = False
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                part_type = part.get("type")
+                if part_type == "text" and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                elif part_type == "image_url" or "image_url" in part:
+                    img = part.get("image_url")
+                    url = img.get("url") if isinstance(img, dict) else img
+                    if isinstance(url, str) and url.strip():
+                        has_image = True
+            return "\n".join(texts), has_image
+        return str(content or ""), False
+
+    def _pick_script(self, messages: list[dict[str, Any]]) -> str:
         last_user = ""
+        has_image = False
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                last_user = str(msg.get("content") or "")
+                last_user, has_image = self._extract_user_text_and_image(msg.get("content"))
                 break
+
+        if has_image:
+            return "[mood:idle]哟，这照片拍得挺有烟火气嘛，快收起来过来歇会儿。"
 
         if any(k in last_user for k in ("难过", "委屈", "累", "受气", "想哭", "烦", "压力")):
             return (
@@ -408,7 +433,7 @@ class MockLLMProvider(BaseLLMProvider):
 
     async def stream_chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         model: str | None = None,
     ) -> AsyncIterator[str]:

@@ -9,37 +9,90 @@ import { computeRmsFromSamples } from '../stage/lipSync.js';
 
 export function createVadStateMachine({
   energyThreshold = 0.045,
-  minSpeechMs = 240,
-  silenceHoldMs = 450,
+  minSpeechMs = 220,
+  silenceHoldMs = 850,
   cooldownMs = 650,
+  playbackThresholdMultiplier = 1.85,
+  playbackMinSpeechMultiplier = 1.5,
+  playbackMinSpeechMs = null,
   onSpeechStart = () => {},
   onSpeechEnd = () => {}
 } = {}) {
   let threshold = Number(energyThreshold) > 0 ? Number(energyThreshold) : 0.045;
+  const baseMinSpeechMs = Number(minSpeechMs) > 0 ? Number(minSpeechMs) : 220;
+  const baseSilenceHoldMs = Number(silenceHoldMs) > 0 ? Number(silenceHoldMs) : 850;
+  const baseCooldownMs = Number(cooldownMs) >= 0 ? Number(cooldownMs) : 650;
+  const thresholdMult =
+    Number(playbackThresholdMultiplier) >= 1 ? Number(playbackThresholdMultiplier) : 1.85;
+  const minSpeechMult =
+    Number(playbackMinSpeechMultiplier) >= 1 ? Number(playbackMinSpeechMultiplier) : 1.5;
+  const explicitPlaybackMinSpeechMs =
+    Number(playbackMinSpeechMs) > 0 ? Number(playbackMinSpeechMs) : null;
+
+  let playbackActive = false;
   let aboveSinceMs = null;
   let belowSinceMs = null;
+  let speechStartedAtMs = null;
   let speaking = false;
   let lastTriggerMs = -Infinity;
 
+  function getEffectiveThreshold() {
+    return playbackActive ? Math.min(0.95, threshold * thresholdMult) : threshold;
+  }
+
+  function getEffectiveMinSpeechMs() {
+    if (!playbackActive) return baseMinSpeechMs;
+    return explicitPlaybackMinSpeechMs !== null
+      ? explicitPlaybackMinSpeechMs
+      : Math.round(baseMinSpeechMs * minSpeechMult);
+  }
+
   function processFrame(rms, nowMs = Date.now()) {
     const level = Number.isFinite(rms) && rms > 0 ? rms : 0;
+    const effectiveThreshold = getEffectiveThreshold();
+    const effectiveMinSpeechMs = getEffectiveMinSpeechMs();
+    const activeThreshold = speaking ? threshold : effectiveThreshold;
 
-    if (level >= threshold) {
+    if (level >= activeThreshold) {
       belowSinceMs = null;
       if (aboveSinceMs === null) {
         aboveSinceMs = nowMs;
       }
 
       const sustainedMs = nowMs - aboveSinceMs;
-      if (!speaking && sustainedMs >= minSpeechMs && nowMs - lastTriggerMs >= cooldownMs) {
+      if (!speaking && sustainedMs >= effectiveMinSpeechMs && nowMs - lastTriggerMs >= baseCooldownMs) {
         speaking = true;
+        speechStartedAtMs = aboveSinceMs;
         lastTriggerMs = nowMs;
         try {
-          onSpeechStart({ rms: level, durationMs: sustainedMs, ts: nowMs });
+          onSpeechStart({
+            rms: level,
+            durationMs: sustainedMs,
+            ts: nowMs,
+            playbackActive,
+            effectiveThreshold,
+            effectiveMinSpeechMs
+          });
         } catch {}
-        return { triggered: 'speech_start', speaking: true, rms: level, sustainedMs };
+        return {
+          triggered: 'speech_start',
+          speaking: true,
+          rms: level,
+          sustainedMs,
+          playbackActive,
+          effectiveThreshold,
+          effectiveMinSpeechMs
+        };
       }
-      return { triggered: null, speaking, rms: level, sustainedMs };
+      return {
+        triggered: null,
+        speaking,
+        rms: level,
+        sustainedMs,
+        playbackActive,
+        effectiveThreshold,
+        effectiveMinSpeechMs
+      };
     }
 
     // Below threshold
@@ -48,22 +101,50 @@ export function createVadStateMachine({
       if (belowSinceMs === null) {
         belowSinceMs = nowMs;
       }
-      if (nowMs - belowSinceMs >= silenceHoldMs) {
+      const silenceMs = nowMs - belowSinceMs;
+      if (silenceMs >= baseSilenceHoldMs) {
+        const speechDurationMs =
+          speechStartedAtMs !== null ? Math.max(0, belowSinceMs - speechStartedAtMs) : 0;
         speaking = false;
         belowSinceMs = null;
+        speechStartedAtMs = null;
         try {
-          onSpeechEnd({ ts: nowMs });
+          onSpeechEnd({
+            ts: nowMs,
+            durationMs: speechDurationMs,
+            silenceMs,
+            playbackActive
+          });
         } catch {}
-        return { triggered: 'speech_end', speaking: false, rms: level, sustainedMs: 0 };
+        return {
+          triggered: 'speech_end',
+          speaking: false,
+          rms: level,
+          sustainedMs: 0,
+          durationMs: speechDurationMs,
+          silenceMs,
+          playbackActive,
+          effectiveThreshold,
+          effectiveMinSpeechMs
+        };
       }
     }
 
-    return { triggered: null, speaking, rms: level, sustainedMs: 0 };
+    return {
+      triggered: null,
+      speaking,
+      rms: level,
+      sustainedMs: 0,
+      playbackActive,
+      effectiveThreshold,
+      effectiveMinSpeechMs
+    };
   }
 
   function reset() {
     aboveSinceMs = null;
     belowSinceMs = null;
+    speechStartedAtMs = null;
     speaking = false;
   }
 
@@ -75,13 +156,28 @@ export function createVadStateMachine({
     return threshold;
   }
 
+  function setPlaybackActive(isPlaying) {
+    const next = Boolean(isPlaying);
+    if (next !== playbackActive) {
+      playbackActive = next;
+      if (next && !speaking) {
+        aboveSinceMs = null;
+      }
+    }
+    return playbackActive;
+  }
+
   function getSnapshot() {
     return {
       threshold,
+      effectiveThreshold: getEffectiveThreshold(),
       speaking,
-      minSpeechMs,
-      silenceHoldMs,
-      cooldownMs
+      playbackActive,
+      minSpeechMs: baseMinSpeechMs,
+      effectiveMinSpeechMs: getEffectiveMinSpeechMs(),
+      silenceHoldMs: baseSilenceHoldMs,
+      cooldownMs: baseCooldownMs,
+      playbackThresholdMultiplier: thresholdMult
     };
   }
 
@@ -89,15 +185,19 @@ export function createVadStateMachine({
     processFrame,
     reset,
     setThreshold,
+    setPlaybackActive,
     getSnapshot
   };
 }
 
 export function createVadDetector({
   energyThreshold = 0.045,
-  minSpeechMs = 240,
-  silenceHoldMs = 450,
+  minSpeechMs = 220,
+  silenceHoldMs = 850,
   cooldownMs = 650,
+  playbackThresholdMultiplier = 1.85,
+  playbackMinSpeechMultiplier = 1.5,
+  playbackMinSpeechMs = null,
   onSpeechStart = () => {},
   onSpeechEnd = () => {},
   onStateChange = () => {},
@@ -110,6 +210,9 @@ export function createVadDetector({
     minSpeechMs,
     silenceHoldMs,
     cooldownMs,
+    playbackThresholdMultiplier,
+    playbackMinSpeechMultiplier,
+    playbackMinSpeechMs,
     onSpeechStart,
     onSpeechEnd
   });
@@ -289,6 +392,14 @@ export function createVadDetector({
     return fsm.setThreshold(val);
   }
 
+  function setPlaybackActive(isPlaying) {
+    return fsm.setPlaybackActive(isPlaying);
+  }
+
+  function processFrame(rms, nowMs) {
+    return fsm.processFrame(rms, nowMs);
+  }
+
   function getState() {
     return {
       listening,
@@ -305,6 +416,8 @@ export function createVadDetector({
     stop,
     isListening,
     setThreshold,
+    setPlaybackActive,
+    processFrame,
     getState,
     dispose
   };

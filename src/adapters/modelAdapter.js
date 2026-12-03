@@ -167,12 +167,35 @@ function normalizeSceneState(sceneState) {
   return { sceneId, pose, nightAmbience };
 }
 
+const IMAGE_DATA_URL_RE = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/;
+
+function isValidImageDataUrl(value) {
+  return typeof value === 'string' && IMAGE_DATA_URL_RE.test(value.trim());
+}
+
+function isValidMultimodalPart(part) {
+  if (!part || typeof part !== 'object') return false;
+  if (part.type === 'text') {
+    return typeof part.text === 'string' && part.text.trim().length > 0;
+  }
+  if (part.type === 'image_url') {
+    const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+    return typeof url === 'string' && url.trim().length > 0;
+  }
+  return false;
+}
+
 function isSendableChatMessage(msg) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.deleted === true || msg.isDraft === true || msg.draft === true) return false;
   if (msg.role !== 'user' && msg.role !== 'assistant') return false;
-  if (typeof msg.content !== 'string') return false;
-  return msg.content.trim().length > 0;
+  if (typeof msg.content === 'string') {
+    return msg.content.trim().length > 0;
+  }
+  if (Array.isArray(msg.content)) {
+    return msg.content.some(isValidMultimodalPart);
+  }
+  return false;
 }
 
 /**
@@ -180,6 +203,8 @@ function isSendableChatMessage(msg) {
  * - Filters out deleted/unconfirmed memories and caps at maxMemories.
  * - Injects compact scene state (sceneId, pose, nightAmbience).
  * - Trims recentMessages to at most maxTurns * 2 messages (maxTurns turns).
+ * - Optionally attaches a single-turn pendingImage to the latest user message in standard
+ *   OpenAI/DeepSeek multimodal array format (never persisted to archive).
  * - Never includes drafts or full unbounded history.
  */
 export function buildBoundedContext({
@@ -189,7 +214,8 @@ export function buildBoundedContext({
   confirmedMemories = [],
   recentMessages = [],
   maxMemories = 12,
-  maxTurns = 8
+  maxTurns = 8,
+  pendingImage = null
 } = {}) {
   const safeMaxMemories = Number.isFinite(maxMemories) ? Math.max(0, Math.floor(maxMemories)) : 12;
   const safeMaxTurns = Number.isFinite(maxTurns) ? Math.max(0, Math.floor(maxTurns)) : 8;
@@ -223,29 +249,81 @@ export function buildBoundedContext({
 
   const maxMessageCount = safeMaxTurns * 2;
   const boundedRecent = maxMessageCount > 0
-    ? validRecent.slice(-maxMessageCount).map((m) => ({ role: m.role, content: m.content }))
+    ? validRecent.slice(-maxMessageCount).map((m) => ({
+      role: m.role,
+      content: Array.isArray(m.content) ? m.content.map((part) => ({ ...part })) : m.content
+    }))
     : [];
+
+  const pendingImageUrl = (pendingImage && typeof pendingImage === 'object' && isValidImageDataUrl(pendingImage.dataUrl))
+    ? pendingImage.dataUrl.trim()
+    : null;
+  const hasImage = Boolean(pendingImageUrl);
+
+  if (hasImage) {
+    const imagePart = {
+      type: 'image_url',
+      image_url: { url: pendingImageUrl }
+    };
+    let lastUserIdx = -1;
+    for (let i = boundedRecent.length - 1; i >= 0; i -= 1) {
+      if (boundedRecent[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+
+    if (lastUserIdx !== -1) {
+      const targetMsg = boundedRecent[lastUserIdx];
+      if (Array.isArray(targetMsg.content)) {
+        targetMsg.content = [...targetMsg.content, imagePart];
+      } else {
+        targetMsg.content = [
+          { type: 'text', text: String(targetMsg.content) },
+          imagePart
+        ];
+      }
+    } else {
+      boundedRecent.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: '看看这张画面' },
+          imagePart
+        ]
+      });
+    }
+  }
 
   const memoryCount = activeMemories.length;
   const messageCount = boundedRecent.length;
   const turnCount = messageCount > 0 ? Math.min(safeMaxTurns, Math.ceil(messageCount / 2)) : 0;
 
-  const summaryText = `本轮发送：角色设定 + ${memoryCount}条已确认记忆 + 最近${turnCount}轮对话（草稿不上传）`;
+  const baseSummaryText = `本轮发送：角色设定 + ${memoryCount}条已确认记忆 + 最近${turnCount}轮对话（草稿不上传）`;
+  const summaryText = hasImage
+    ? `${baseSummaryText} + 1张本轮画面（不存档案）`
+    : baseSummaryText;
 
   const messages = [
     { role: 'system', content: systemSections.join('\n\n') },
     ...boundedRecent
   ];
 
+  const outboundSummary = {
+    memoryCount,
+    messageCount,
+    turnCount,
+    sceneId: compactScene.sceneId,
+    hasImage,
+    summaryText
+  };
+
+  if (hasImage && typeof pendingImage.source === 'string' && pendingImage.source.trim()) {
+    outboundSummary.imageSource = pendingImage.source.trim();
+  }
+
   return {
     messages,
-    outboundSummary: {
-      memoryCount,
-      messageCount,
-      turnCount,
-      sceneId: compactScene.sceneId,
-      summaryText
-    }
+    outboundSummary
   };
 }
 

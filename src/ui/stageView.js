@@ -60,9 +60,9 @@ export function createStageView({
           <button type="button" class="mode-btn active" data-role="mode-25d" aria-pressed="true">Q版2.5D</button>
           <button type="button" class="mode-btn" data-role="mode-vrm" aria-pressed="false">3D具身</button>
         </div>
-        <button type="button" class="pill-toggle" data-role="vad-toggle" aria-pressed="false" title="开启后可用说话声音随时打断小涛播报（默认关闭，不会自动申请麦克风）">
+        <button type="button" class="pill-toggle" data-role="vad-toggle" aria-pressed="false" title="开启免按键连续通话：说话自动打断、停顿自动识别发送（默认关闭）">
           <span class="pill-dot" aria-hidden="true"></span>
-          <span>语音打断</span>
+          <span data-role="vad-toggle-label">免提通话</span>
         </button>
         <button type="button" class="pill-toggle" data-role="rain-toggle" aria-pressed="false" title="点击开启或关闭窗外轻雨与交互短音效（默认静音）">
           <span class="pill-dot" aria-hidden="true"></span>
@@ -85,6 +85,7 @@ export function createStageView({
       <div class="stage-vrm-overlay hidden" data-role="vrm-overlay">
         <div class="stage-vrm-status" data-role="vrm-status">3D 具身</div>
         <div class="stage-vrm-actions">
+          <button type="button" class="vrm-load-btn" data-role="vrm-reset-btn" title="重置 3D 镜头视角">重置视角</button>
           <button type="button" class="vrm-load-btn" data-role="vrm-load-btn" title="载入本地 .vrm 模型文件，也可直接拖拽到画布">载入本地 .vrm</button>
           <input type="file" accept=".vrm" class="hidden" data-role="vrm-file-input" />
         </div>
@@ -556,6 +557,37 @@ export function createStageView({
     render();
   }
 
+  const HANDS_FREE_LABELS = {
+    idle: '免提通话',
+    listening: '免提聆听',
+    recording: '收音中...',
+    recognizing: '识别中...',
+    responding: '通话中'
+  };
+
+  function setHandsFreeState(callState = 'idle') {
+    const labelEl = container.querySelector('[data-role="vad-toggle-label"]');
+    const active = callState !== 'idle';
+    currentState.vadListening = active;
+    if (labelEl) {
+      labelEl.textContent = HANDS_FREE_LABELS[callState] || '免提通话';
+    }
+    render();
+  }
+
+  function resetCamera() {
+    avatarManager.resetCamera();
+  }
+
+  function setTransparentBackground(enabled) {
+    avatarManager.setTransparentBackground(enabled);
+  }
+
+  const vrmResetBtn = container.querySelector('[data-role="vrm-reset-btn"]');
+  vrmResetBtn?.addEventListener('click', () => {
+    avatarManager.resetCamera();
+  });
+
   function getAvatarMode() {
     return avatarManager.getMode();
   }
@@ -587,6 +619,9 @@ export function createStageView({
     playMotion,
     setGaze,
     setVadListening,
+    setHandsFreeState,
+    resetCamera,
+    setTransparentBackground,
     getPortraitSlot,
     dispose
   };
