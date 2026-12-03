@@ -1,62 +1,34 @@
-// Minimal compact stage view for Episode 1 (雨夜归家).
-// Renders the 3-pose Xiaotao card (with reserved H3 portrait slot),
-// catchupHint banner, and two lightweight toggles (night ambience & local draft watch).
+// Compact stage view for Episode 1 (雨夜归家) — H3 Route A upgrade.
+// Renders official 3-pose Q-version Xiaotao portraits (idle / towel / soft) with
+// GPU-accelerated gentle breathing, opt-in rain audio toggle (default muted),
+// night ambience toggle, local draft watch, and next-open catchup note card.
 
 import { STAGE_POSES } from '../config/scenes.js';
 
-const POSE_META = Object.freeze({
-  idle: {
-    short: '待机',
-    code: 'IDLE',
-    svg: `<svg viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
-      <circle cx="32" cy="30" r="18" fill="#f7dec8" stroke="#3a2f27" stroke-width="2.2"/>
-      <path d="M14 27c2-11 10-16 18-16s16 5 18 16c-5-4-11-5-18-5s-13 1-18 5z" fill="#2b2623"/>
-      <circle cx="25" cy="31" r="2.2" fill="#2b2623"/>
-      <circle cx="39" cy="31" r="2.2" fill="#2b2623"/>
-      <path d="M27 38c3 2 7 2 10 0" fill="none" stroke="#3a2f27" stroke-width="2" stroke-linecap="round"/>
-      <path d="M18 56c2-7 8-10 14-10s12 3 14 10" fill="#d9cfc2" stroke="#3a2f27" stroke-width="2"/>
-      <circle cx="51" cy="14" r="4" fill="#f5c469" opacity="0.9"/>
-    </svg>`
-  },
-  towel: {
-    short: '递毛巾',
-    code: 'TOWEL',
-    svg: `<svg viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
-      <circle cx="30" cy="30" r="18" fill="#f7dec8" stroke="#3a2f27" stroke-width="2.2"/>
-      <path d="M12 27c2-11 10-16 18-16s16 5 18 16c-5-4-11-5-18-5s-13 1-18 5z" fill="#2b2623"/>
-      <path d="M20 27l6 2M40 27l-6 2" stroke="#2b2623" stroke-width="2.2" stroke-linecap="round"/>
-      <circle cx="24" cy="32" r="2.1" fill="#2b2623"/>
-      <circle cx="36" cy="32" r="2.1" fill="#2b2623"/>
-      <path d="M26 39c3-1.5 5-1.5 8 0" fill="none" stroke="#3a2f27" stroke-width="2" stroke-linecap="round"/>
-      <ellipse cx="19" cy="35" rx="2.6" ry="1.4" fill="#e88a78" opacity="0.55"/>
-      <ellipse cx="41" cy="35" rx="2.6" ry="1.4" fill="#e88a78" opacity="0.55"/>
-      <rect x="40" y="39" width="16" height="14" rx="4" fill="#fffaf2" stroke="#8a6d4b" stroke-width="2"/>
-      <path d="M44 44h8M44 48h6" stroke="#c8ab84" stroke-width="1.8" stroke-linecap="round"/>
-      <path d="M16 56c2-7 8-10 14-10s10 2 12 7" fill="#d9cfc2" stroke="#3a2f27" stroke-width="2"/>
-    </svg>`
-  },
-  soft: {
-    short: '放低声音',
-    code: 'SOFT',
-    svg: `<svg viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
-      <circle cx="32" cy="31" r="18" fill="#f7dec8" stroke="#3a2f27" stroke-width="2.2"/>
-      <path d="M14 28c2-11 10-16 18-16s16 5 18 16c-5-4-11-5-18-5s-13 1-18 5z" fill="#2b2623"/>
-      <path d="M22 32c1.8-1.8 4.2-1.8 6 0M36 32c1.8-1.8 4.2-1.8 6 0" fill="none" stroke="#2b2623" stroke-width="2.2" stroke-linecap="round"/>
-      <path d="M28 39c2.5 1.8 5.5 1.8 8 0" fill="none" stroke="#3a2f27" stroke-width="2" stroke-linecap="round"/>
-      <ellipse cx="21" cy="36" rx="3" ry="1.6" fill="#e88a78" opacity="0.65"/>
-      <ellipse cx="43" cy="36" rx="3" ry="1.6" fill="#e88a78" opacity="0.65"/>
-      <path d="M18 56c2-7 8-10 14-10s12 3 14 10" fill="#d9cfc2" stroke="#3a2f27" stroke-width="2"/>
-      <path d="M51 22c2 2 2 5 0 7M55 19c3 3.5 3 9.5 0 13" fill="none" stroke="#d99a5b" stroke-width="1.8" stroke-linecap="round"/>
-    </svg>`
-  }
+const POSE_SHORT = Object.freeze({
+  idle: '待机',
+  towel: '递毛巾',
+  soft: '轻声'
 });
 
 const POSE_ORDER = Object.freeze(['idle', 'towel', 'soft']);
 
+function buildPortraitMarkup(poseKey) {
+  const pose = STAGE_POSES[poseKey] || STAGE_POSES.idle;
+  const alt = `小涛 · ${pose.label}`;
+  return `<picture class="stage-portrait-picture" data-pose-pic="${poseKey}">
+    <source srcset="${pose.imageWebp}" type="image/webp" />
+    <img class="stage-portrait-img" src="${pose.imageJpg}" alt="${alt}" width="56" height="56" decoding="async" />
+  </picture>`;
+}
+
 export function createStageView({
   container,
   onToggleNightAmbience = () => {},
-  onToggleDraftWatch = () => {}
+  onToggleRainAudio = () => {},
+  onToggleDraftWatch = () => {},
+  onPoseRendered = () => {},
+  onSaveWeatherCity = () => {}
 } = {}) {
   if (!container) {
     throw new Error('createStageView requires a container element');
@@ -66,41 +38,59 @@ export function createStageView({
     sceneTitle: '第一集 · 雨夜归家',
     pose: 'towel',
     nightAmbience: false,
+    rainAudioEnabled: false,
     draftWatchEnabled: true,
     isWatchingDraft: false,
-    catchupHint: null,
-    catchupDismissed: false
+    catchupCard: null, // { id, tag, actionBeat, noteText, weatherBadge } or legacy string via catchupHint
+    catchupDismissed: false,
+    weatherCity: ''
   };
 
   let lastRenderedPose = null;
+  let cityFormOpen = false;
+  let portraitZoomOpen = false;
+
+  // Preload all 3 pose portraits so switching has zero flicker on mobile
+  if (typeof Image !== 'undefined') {
+    for (const key of POSE_ORDER) {
+      const preload = new Image();
+      preload.src = STAGE_POSES[key].imageWebp;
+    }
+  }
 
   container.innerHTML = `
     <div class="stage-rain-layer" aria-hidden="true"></div>
     <div class="stage-top">
       <div class="stage-scene-tag" data-role="scene-title"></div>
       <div class="stage-toggles">
+        <button type="button" class="pill-toggle" data-role="rain-toggle" aria-pressed="false" title="点击开启或关闭窗外轻雨与交互短音效（默认静音）">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span>轻雨声</span>
+        </button>
         <button type="button" class="pill-toggle" data-role="night-toggle" aria-pressed="false">
           <span class="pill-dot" aria-hidden="true"></span>
-          <span>夜间暖氛围</span>
+          <span>暖灯夜雨</span>
         </button>
         <button type="button" class="pill-toggle" data-role="watch-toggle" aria-pressed="true">
           <span class="pill-dot" aria-hidden="true"></span>
-          <span>输入轻注视</span>
+          <span>轻注视</span>
         </button>
       </div>
     </div>
     <div class="stage-card" data-role="stage-card" data-pose="towel">
-      <div
+      <button
+        type="button"
         class="stage-portrait-slot"
         data-slot="xiaotao-portrait"
         data-pose="towel"
-        aria-label="小涛状态立绘"
-      ></div>
+        aria-label="查看小涛当前立绘"
+        title="点击查看大图"
+      ></button>
       <div class="stage-info">
         <div class="stage-pose-row">
           <span class="stage-pose-badge" data-role="pose-label"></span>
           <div class="stage-pose-dots" data-role="pose-dots" aria-hidden="true">
-            ${POSE_ORDER.map((id) => `<span class="pose-chip" data-pose-chip="${id}">${POSE_META[id].short}</span>`).join('')}
+            ${POSE_ORDER.map((id) => `<span class="pose-chip" data-pose-chip="${id}">${POSE_SHORT[id]}</span>`).join('')}
           </div>
         </div>
         <div class="stage-caption" data-role="pose-caption"></div>
@@ -111,13 +101,39 @@ export function createStageView({
       <span>小涛正看着你：慢慢说，我在听（草稿仅留本机）</span>
     </div>
     <div class="stage-catchup hidden" data-role="catchup-box">
-      <span data-role="catchup-text"></span>
-      <button type="button" class="stage-catchup-close" data-role="catchup-close" aria-label="关闭提示">×</button>
+      <div class="stage-catchup-main">
+        <div class="stage-catchup-head">
+          <span class="stage-catchup-tag" data-role="catchup-tag">玄关小纸条</span>
+          <span class="stage-catchup-weather hidden" data-role="catchup-weather"></span>
+          <button type="button" class="stage-city-btn" data-role="city-btn">城市天气</button>
+        </div>
+        <div class="stage-catchup-beat hidden" data-role="catchup-beat"></div>
+        <div class="stage-catchup-text" data-role="catchup-text"></div>
+        <form class="stage-city-form hidden" data-role="city-form">
+          <input
+            type="text"
+            class="stage-city-input"
+            data-role="city-input"
+            placeholder="可选填城市名（如 上海），留空关闭"
+            maxlength="24"
+            autocomplete="off"
+          />
+          <button type="submit" class="stage-city-save">保存</button>
+        </form>
+      </div>
+      <button type="button" class="stage-catchup-close" data-role="catchup-close" aria-label="收起纸条">×</button>
+    </div>
+    <div class="portrait-zoom-backdrop hidden" data-role="portrait-zoom" role="dialog" aria-modal="true" aria-label="小涛立绘大图">
+      <div class="portrait-zoom-card">
+        <div class="portrait-zoom-img-wrap" data-role="portrait-zoom-img"></div>
+        <div class="portrait-zoom-caption" data-role="portrait-zoom-caption"></div>
+      </div>
     </div>
   `;
 
   const els = {
     sceneTitle: container.querySelector('[data-role="scene-title"]'),
+    rainToggle: container.querySelector('[data-role="rain-toggle"]'),
     nightToggle: container.querySelector('[data-role="night-toggle"]'),
     watchToggle: container.querySelector('[data-role="watch-toggle"]'),
     stageCard: container.querySelector('[data-role="stage-card"]'),
@@ -127,8 +143,17 @@ export function createStageView({
     poseChips: Array.from(container.querySelectorAll('[data-pose-chip]')),
     watchLine: container.querySelector('[data-role="watch-line"]'),
     catchupBox: container.querySelector('[data-role="catchup-box"]'),
+    catchupTag: container.querySelector('[data-role="catchup-tag"]'),
+    catchupWeather: container.querySelector('[data-role="catchup-weather"]'),
+    catchupBeat: container.querySelector('[data-role="catchup-beat"]'),
     catchupText: container.querySelector('[data-role="catchup-text"]'),
-    catchupClose: container.querySelector('[data-role="catchup-close"]')
+    catchupClose: container.querySelector('[data-role="catchup-close"]'),
+    cityBtn: container.querySelector('[data-role="city-btn"]'),
+    cityForm: container.querySelector('[data-role="city-form"]'),
+    cityInput: container.querySelector('[data-role="city-input"]'),
+    portraitZoom: container.querySelector('[data-role="portrait-zoom"]'),
+    portraitZoomImg: container.querySelector('[data-role="portrait-zoom-img"]'),
+    portraitZoomCaption: container.querySelector('[data-role="portrait-zoom-caption"]')
   };
 
   function applyAmbience(enabled) {
@@ -140,20 +165,27 @@ export function createStageView({
     }
   }
 
+  function renderPortraitZoom(poseKey, poseInfo) {
+    if (!portraitZoomOpen) return;
+    els.portraitZoomImg.innerHTML = buildPortraitMarkup(poseKey);
+    els.portraitZoomCaption.textContent = `${poseInfo.label} · ${poseInfo.caption}`;
+  }
+
   function render() {
     const poseKey = Object.prototype.hasOwnProperty.call(STAGE_POSES, currentState.pose)
       ? currentState.pose
       : 'idle';
     const poseInfo = STAGE_POSES[poseKey];
-    const meta = POSE_META[poseKey] || POSE_META.idle;
 
     const showWatch = Boolean(currentState.draftWatchEnabled && currentState.isWatchingDraft);
     const displayPoseKey = showWatch ? 'soft' : poseKey;
-    const displayMeta = POSE_META[displayPoseKey] || meta;
+    const displayPoseInfo = STAGE_POSES[displayPoseKey] || poseInfo;
 
     els.sceneTitle.textContent = currentState.nightAmbience
       ? `${currentState.sceneTitle || '第一集 · 雨夜归家'} · 暖灯夜雨`
       : (currentState.sceneTitle || '第一集 · 雨夜归家');
+
+    els.rainToggle.setAttribute('aria-pressed', String(Boolean(currentState.rainAudioEnabled)));
     els.nightToggle.setAttribute('aria-pressed', String(Boolean(currentState.nightAmbience)));
     els.watchToggle.setAttribute('aria-pressed', String(Boolean(currentState.draftWatchEnabled)));
 
@@ -161,12 +193,20 @@ export function createStageView({
     els.stageCard.classList.toggle('is-watching', showWatch);
 
     if (lastRenderedPose !== displayPoseKey) {
+      const prevPose = lastRenderedPose;
       els.portraitSlot.dataset.pose = displayPoseKey;
-      els.portraitSlot.innerHTML = displayMeta.svg;
+      els.portraitSlot.innerHTML = buildPortraitMarkup(displayPoseKey);
       els.stageCard.classList.remove('pose-pop');
       void els.stageCard.offsetWidth;
       els.stageCard.classList.add('pose-pop');
       lastRenderedPose = displayPoseKey;
+      if (prevPose !== null) {
+        onPoseRendered(displayPoseKey, prevPose);
+      }
+    }
+
+    if (portraitZoomOpen) {
+      renderPortraitZoom(displayPoseKey, displayPoseInfo);
     }
 
     els.poseLabel.textContent = showWatch ? '轻声注视 · 等你开口' : poseInfo.label;
@@ -180,14 +220,39 @@ export function createStageView({
 
     els.watchLine.classList.toggle('hidden', !showWatch);
 
-    const hasCatchup = Boolean(currentState.catchupHint && !currentState.catchupDismissed);
+    const card = currentState.catchupCard;
+    const hasCatchup = Boolean(card && card.noteText && !currentState.catchupDismissed);
     els.catchupBox.classList.toggle('hidden', !hasCatchup);
     if (hasCatchup) {
-      els.catchupText.textContent = currentState.catchupHint;
+      els.catchupTag.textContent = card.tag || '玄关小纸条';
+      if (card.weatherBadge) {
+        els.catchupWeather.textContent = card.weatherBadge;
+        els.catchupWeather.classList.remove('hidden');
+      } else {
+        els.catchupWeather.textContent = '';
+        els.catchupWeather.classList.add('hidden');
+      }
+      if (card.actionBeat) {
+        els.catchupBeat.textContent = card.actionBeat;
+        els.catchupBeat.classList.remove('hidden');
+      } else {
+        els.catchupBeat.textContent = '';
+        els.catchupBeat.classList.add('hidden');
+      }
+      els.catchupText.textContent = card.noteText;
+      els.cityBtn.textContent = currentState.weatherCity ? `城市：${currentState.weatherCity}` : '可选天气';
+      els.cityForm.classList.toggle('hidden', !cityFormOpen);
+      if (cityFormOpen && document.activeElement !== els.cityInput) {
+        els.cityInput.value = currentState.weatherCity || '';
+      }
     }
 
     applyAmbience(Boolean(currentState.nightAmbience));
   }
+
+  els.rainToggle.addEventListener('click', () => {
+    onToggleRainAudio(!currentState.rainAudioEnabled);
+  });
 
   els.nightToggle.addEventListener('click', () => {
     onToggleNightAmbience(!currentState.nightAmbience);
@@ -203,8 +268,48 @@ export function createStageView({
 
   els.catchupClose.addEventListener('click', () => {
     currentState.catchupDismissed = true;
+    cityFormOpen = false;
     render();
   });
+
+  els.cityBtn.addEventListener('click', () => {
+    cityFormOpen = !cityFormOpen;
+    render();
+    if (cityFormOpen) {
+      els.cityInput.value = currentState.weatherCity || '';
+      els.cityInput.focus();
+    }
+  });
+
+  els.cityForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const city = els.cityInput.value.trim();
+    cityFormOpen = false;
+    currentState.weatherCity = city;
+    render();
+    onSaveWeatherCity(city);
+  });
+
+  els.portraitSlot.addEventListener('click', () => {
+    portraitZoomOpen = true;
+    const poseKey = lastRenderedPose || currentState.pose || 'towel';
+    renderPortraitZoom(poseKey, STAGE_POSES[poseKey] || STAGE_POSES.towel);
+    els.portraitZoom.classList.remove('hidden');
+  });
+
+  els.portraitZoom.addEventListener('click', () => {
+    portraitZoomOpen = false;
+    els.portraitZoom.classList.add('hidden');
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && portraitZoomOpen) {
+        portraitZoomOpen = false;
+        els.portraitZoom.classList.add('hidden');
+      }
+    });
+  }
 
   function update(patch = {}) {
     if (typeof patch.sceneTitle === 'string') {
@@ -216,6 +321,9 @@ export function createStageView({
     if (typeof patch.nightAmbience === 'boolean') {
       currentState.nightAmbience = patch.nightAmbience;
     }
+    if (typeof patch.rainAudioEnabled === 'boolean') {
+      currentState.rainAudioEnabled = patch.rainAudioEnabled;
+    }
     if (typeof patch.draftWatchEnabled === 'boolean') {
       currentState.draftWatchEnabled = patch.draftWatchEnabled;
       if (!patch.draftWatchEnabled) {
@@ -225,8 +333,22 @@ export function createStageView({
     if (typeof patch.isWatchingDraft === 'boolean') {
       currentState.isWatchingDraft = patch.isWatchingDraft;
     }
-    if ('catchupHint' in patch) {
-      currentState.catchupHint = patch.catchupHint || null;
+    if (typeof patch.weatherCity === 'string') {
+      currentState.weatherCity = patch.weatherCity;
+    }
+    if ('catchupCard' in patch) {
+      currentState.catchupCard = patch.catchupCard || null;
+      currentState.catchupDismissed = false;
+    } else if ('catchupHint' in patch) {
+      currentState.catchupCard = patch.catchupHint
+        ? {
+            id: 'legacy_hint',
+            tag: '玄关小纸条',
+            actionBeat: '',
+            noteText: patch.catchupHint,
+            weatherBadge: null
+          }
+        : null;
       currentState.catchupDismissed = false;
     }
     render();

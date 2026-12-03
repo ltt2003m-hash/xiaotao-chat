@@ -31,6 +31,14 @@ import { createDeepSeekTextAdapter } from './adapters/deepseekText.js';
 import { createRealtimeVoiceAdapter } from './adapters/realtimeVoice.js';
 import { createPlaybackEngine } from './runtime/playbackEngine.js';
 import { createDiagnostics } from './runtime/diagnostics.js';
+import { createAmbientAudio } from './runtime/ambientAudio.js';
+import {
+  clearSavedWeatherCity,
+  fetchOptionalCityWeather,
+  getSavedWeatherCity,
+  planCatchupMiniScene,
+  setSavedWeatherCity
+} from './core/catchupPlanner.js';
 import { createStageView } from './ui/stageView.js';
 import { createChatView } from './ui/chatView.js';
 import { createDrawerView } from './ui/drawerView.js';
@@ -341,12 +349,21 @@ async function bootstrap() {
     diagnostics
   });
 
+  const previousVisitedAt = loadedSession?.sceneSnapshot?.lastVisitedAt ?? null;
+  let weatherCity = getSavedWeatherCity();
+  let latestWeather = null;
+  const ambientAudio = createAmbientAudio();
+
   const urlScene = parseSceneFromUrl(window.location.search);
   const entryResult = kernel.enterScene({
     source: urlScene.source,
     sceneId: urlScene.sceneId,
     latestConfirmedMemory: confirmedMemories[0] || null
   });
+  // Opt-in audio rule: never autoplay on page load; always start muted until user click
+  if (kernel.getSnapshot().rainAudioEnabled) {
+    kernel.setPreference({ rainAudioEnabled: false });
+  }
 
   const deepseekAdapter = createDeepSeekTextAdapter();
   const realtimeVoice = createRealtimeVoiceAdapter({
@@ -861,11 +878,42 @@ async function bootstrap() {
     showToast('已退出离线只读模式');
   }
 
+  async function refreshCatchupMiniScene({ prevTs = previousVisitedAt, fetchWeather = false } = {}) {
+    if (fetchWeather && weatherCity) {
+      latestWeather = await fetchOptionalCityWeather(weatherCity);
+    }
+    const card = planCatchupMiniScene({
+      previousVisitedAt: prevTs,
+      latestConfirmedMemory: confirmedMemories[0] || null,
+      weather: weatherCity ? latestWeather : null
+    });
+    if (!offlineState.active) {
+      stageView?.update({
+        catchupCard: card,
+        weatherCity
+      });
+    }
+    return card;
+  }
+
   // Mount UI Views
   stageView = createStageView({
     container: els.stageContainer,
+    onToggleRainAudio: async (enabled) => {
+      const res = await ambientAudio.setEnabled(enabled);
+      kernel.setPreference({ rainAudioEnabled: res.enabled });
+      stageView.update({ rainAudioEnabled: res.enabled });
+      if (enabled && !res.supported) {
+        showToast('当前浏览器不支持轻雨声音效');
+      } else if (res.enabled) {
+        showToast('已开启窗外轻雨与交互微音效');
+      } else {
+        showToast('已关闭轻雨声');
+      }
+    },
     onToggleNightAmbience: (enabled) => {
       kernel.setPreference({ nightAmbience: enabled });
+      ambientAudio.playCue('pose');
       persistSessionSafe({ eventId: createId('pref_night') }).catch(() => {});
     },
     onToggleDraftWatch: (enabled) => {
@@ -874,6 +922,20 @@ async function bootstrap() {
         chatView?.resetDraftWatch();
       }
       persistSessionSafe({ eventId: createId('pref_watch') }).catch(() => {});
+    },
+    onPoseRendered: () => {
+      ambientAudio.playCue('pose');
+    },
+    onSaveWeatherCity: async (city) => {
+      weatherCity = setSavedWeatherCity(city);
+      latestWeather = null;
+      if (!weatherCity) {
+        await refreshCatchupMiniScene({ fetchWeather: false });
+        showToast('已关闭可选城市天气');
+        return;
+      }
+      showToast(`已设置可选城市：${weatherCity}`);
+      await refreshCatchupMiniScene({ fetchWeather: true });
     }
   });
 
@@ -900,6 +962,7 @@ async function bootstrap() {
       try {
         await memoryStore.addConfirmedMemory({ text, tags, sourceTurnId });
         confirmedMemories = await memoryStore.listConfirmedMemories({ includeDeleted: false });
+        ambientAudio.playCue('memory');
         refreshOutboundSummary();
         syncDrawerData();
         showToast('已写入「已确认记忆」');
@@ -1201,6 +1264,10 @@ async function bootstrap() {
 
       await memoryStore.clearAllData();
       clearApiKey();
+      clearSavedWeatherCity();
+      weatherCity = '';
+      latestWeather = null;
+      await ambientAudio.setEnabled(false);
       for (const legacyKey of LEGACY_HISTORY_KEYS) {
         try {
           window.localStorage.removeItem(legacyKey);
@@ -1227,8 +1294,10 @@ async function bootstrap() {
         sceneTitle: freshEntry.state.sceneTitle,
         pose: freshEntry.state.pose,
         nightAmbience: freshEntry.state.nightAmbience,
+        rainAudioEnabled: false,
         draftWatchEnabled: freshEntry.state.draftWatchEnabled,
-        catchupHint: null
+        weatherCity: '',
+        catchupCard: null
       });
       chatView.renderMessages(history, { episodeTitle: freshEntry.state.sceneTitle });
       refreshOutboundSummary();
@@ -1246,6 +1315,7 @@ async function bootstrap() {
       sceneTitle: snap.sceneTitle,
       pose: snap.pose,
       nightAmbience: snap.nightAmbience,
+      rainAudioEnabled: snap.rainAudioEnabled,
       draftWatchEnabled: snap.draftWatchEnabled
     });
     syncHeaderAndKeyUI();
@@ -1272,6 +1342,7 @@ async function bootstrap() {
   });
 
   els.openDrawerBtn?.addEventListener('click', () => {
+    ambientAudio.playCue('paper');
     syncDrawerData();
     drawerView.open();
   });
@@ -1297,10 +1368,17 @@ async function bootstrap() {
     });
     await persistSessionSafe({ eventId: createId('reset_save') });
 
+    const resetCard = planCatchupMiniScene({
+      previousVisitedAt: Date.now() - 1000,
+      latestConfirmedMemory: confirmedMemories[0] || null,
+      weather: weatherCity ? latestWeather : null
+    });
+
     stageView.update({
       sceneTitle: reEntered.state.sceneTitle,
       pose: reEntered.state.pose,
-      catchupHint: reEntered.catchupHint
+      catchupCard: resetCard,
+      weatherCity
     });
     chatView.renderMessages(history, { episodeTitle: reEntered.state.sceneTitle });
     refreshOutboundSummary();
@@ -1374,17 +1452,33 @@ async function bootstrap() {
   });
 
   // Initial render & persist opening state if needed
+  const initialCatchup = planCatchupMiniScene({
+    previousVisitedAt,
+    latestConfirmedMemory: confirmedMemories[0] || null,
+    weather: null
+  });
+
   stageView.update({
     sceneTitle: entryResult.state.sceneTitle,
-    pose: entryResult.state.pose,
+    pose: initialCatchup?.poseHint || entryResult.state.pose,
     nightAmbience: entryResult.state.nightAmbience,
+    rainAudioEnabled: false,
     draftWatchEnabled: entryResult.state.draftWatchEnabled,
-    catchupHint: entryResult.catchupHint
+    weatherCity,
+    catchupCard: initialCatchup
   });
   chatView.renderMessages(history, { episodeTitle: entryResult.state.sceneTitle });
   refreshOutboundSummary();
   syncHeaderAndKeyUI({ autoTogglePanel: true });
   syncDrawerData();
+
+  if (weatherCity) {
+    refreshCatchupMiniScene({ prevTs: previousVisitedAt, fetchWeather: true }).catch(() => {});
+  }
+
+  window.addEventListener('beforeunload', () => {
+    ambientAudio.dispose();
+  });
 
   if (!loadedSession || !Array.isArray(loadedSession.messages) || loadedSession.messages.length === 0) {
     await persistSessionSafe({ eventId: createId('init_open') });

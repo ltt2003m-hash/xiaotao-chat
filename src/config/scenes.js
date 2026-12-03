@@ -6,17 +6,23 @@ export const STAGE_POSES = Object.freeze({
   idle: {
     id: 'idle',
     label: '待机 · 玄关守候',
-    caption: '系着素色围裙，在玄关暖灯下等你。'
+    caption: '系着素色围裙，在玄关暖灯下等你。',
+    imageWebp: './assets/xiaotao-idle.webp',
+    imageJpg: './assets/xiaotao-idle.jpg'
   },
   towel: {
     id: 'towel',
     label: '递毛巾 · 嘴硬手忙',
-    caption: '板着脸把烘热的干毛巾往你头上一搭。'
+    caption: '板着脸把烘热的干毛巾往你头上一搭。',
+    imageWebp: './assets/xiaotao-towel.webp',
+    imageJpg: './assets/xiaotao-towel.jpg'
   },
   soft: {
     id: 'soft',
     label: '放低声音 · 卸下架势',
-    caption: '收起所有古风威仪，轻声凑近听你说。'
+    caption: '收起所有古风威仪，轻声凑近听你说。',
+    imageWebp: './assets/xiaotao-soft.webp',
+    imageJpg: './assets/xiaotao-soft.jpg'
   }
 });
 
