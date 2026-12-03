@@ -292,21 +292,23 @@ export function createChatView({
 
     const val = inputEl.value;
     const trimmed = val.trim();
+    const prevLength = lastDraftLength;
     const isDelete =
       (typeof e.inputType === 'string' && e.inputType.toLowerCase().includes('delete')) ||
-      val.length < lastDraftLength;
+      val.length < prevLength;
     lastDraftLength = val.length;
 
     clearDraftTimers();
 
-    if (!trimmed) {
-      onDraftWatchChange(false);
+    // Deleting text (including clearing everything just typed) triggers local watch hold
+    if (isDelete && prevLength >= 2) {
+      onDraftWatchChange(true);
+      scheduleDraftWatchRelease();
       return;
     }
 
-    if (isDelete) {
-      onDraftWatchChange(true);
-      scheduleDraftWatchRelease();
+    if (!trimmed) {
+      onDraftWatchChange(false);
       return;
     }
 
@@ -315,11 +317,11 @@ export function createChatView({
       if (!isGenerating && !isOfflineReadOnly && inputEl.value.trim()) {
         onDraftWatchChange(true);
       }
-    }, PAUSE_WATCH_DELAY_MS);
+    }, 1100);
   });
 
   inputEl.addEventListener('blur', () => {
-    if (!inputEl.value.trim()) {
+    if (!inputEl.value.trim() && !releaseTimer) {
       resetDraftWatch();
     }
   });

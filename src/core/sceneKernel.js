@@ -560,10 +560,6 @@ export function createSceneKernel({
     let nextAction = null;
     if (spec && spec.finishAction && spec.finishAction !== completed.action) {
       nextAction = spec.finishAction;
-      const finishSpec = ALLOWED_ACTIONS[nextAction];
-      if (finishSpec) {
-        state.pose = finishSpec.pose;
-      }
       if (state.activeRunId === null) {
         state.interactionState = nextAction === 'listen' ? 'listening' : 'idle';
       }

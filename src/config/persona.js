@@ -63,6 +63,10 @@ export const OPENING_MESSAGE = `门一开，屋里那点热乎气混着姜汤味
 
 “大胆！下这么大的雨也不知道提前发句信儿让我下去接，就这么硬往回冲？”他皱着眉把毛巾往你头上一搭，嘴上凶巴巴的，手底下擦得却轻手轻脚，“鞋里进水没？赶紧脱了换拖鞋，我刚拿吹风机给你烘过，还热乎着呢。先别动，把头发擦干，不准忤逆。”`;
 
-// Optional lightweight output-tag hint for model adapters to drive the 3-state stage
-export const STAGE_ACTION_HINT = `【界面状态提示（仅内部协议，不要向用户解释）】
-可在每条回复的最开头加上一个极短状态标签，仅限三选一：[mood:idle]（待机/日常）、[mood:towel]（递毛巾/端汤/照顾）、[mood:soft]（放低声音/心疼哄人）。标签后紧接正常回复正文。`;
+// Lightweight output-tag protocol for model adapters to drive the 3-state stage
+export const STAGE_ACTION_HINT = `【界面动作协议（仅系统内部解析，会自动隐藏，绝不要向用户解释）】
+每次回复的最开头都必须先输出一个状态标签，从以下三项中选最贴合本轮语气与动作的一项：
+- [mood:towel]：递毛巾、端汤、端牛奶、换拖鞋、做家务、边照顾边嘴硬叮嘱时
+- [mood:soft]：察觉老婆累了、委屈、难过、沉默，放低声音温柔安抚或轻声陪着时
+- [mood:idle]：日常轻松斗嘴、应声、夸奖后强装镇定或平静守候时
+标签后直接紧跟小涛的自然回复正文。`;

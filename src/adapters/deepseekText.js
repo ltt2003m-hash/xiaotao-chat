@@ -114,6 +114,17 @@ export function createDeepSeekTextAdapter({
       onChunk?.(event);
     }
 
+    function inferFallbackMood(text) {
+      if (typeof text !== 'string' || !text.trim()) return null;
+      if (/(别难过|委屈|受气|过来靠|想哭|放低|轻声|我在|慢点说|抱抱|心疼|累坏|红了眼|别怕)/.test(text)) {
+        return 'soft';
+      }
+      if (/(毛巾|姜汤|排骨|热汤|拖鞋|擦干|端来|牛奶|被角|围裙|洗碗|厨房|吹风机|外套|热水|换鞋)/.test(text)) {
+        return 'towel';
+      }
+      return 'idle';
+    }
+
     function handleParsedResult(parsed) {
       if (!parsed) return;
       if (parsed.mood) {
@@ -121,6 +132,12 @@ export function createDeepSeekTextAdapter({
       }
       if (parsed.textDelta) {
         emitChunk(parsed.textDelta);
+        if (!actionEmitted && replyText.length >= 18) {
+          const inferred = inferFallbackMood(replyText);
+          if (inferred && inferred !== 'idle') {
+            emitAction(inferred);
+          }
+        }
       }
     }
 
@@ -332,6 +349,13 @@ export function createDeepSeekTextAdapter({
           code: 'empty_reply',
           reason: 'empty_reply'
         });
+      }
+
+      if (!actionEmitted && replyText.trim()) {
+        const inferred = inferFallbackMood(replyText);
+        if (inferred) {
+          emitAction(inferred);
+        }
       }
 
       return finishDone();
