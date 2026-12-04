@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -79,8 +80,28 @@ class LLMProviderError(RuntimeError):
         self.reason = reason
 
 
+_SECRET_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_SECRET_SK_RE = re.compile(r"sk-[A-Za-z0-9_-]{6,}", re.IGNORECASE)
+_SCHEME_WITH_SLASHES_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_NON_HTTP_BARE_SCHEME_RE = re.compile(
+    r"^(javascript|data|vbscript|mailto|blob|about|file|ftp|ws|wss):",
+    re.IGNORECASE,
+)
+_LOCAL_HOST_PREFIX_RE = re.compile(
+    r"^(localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0|host\.docker\.internal)(:\d+)?(/|$)",
+    re.IGNORECASE,
+)
+
+
+def _redact_secret_text(text: str) -> str:
+    if not text:
+        return ""
+    redacted = _SECRET_BEARER_RE.sub("[REDACTED]", text)
+    return _SECRET_SK_RE.sub("[REDACTED]", redacted)
+
+
 def format_http_error(status: int, detail: str = "") -> str:
-    clean = detail.strip()
+    clean = _redact_secret_text((detail or "").strip())
     if status == 401:
         return "服务端 LLM API Key 无效或已过期，请检查 .env 中的配置。"
     if status == 402:
@@ -95,9 +116,103 @@ def format_http_error(status: int, detail: str = "") -> str:
 def _is_local_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
-        return host in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+        return (
+            host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"}
+            or host.endswith(".localhost")
+        )
     except Exception:
         return False
+
+
+def _effective_port(parsed: urllib.parse.ParseResult) -> int | None:
+    if parsed.port is not None:
+        return parsed.port
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    if not url_a or not url_b:
+        return False
+    try:
+        pa = urllib.parse.urlparse(url_a)
+        pb = urllib.parse.urlparse(url_b)
+        if not pa.scheme or not pa.netloc or not pb.scheme or not pb.netloc:
+            return False
+        return (
+            pa.scheme.lower(),
+            (pa.hostname or "").lower(),
+            _effective_port(pa),
+        ) == (
+            pb.scheme.lower(),
+            (pb.hostname or "").lower(),
+            _effective_port(pb),
+        )
+    except Exception:
+        return False
+
+
+def normalize_chat_completions_url(raw_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL into a full /chat/completions endpoint."""
+    trimmed = (raw_url or "").strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return ""
+    if re.match(r"^https?://", trimmed, re.IGNORECASE):
+        pass
+    elif _SCHEME_WITH_SLASHES_RE.match(trimmed):
+        return ""
+    elif _NON_HTTP_BARE_SCHEME_RE.match(trimmed):
+        return ""
+    else:
+        if _LOCAL_HOST_PREFIX_RE.match(trimmed):
+            trimmed = f"http://{trimmed}"
+        else:
+            trimmed = f"https://{trimmed}"
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return ""
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return ""
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return ""
+        clean_path = (parsed.path or "").rstrip("/")
+        if clean_path.lower().endswith("/chat/completions"):
+            next_path = clean_path
+        elif not clean_path:
+            next_path = "/chat/completions" if host == "api.deepseek.com" else "/v1/chat/completions"
+        else:
+            next_path = f"{clean_path}/chat/completions"
+        return urllib.parse.urlunparse(parsed._replace(path=next_path))
+    except Exception:
+        return ""
+
+
+def messages_contain_image(messages: list[dict[str, Any]]) -> bool:
+    """Return True if any chat message carries a non-empty image_url content part."""
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "image_url" or "image_url" in part:
+                img = part.get("image_url")
+                url = img.get("url") if isinstance(img, dict) else img
+                if isinstance(url, str) and url.strip():
+                    return True
+    return False
 
 
 def _extract_sse_delta(raw_line: str) -> str | None:
@@ -152,13 +267,21 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         base_url: str = DEFAULT_DEEPSEEK_API_URL,
         api_key: str = "",
         default_model: str = DEFAULT_MODEL,
+        vision_base_url: str = "",
+        vision_api_key: str = "",
+        vision_model: str = "",
         timeout_sec: float = 45.0,
         provider_name: str = "openai_compat",
     ) -> None:
         self.name = provider_name
-        self._base_url = base_url.strip() or DEFAULT_DEEPSEEK_API_URL
+        self._base_url = normalize_chat_completions_url(base_url) or DEFAULT_DEEPSEEK_API_URL
         self._api_key = api_key.strip()
         self._default_model = default_model.strip() or DEFAULT_MODEL
+        self._vision_base_url = (
+            normalize_chat_completions_url(vision_base_url) if vision_base_url.strip() else ""
+        )
+        self._vision_api_key = vision_api_key.strip()
+        self._vision_model = vision_model.strip()
         self._timeout_sec = max(5.0, float(timeout_sec))
 
     @property
@@ -168,6 +291,35 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
     @property
     def is_configured(self) -> bool:
         return bool(self._api_key) or _is_local_url(self._base_url)
+
+    def _resolve_vision_key(self, target_url: str) -> str:
+        if self._vision_api_key:
+            return self._vision_api_key
+        if not self._vision_base_url or _same_origin(target_url, self._base_url):
+            return self._api_key
+        return ""
+
+    @property
+    def vision_configured(self) -> bool:
+        if not (self._vision_model or self._vision_base_url):
+            return False
+        target_url = self._vision_base_url or self._base_url
+        target_key = self._resolve_vision_key(target_url)
+        return bool(target_key) or _is_local_url(target_url)
+
+    def resolve_target(
+        self,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+    ) -> tuple[str, str, str, bool]:
+        """Resolve (target_url, target_api_key, target_model, is_vision_route) for a request."""
+        if messages_contain_image(messages) and (self._vision_model or self._vision_base_url):
+            target_url = self._vision_base_url or self._base_url
+            target_key = self._resolve_vision_key(target_url)
+            target_model = self._vision_model or (model or "").strip() or self._default_model
+            return target_url, target_key, target_model, True
+        target_model = (model or "").strip() or self._default_model
+        return self._base_url, self._api_key, target_model, False
 
     def _build_payload(self, messages: list[dict[str, Any]], model: str | None) -> dict[str, Any]:
         resolved_model = (model or "").strip() or self._default_model
@@ -180,13 +332,14 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             payload["reasoning_effort"] = "none"
         return payload
 
-    def _build_headers(self) -> dict[str, str]:
+    def _build_headers(self, api_key: str | None = None) -> dict[str, str]:
+        resolved_key = self._api_key if api_key is None else api_key
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
         }
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if resolved_key:
+            headers["Authorization"] = f"Bearer {resolved_key}"
         return headers
 
     async def stream_chat(
@@ -195,7 +348,8 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         *,
         model: str | None = None,
     ) -> AsyncIterator[str]:
-        if not self.is_configured:
+        target_url, target_key, target_model, _is_vision = self.resolve_target(messages, model)
+        if not (target_key or _is_local_url(target_url)):
             raise LLMProviderError(
                 "服务端未配置 LLM API Key（请在 server/.env 中设置 XIAOTAO_LLM_API_KEY 或切换本地 Ollama / mock 模式）。",
                 status=401,
@@ -203,19 +357,19 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                 reason="missing_api_key",
             )
 
-        payload = self._build_payload(messages, model)
-        headers = self._build_headers()
+        payload = self._build_payload(messages, target_model)
+        headers = self._build_headers(target_key)
 
         try:
             import httpx  # type: ignore
 
-            async for delta in self._stream_via_httpx(httpx, payload, headers):
+            async for delta in self._stream_via_httpx(httpx, payload, headers, target_url=target_url):
                 yield delta
             return
         except ImportError:
             pass
 
-        async for delta in self._stream_via_urllib(payload, headers):
+        async for delta in self._stream_via_urllib(payload, headers, target_url=target_url):
             yield delta
 
     async def _stream_via_httpx(
@@ -223,11 +377,14 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         httpx_mod: Any,
         payload: dict[str, Any],
         headers: dict[str, str],
+        *,
+        target_url: str | None = None,
     ) -> AsyncIterator[str]:
+        endpoint = target_url or self._base_url
         timeout = httpx_mod.Timeout(self._timeout_sec, connect=10.0)
         try:
             async with httpx_mod.AsyncClient(timeout=timeout) as client:
-                async with client.stream("POST", self._base_url, headers=headers, json=payload) as resp:
+                async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         body_bytes = await resp.aread()
                         detail = self._parse_error_detail(body_bytes)
@@ -256,7 +413,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
             raise
         except Exception as exc:
             raise LLMProviderError(
-                f"连接上游模型服务失败：{exc}",
+                f"连接上游模型服务失败：{_redact_secret_text(str(exc))}",
                 code="network_error",
                 reason="network_error",
             ) from exc
@@ -265,7 +422,10 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
         self,
         payload: dict[str, Any],
         headers: dict[str, str],
+        *,
+        target_url: str | None = None,
     ) -> AsyncIterator[str]:
+        endpoint = target_url or self._base_url
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         stop_event = threading.Event()
@@ -273,7 +433,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
 
         def _worker() -> None:
             req = urllib.request.Request(
-                self._base_url,
+                endpoint,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers=headers,
                 method="POST",
@@ -318,7 +478,7 @@ class OpenAICompatLLMProvider(BaseLLMProvider):
                 if stop_event.is_set():
                     return
                 err = LLMProviderError(
-                    f"连接上游模型服务失败：{exc}",
+                    f"连接上游模型服务失败：{_redact_secret_text(str(exc))}",
                     code="network_error",
                     reason="network_error",
                 )
@@ -454,6 +614,10 @@ def create_llm_provider_from_env() -> BaseLLMProvider:
         chunk_size = int(os.getenv("XIAOTAO_MOCK_CHUNK_SIZE", "4"))
         return MockLLMProvider(chunk_delay_ms=delay_ms, chunk_size=chunk_size)
 
+    vision_base_url = os.getenv("XIAOTAO_VISION_BASE_URL", "")
+    vision_api_key = os.getenv("XIAOTAO_VISION_API_KEY", "")
+    vision_model = os.getenv("XIAOTAO_VISION_MODEL", "")
+
     if provider_name == "ollama":
         base_url = os.getenv("XIAOTAO_LLM_BASE_URL", DEFAULT_OLLAMA_API_URL)
         model = os.getenv("XIAOTAO_LLM_MODEL", DEFAULT_OLLAMA_MODEL)
@@ -463,6 +627,9 @@ def create_llm_provider_from_env() -> BaseLLMProvider:
             base_url=base_url,
             api_key=api_key,
             default_model=model,
+            vision_base_url=vision_base_url,
+            vision_api_key=vision_api_key,
+            vision_model=vision_model,
             timeout_sec=timeout,
             provider_name="ollama",
         )
@@ -475,6 +642,9 @@ def create_llm_provider_from_env() -> BaseLLMProvider:
         base_url=base_url,
         api_key=api_key,
         default_model=model,
+        vision_base_url=vision_base_url,
+        vision_api_key=vision_api_key,
+        vision_model=vision_model,
         timeout_sec=timeout,
         provider_name="openai_compat",
     )

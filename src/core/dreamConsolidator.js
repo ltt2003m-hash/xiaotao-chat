@@ -15,10 +15,23 @@ import {
   filterTextAgainstTombstones,
   extractHeuristicCandidates
 } from './hermesMemory.js';
+import {
+  isLocalEndpoint,
+  normalizeChatCompletionsUrl
+} from '../adapters/modelAdapter.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const MAX_EPISODIC_SUMMARY_CHARS = 600;
+const DREAM_SECRET_BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const DREAM_SECRET_SK_RE = /sk-[A-Za-z0-9_-]{6,}/gi;
+
+function redactDreamErrorText(text) {
+  if (typeof text !== 'string' || !text) return '';
+  return sanitizeMemoryText(
+    text.replace(DREAM_SECRET_BEARER_RE, '[REDACTED]').replace(DREAM_SECRET_SK_RE, '[REDACTED]')
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Trigger Policy
@@ -601,7 +614,9 @@ export async function runDreamConsolidation({
     } catch (err) {
       // Gracefully fall back to deterministic local consolidator below
       usedLlm = false;
-      fallbackReason = err instanceof Error ? err.message : String(err || 'llm_error');
+      fallbackReason =
+        redactDreamErrorText(err instanceof Error ? err.message : String(err || 'llm_error')) ||
+        'llm_error';
     }
   }
 
@@ -726,6 +741,7 @@ export function deriveOpenAiCompatUrlFromWs(wsUrl) {
   try {
     const httpLike = raw.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
     const u = new URL(httpLike);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
     u.pathname = '/v1/chat/completions';
     u.search = '';
     u.hash = '';
@@ -745,7 +761,8 @@ export function deriveOpenAiCompatUrlFromWs(wsUrl) {
 export function createDreamLlmCaller({
   apiKey = '',
   model = 'deepseek-flash',
-  apiUrl = DEFAULT_DREAM_API_URL,
+  apiUrl = '',
+  baseUrl = '',
   wsEnabled = false,
   wsUrl = '',
   fetchImpl = globalThis.fetch,
@@ -754,9 +771,20 @@ export function createDreamLlmCaller({
   const normalizedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
   const compatUrl = wsEnabled ? deriveOpenAiCompatUrlFromWs(wsUrl) : '';
   const useCompatBackend = Boolean(wsEnabled && compatUrl);
-  const endpoint = useCompatBackend ? compatUrl : (typeof apiUrl === 'string' && apiUrl.trim() ? apiUrl.trim() : DEFAULT_DREAM_API_URL);
+  const explicitDirectUrl =
+    (typeof apiUrl === 'string' && apiUrl.trim()) ||
+    (typeof baseUrl === 'string' && baseUrl.trim()) ||
+    '';
+  const normalizedDirectUrl = explicitDirectUrl
+    ? normalizeChatCompletionsUrl(explicitDirectUrl, { fallback: '' })
+    : DEFAULT_DREAM_API_URL;
+  if (!useCompatBackend && !normalizedDirectUrl) {
+    return null;
+  }
+  const endpoint = useCompatBackend ? compatUrl : normalizedDirectUrl;
+  const isLocalDirect = !useCompatBackend && isLocalEndpoint(endpoint);
 
-  if (!useCompatBackend && !normalizedKey) {
+  if (!useCompatBackend && !isLocalDirect && !normalizedKey) {
     return null;
   }
   if (typeof fetchImpl !== 'function') {
@@ -805,7 +833,8 @@ export function createDreamLlmCaller({
         } catch {
           detail = await res.text().catch(() => '');
         }
-        const err = new Error(`Dream LLM HTTP ${res.status}${detail ? `: ${detail.slice(0, 120)}` : ''}`);
+        const safeDetail = redactDreamErrorText(detail);
+        const err = new Error(`Dream LLM HTTP ${res.status}${safeDetail ? `: ${safeDetail.slice(0, 120)}` : ''}`);
         err.status = res.status;
         throw err;
       }
@@ -815,6 +844,16 @@ export function createDreamLlmCaller({
         throw new Error('Dream LLM returned empty content');
       }
       return content;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      const safeMsg = redactDreamErrorText(err?.message || String(err));
+      const wrapped = new Error(safeMsg || 'Dream LLM request failed');
+      if (typeof err?.status === 'number') {
+        wrapped.status = err.status;
+      }
+      throw wrapped;
     } finally {
       if (timer) clearTimeout(timer);
     }

@@ -1,4 +1,4 @@
-import React, { Component, useState } from 'react';
+import React, { Component, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -6,6 +6,7 @@ import {
   CloudRain,
   Eye,
   EyeOff,
+  Lock,
   Monitor,
   MonitorOff,
   MoonStar,
@@ -16,6 +17,7 @@ import {
   Square,
   Timer,
   Volume2,
+  VolumeX,
   X
 } from 'lucide-react';
 import { PLUGIN_SLOTS } from '../../core/pluginRegistry.js';
@@ -26,6 +28,7 @@ import {
   POMODORO_PRESETS,
   SLEEP_PRESETS
 } from '../../plugins/index.js';
+import { PROACTIVE_COOLDOWN_PRESETS_MS } from '../../plugins/watchTogetherPlugin.js';
 import { cn } from '../lib/cn.js';
 
 /**
@@ -58,6 +61,34 @@ export class PluginSlotErrorBoundary extends Component {
 // 1. Watch-Together Plugin UI Renderers
 // ---------------------------------------------------------------------------
 
+function useProactiveCooldownSec(wt) {
+  const [nowTs, setNowTs] = useState(() => Date.now());
+  const cooldownMs = wt?.proactiveCooldownMs || 60000;
+  const targetEndAt =
+    wt?.proactiveEnabled && wt?.lastProactiveAt && !wt?.proactiveMuted
+      ? wt.lastProactiveAt + cooldownMs
+      : 0;
+  const shouldTick = Boolean(targetEndAt && targetEndAt > nowTs);
+
+  useEffect(() => {
+    if (!targetEndAt) return undefined;
+    const current = Date.now();
+    setNowTs(current);
+    if (current >= targetEndAt) return undefined;
+    const timer = setInterval(() => {
+      const ts = Date.now();
+      setNowTs(ts);
+      if (ts >= targetEndAt) {
+        clearInterval(timer);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [targetEndAt]);
+
+  if (!shouldTick) return 0;
+  return Math.ceil(Math.max(0, targetEndAt - nowTs) / 1000);
+}
+
 function WatchTogetherStageToolbar({ ctx }) {
   const wt = ctx.watchTogetherState;
   const active = Boolean(wt?.active);
@@ -78,7 +109,7 @@ function WatchTogetherStageToolbar({ ctx }) {
       aria-label={active ? '停止陪我看屏幕共享' : '开启陪我看屏幕共感'}
       aria-pressed={active}
       className={cn(
-        'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
+        'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer',
         active
           ? 'bg-[var(--danger-main)] text-white hover:opacity-90'
           : 'bg-white/14 text-white hover:bg-white/24'
@@ -95,6 +126,7 @@ function WatchTogetherStageToolbar({ ctx }) {
 
 function WatchTogetherStageOverlay({ ctx }) {
   const wt = ctx.watchTogetherState;
+  const cooldownSec = useProactiveCooldownSec(wt);
   if (!wt?.active) return null;
   const diffPct = Math.round((wt.lastDiffRatio || 0) * 100);
 
@@ -106,7 +138,7 @@ function WatchTogetherStageOverlay({ ctx }) {
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -6 }}
       transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-      className="pointer-events-auto flex items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md px-3 py-2 shadow-[var(--shadow-float)]"
+      className="pointer-events-auto flex flex-wrap items-center justify-between gap-2 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md px-3 py-2 shadow-[var(--shadow-float)]"
     >
       <div className="flex items-center gap-2 min-w-0">
         <span
@@ -116,11 +148,28 @@ function WatchTogetherStageOverlay({ ctx }) {
           )}
         />
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-ink)]">
+          <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-[var(--text-ink)]">
             <span>{wt.paused ? '陪我看已暂停' : '陪我看共享中'}</span>
             <span className="tabular-nums rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
               变化 {diffPct}% / 已抽 {wt.framesAccepted} 帧
             </span>
+            {wt.proactiveEnabled && (
+              <span
+                data-proactive-status-badge="true"
+                className={cn(
+                  'tabular-nums rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-medium',
+                  wt.proactiveMuted
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                    : 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
+                )}
+              >
+                {wt.proactiveMuted
+                  ? '搭话已静音'
+                  : cooldownSec > 0
+                    ? `冷却 ${cooldownSec}s`
+                    : '轻声搭话'}
+              </span>
+            )}
           </div>
           <p className="truncate text-[11px] text-[var(--text-muted)]">
             像素差分节流，仅本轮记忆外单帧可见
@@ -129,12 +178,33 @@ function WatchTogetherStageOverlay({ ctx }) {
       </div>
 
       <div className="flex items-center gap-1 shrink-0">
+        {wt.proactiveEnabled && (
+          <button
+            type="button"
+            onClick={() => ctx.onToggleWatchTogetherProactiveMute?.(!wt.proactiveMuted)}
+            aria-label={wt.proactiveMuted ? '恢复主动轻声搭话' : '一键静音主动搭话'}
+            aria-pressed={Boolean(wt.proactiveMuted)}
+            title={wt.proactiveMuted ? '恢复主动轻声搭话' : '一键静音主动搭话（保留共享）'}
+            className={cn(
+              'tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] border cursor-pointer',
+              wt.proactiveMuted
+                ? 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--accent-main)] hover:bg-[var(--bg-subtle)]'
+            )}
+          >
+            {wt.proactiveMuted ? (
+              <VolumeX className="h-3.5 w-3.5" strokeWidth={1.8} />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+            )}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => (wt.paused ? ctx.onResumeWatchTogether?.() : ctx.onPauseWatchTogether?.())}
           aria-label={wt.paused ? '恢复画面采样' : '暂停画面采样'}
           title={wt.paused ? '恢复采样' : '暂停并清空缓存帧'}
-          className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
         >
           {wt.paused ? (
             <Eye className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -145,7 +215,7 @@ function WatchTogetherStageOverlay({ ctx }) {
         <button
           type="button"
           onClick={() => ctx.onStopWatchTogether?.()}
-          className="tx-surface inline-flex h-7 items-center gap-1 px-2.5 rounded-[8px] bg-[var(--danger-main)] text-white text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
+          className="tx-surface inline-flex h-7 items-center gap-1 px-2.5 rounded-[10px] bg-[var(--danger-main)] text-white text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
         >
           <Square className="h-2.5 w-2.5 fill-current" />
           停止共享
@@ -157,6 +227,8 @@ function WatchTogetherStageOverlay({ ctx }) {
 
 function WatchTogetherDrawerTab({ ctx }) {
   const wt = ctx.watchTogetherState || {};
+  const visionReady = Boolean(ctx.visionReady);
+  const cooldownSec = useProactiveCooldownSec(wt);
   const intervalOptions = [
     { label: '5 秒', ms: 5000 },
     { label: '8 秒', ms: 8000 },
@@ -167,6 +239,7 @@ function WatchTogetherDrawerTab({ ctx }) {
     { label: '均衡 8%', val: 0.08 },
     { label: '省流 15%', val: 0.15 }
   ];
+  const proactiveActive = Boolean(wt.proactiveEnabled && visionReady);
 
   return (
     <div className="space-y-4" data-plugin-slot="drawer_tab" data-plugin-id={WATCH_TOGETHER_PLUGIN_ID}>
@@ -214,13 +287,130 @@ function WatchTogetherDrawerTab({ ctx }) {
             <button
               type="button"
               onClick={() => ctx.onStartWatchTogether?.()}
-              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-white text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[12.5px] font-medium hover:opacity-90 cursor-pointer"
             >
               <Monitor className="h-3.5 w-3.5" />
               选择窗口开始陪看
             </button>
           )}
         </div>
+      </div>
+
+      {/* P0 #2 Proactive Screen Commentary Opt-in Card */}
+      <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h5 className="text-[13px] font-semibold text-[var(--text-ink)]">画面大变化主动搭话</h5>
+              <span className="rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                轻声搭话
+              </span>
+            </div>
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              仅在画面明显切换并稳定后轻声吐槽一句；你正在打字、播放语音或冷却期内自动沉默，绝不刷屏。
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={proactiveActive}
+            aria-label="画面大变化主动搭话开关"
+            disabled={!visionReady}
+            data-proactive-toggle="true"
+            title={visionReady ? '开启或关闭画面大变化主动轻声搭话' : '需先配置视觉模型后才可开启'}
+            onClick={() => ctx.onToggleWatchTogetherProactive?.(!wt.proactiveEnabled)}
+            className={cn(
+              'tx-surface shrink-0 h-8 px-3 rounded-[10px] text-[12px] font-medium',
+              !visionReady
+                ? 'border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)] opacity-70 cursor-not-allowed'
+                : proactiveActive
+                  ? 'bg-[var(--text-ink)] text-[var(--bg-surface)] cursor-pointer'
+                  : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer'
+            )}
+          >
+            {proactiveActive ? '已开启' : '未开启'}
+          </button>
+        </div>
+
+        {!visionReady ? (
+          <div
+            data-proactive-vision-lock="true"
+            className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2 min-w-0 text-[12px] text-[var(--text-muted)]">
+              <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.8} />
+              <span>需先配置视觉模型后才可开启主动搭话</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => ctx.onOpenVisionSettings?.()}
+              className="tx-surface shrink-0 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent-main)] px-2.5 h-7 text-[12px] font-medium hover:opacity-85 cursor-pointer"
+            >
+              去配置视觉模型
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-3 pt-1 border-t border-[var(--border-hairline)]">
+            <div>
+              <div className="text-[12px] font-medium text-[var(--text-ink)]">主动搭话冷却间隔</div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {PROACTIVE_COOLDOWN_PRESETS_MS.map((ms) => {
+                  const sec = Math.round(ms / 1000);
+                  const selected = (wt.proactiveCooldownMs || 60000) === ms;
+                  return (
+                    <button
+                      key={ms}
+                      type="button"
+                      onClick={() => ctx.onSetWatchTogetherProactiveCooldown?.(ms)}
+                      className={cn(
+                        'tx-surface tabular-nums h-8 px-3 rounded-[10px] text-[12px] font-medium cursor-pointer',
+                        selected
+                          ? 'bg-[var(--text-ink)] text-[var(--bg-surface)]'
+                          : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                      )}
+                    >
+                      {sec} 秒
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {wt.proactiveEnabled && (
+              <div className="rounded-[10px] bg-[var(--bg-canvas)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                  <span>
+                    10 分钟配额 {wt.proactiveCount10Min || 0}/{wt.proactiveMaxPer10Min || 4}
+                  </span>
+                  <span className="rounded-[6px] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-ink)]">
+                    {wt.proactiveMuted
+                      ? '已静音'
+                      : cooldownSec > 0
+                        ? `冷却 ${cooldownSec}s`
+                        : '轻声搭话待命'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => ctx.onToggleWatchTogetherProactiveMute?.(!wt.proactiveMuted)}
+                  className="tx-surface inline-flex h-7 items-center gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  {wt.proactiveMuted ? (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      恢复搭话
+                    </>
+                  ) : (
+                    <>
+                      <VolumeX className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      静音搭话
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Throttle & Diff Configuration */}
@@ -274,19 +464,19 @@ function WatchTogetherDrawerTab({ ctx }) {
         </div>
 
         <div className="grid grid-cols-3 gap-2 pt-1">
-          <div className="rounded-[12px] bg-[var(--bg-canvas)] px-3 py-2">
+          <div className="rounded-[10px] bg-[var(--bg-canvas)] px-3 py-2">
             <div className="text-[11px] text-[var(--text-muted)]">已同步帧</div>
             <div className="tabular-nums mt-0.5 text-[15px] font-semibold text-[var(--text-ink)]">
               {wt.framesAccepted || 0}
             </div>
           </div>
-          <div className="rounded-[12px] bg-[var(--bg-canvas)] px-3 py-2">
+          <div className="rounded-[10px] bg-[var(--bg-canvas)] px-3 py-2">
             <div className="text-[11px] text-[var(--text-muted)]">跳过静帧</div>
             <div className="tabular-nums mt-0.5 text-[15px] font-semibold text-[var(--text-ink)]">
               {wt.framesSkippedStatic || 0}
             </div>
           </div>
-          <div className="rounded-[12px] bg-[var(--bg-canvas)] px-3 py-2">
+          <div className="rounded-[10px] bg-[var(--bg-canvas)] px-3 py-2">
             <div className="text-[11px] text-[var(--text-muted)]">节流拦截</div>
             <div className="tabular-nums mt-0.5 text-[15px] font-semibold text-[var(--text-ink)]">
               {wt.framesSkippedThrottled || 0}
@@ -296,7 +486,7 @@ function WatchTogetherDrawerTab({ ctx }) {
       </div>
 
       {/* Privacy Notice */}
-      <div className="rounded-[14px] border border-[var(--safety-border)] bg-[var(--safety-bg)] px-3.5 py-3 flex items-start gap-2.5">
+      <div className="rounded-[16px] border border-[var(--safety-border)] bg-[var(--safety-bg)] px-3.5 py-3 flex items-start gap-2.5">
         <ShieldCheck className="h-4 w-4 text-[var(--accent-main)] mt-0.5 shrink-0" strokeWidth={1.8} />
         <p className="text-[12px] leading-relaxed text-[var(--text-ink)]">
           画面仅驻留浏览器临时内存，绝不写入 Hermes 记忆库或导出档案；点击「隐私暂停」或「停止共享」后立即清空缓存并切断系统录屏轨道。

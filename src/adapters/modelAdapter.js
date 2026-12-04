@@ -10,11 +10,180 @@ import { SCENE_ID } from '../config/scenes.js';
 export const KEY_STORAGE_NAMES = Object.freeze({
   apiKey: 'xiaotao_deepseek_api_key_v1',
   model: 'xiaotao_deepseek_model_v1',
-  remember: 'xiaotao_remember_key_v1'
+  remember: 'xiaotao_remember_key_v1',
+  baseUrl: 'xiaotao_llm_base_url_v1',
+  visionModel: 'xiaotao_vision_model_v1',
+  visionBaseUrl: 'xiaotao_vision_base_url_v1',
+  visionApiKey: 'xiaotao_vision_api_key_v1',
+  textSupportsVision: 'xiaotao_text_supports_vision_v1'
 });
 
 export const DEFAULT_MODEL = 'deepseek-flash';
+export const DEFAULT_BASE_URL = 'https://api.deepseek.com/chat/completions';
 export const VALID_MOODS = Object.freeze(['idle', 'towel', 'soft']);
+
+export const PROVIDER_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'deepseek',
+    label: 'DeepSeek 官方',
+    baseUrl: 'https://api.deepseek.com/chat/completions',
+    defaultModel: 'deepseek-flash',
+    suggestedModels: Object.freeze(['deepseek-flash', 'deepseek-chat', 'deepseek-v4-pro']),
+    suggestedVisionModel: '',
+    textSupportsVision: false,
+    requiresKey: true,
+    hint: '高性价比中文对话；官方接口仅纯文本，看图请在下方配独立视觉模型'
+  }),
+  Object.freeze({
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
+    defaultModel: 'deepseek/deepseek-chat-v3-0324',
+    suggestedModels: Object.freeze([
+      'deepseek/deepseek-chat-v3-0324',
+      'google/gemini-2.5-flash',
+      'openai/gpt-4o-mini',
+      'qwen/qwen2.5-vl-72b-instruct'
+    ]),
+    suggestedVisionModel: 'google/gemini-2.5-flash',
+    textSupportsVision: false,
+    requiresKey: true,
+    hint: '单 Key 聚合多家文本与视觉模型，支持浏览器 CORS 直连'
+  }),
+  Object.freeze({
+    id: 'siliconflow',
+    label: '硅基流动 SiliconFlow',
+    baseUrl: 'https://api.siliconflow.cn/v1/chat/completions',
+    defaultModel: 'deepseek-ai/DeepSeek-V3',
+    suggestedModels: Object.freeze([
+      'deepseek-ai/DeepSeek-V3',
+      'Qwen/Qwen2.5-72B-Instruct',
+      'Qwen/Qwen2.5-VL-72B-Instruct'
+    ]),
+    suggestedVisionModel: 'Qwen/Qwen2.5-VL-72B-Instruct',
+    textSupportsVision: false,
+    requiresKey: true,
+    hint: '国内低延迟聚合平台，同 Key 可配 Qwen2.5-VL 看图'
+  }),
+  Object.freeze({
+    id: 'dashscope',
+    label: '通义千问 DashScope',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+    defaultModel: 'qwen-plus',
+    suggestedModels: Object.freeze(['qwen-plus', 'qwen-turbo', 'qwen-vl-max', 'qwen-vl-plus']),
+    suggestedVisionModel: 'qwen-vl-plus',
+    textSupportsVision: false,
+    requiresKey: true,
+    hint: '阿里云百炼兼容模式，同 Key 可直接填 qwen-vl-plus 看图'
+  }),
+  Object.freeze({
+    id: 'ollama',
+    label: '本地 Ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+    defaultModel: 'qwen2.5:7b',
+    suggestedModels: Object.freeze(['qwen2.5:7b', 'qwen2.5vl:7b', 'llama3.2-vision']),
+    suggestedVisionModel: 'qwen2.5vl:7b',
+    textSupportsVision: false,
+    requiresKey: false,
+    hint: '本机免 Key 运行（浏览器直连需启动时设置 OLLAMA_ORIGINS=*）'
+  })
+]);
+
+const KNOWN_MULTIMODAL_MODEL_RE =
+  /(gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-vision|gpt-5|o1(?!-mini)|o3|o4-mini|claude-3|claude-4|claude-sonnet-4|claude-opus-4|gemini-|qwen[\d.]*-?vl|qwen[\d.]*-?omni|qvq|glm-4v|glm-4\.1v|glm-4\.5v|internvl|minicpm-v|llava|pixtral|step-1v|step-1o|doubao.*vision|kimi-latest|moonshot-v1.*vision|llama-?3\.2.*vision|llama-?4|gemma-?3|molmo|cogvlm|yi-vision|deepseek-vl)/i;
+
+const LOCAL_HOST_PREFIX_RE = /^(localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0|host\.docker\.internal)(:|\/|$)/i;
+
+function stripIpv6Brackets(hostname) {
+  return String(hostname || '')
+    .trim()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .toLowerCase();
+}
+
+export function isLocalEndpoint(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  let candidate = trimmed;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !LOCAL_HOST_PREFIX_RE.test(candidate)) {
+      return false;
+    }
+    candidate = `http://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    const host = stripIpv6Brackets(parsed.hostname);
+    return (
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host === 'host.docker.internal' ||
+      host.endsWith('.localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeChatCompletionsUrl(rawUrl, { fallback = '' } = {}) {
+  if (typeof rawUrl !== 'string') return fallback;
+  let trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) return fallback;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    // Valid HTTP(S) scheme
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    // Reject non-HTTP(S) schemes such as ws://, wss://, file://, ftp://
+    return fallback;
+  } else if (/^(javascript|data|vbscript|mailto):/i.test(trimmed)) {
+    return fallback;
+  } else {
+    trimmed = LOCAL_HOST_PREFIX_RE.test(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    if (!parsed.hostname) {
+      return fallback;
+    }
+    const cleanPath = (parsed.pathname || '').replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(cleanPath)) {
+      parsed.pathname = cleanPath;
+    } else if (!cleanPath) {
+      const host = stripIpv6Brackets(parsed.hostname);
+      parsed.pathname = host === 'api.deepseek.com' ? '/chat/completions' : '/v1/chat/completions';
+    } else {
+      parsed.pathname = `${cleanPath}/chat/completions`;
+    }
+    return parsed.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+export function isDeepSeekOfficialEndpoint(rawUrl) {
+  const normalized = normalizeChatCompletionsUrl(rawUrl, { fallback: '' });
+  if (!normalized) return false;
+  try {
+    return stripIpv6Brackets(new URL(normalized).hostname) === 'api.deepseek.com';
+  } catch {
+    return false;
+  }
+}
+
+export function isKnownMultimodalModel(modelId) {
+  if (typeof modelId !== 'string') return false;
+  const clean = modelId.trim();
+  if (!clean) return false;
+  return KNOWN_MULTIMODAL_MODEL_RE.test(clean);
+}
 
 const LEADING_MOOD_TAG_RE =
   /^\s*\[mood:\s*(idle|towel|soft)(?:\s*,\s*expr\s*:\s*([a-z0-9_-]{1,24}))?\s*\][ \t\r\n]*/i;
@@ -112,8 +281,15 @@ export function setApiKey(key, { rememberOnDevice = false } = {}) {
     writeToStorage('local', KEY_STORAGE_NAMES.apiKey, normalized);
     writeToStorage('local', KEY_STORAGE_NAMES.remember, '1');
   } else {
+    // Preserve any persisted visionApiKey in sessionStorage before clearing localStorage
+    const sessionVisionKey = (readFromStorage('session', KEY_STORAGE_NAMES.visionApiKey) || '').trim();
+    const localVisionKey = (readFromStorage('local', KEY_STORAGE_NAMES.visionApiKey) || '').trim();
+    if (!sessionVisionKey && localVisionKey) {
+      writeToStorage('session', KEY_STORAGE_NAMES.visionApiKey, localVisionKey);
+    }
     // Explicitly remove any previous persisted key on device
     removeFromStorage('local', KEY_STORAGE_NAMES.apiKey);
+    removeFromStorage('local', KEY_STORAGE_NAMES.visionApiKey);
     removeFromStorage('local', KEY_STORAGE_NAMES.remember);
   }
 
@@ -138,6 +314,347 @@ export function setModel(model) {
   writeToStorage('session', KEY_STORAGE_NAMES.model, normalized);
   writeToStorage('local', KEY_STORAGE_NAMES.model, normalized);
   return normalized;
+}
+
+export function getVisionApiKey() {
+  const sessionKey = (readFromStorage('session', KEY_STORAGE_NAMES.visionApiKey) || '').trim();
+  if (sessionKey) return sessionKey;
+  const localKey = (readFromStorage('local', KEY_STORAGE_NAMES.visionApiKey) || '').trim();
+  return localKey;
+}
+
+export function setVisionApiKey(key, { rememberOnDevice = getRememberKeyFlag() } = {}) {
+  const normalized = typeof key === 'string' ? key.trim() : '';
+  if (!normalized) {
+    clearVisionApiKey();
+    return '';
+  }
+
+  writeToStorage('session', KEY_STORAGE_NAMES.visionApiKey, normalized);
+
+  if (rememberOnDevice === true) {
+    writeToStorage('local', KEY_STORAGE_NAMES.visionApiKey, normalized);
+    writeToStorage('local', KEY_STORAGE_NAMES.remember, '1');
+  } else {
+    removeFromStorage('local', KEY_STORAGE_NAMES.visionApiKey);
+  }
+
+  return normalized;
+}
+
+export function clearVisionApiKey() {
+  removeFromStorage('session', KEY_STORAGE_NAMES.visionApiKey);
+  removeFromStorage('local', KEY_STORAGE_NAMES.visionApiKey);
+}
+
+export function getBaseUrl() {
+  const rawBase =
+    (readFromStorage('session', KEY_STORAGE_NAMES.baseUrl) ||
+      readFromStorage('local', KEY_STORAGE_NAMES.baseUrl) ||
+      '').trim();
+  return normalizeChatCompletionsUrl(rawBase, { fallback: DEFAULT_BASE_URL });
+}
+
+export function setBaseUrl(url) {
+  const raw = typeof url === 'string' ? url.trim() : '';
+  const normalized = normalizeChatCompletionsUrl(raw, { fallback: DEFAULT_BASE_URL });
+  if (!raw || normalized === DEFAULT_BASE_URL) {
+    removeFromStorage('session', KEY_STORAGE_NAMES.baseUrl);
+    removeFromStorage('local', KEY_STORAGE_NAMES.baseUrl);
+    return DEFAULT_BASE_URL;
+  }
+  writeToStorage('session', KEY_STORAGE_NAMES.baseUrl, normalized);
+  writeToStorage('local', KEY_STORAGE_NAMES.baseUrl, normalized);
+  return normalized;
+}
+
+export function getProviderConfig() {
+  const rawBase =
+    (readFromStorage('session', KEY_STORAGE_NAMES.baseUrl) ||
+      readFromStorage('local', KEY_STORAGE_NAMES.baseUrl) ||
+      '').trim();
+  const rawVisionBase =
+    (readFromStorage('session', KEY_STORAGE_NAMES.visionBaseUrl) ||
+      readFromStorage('local', KEY_STORAGE_NAMES.visionBaseUrl) ||
+      '').trim();
+  const rawVisionModel =
+    (readFromStorage('session', KEY_STORAGE_NAMES.visionModel) ||
+      readFromStorage('local', KEY_STORAGE_NAMES.visionModel) ||
+      '').trim();
+  const rawTextSupportsVision =
+    (readFromStorage('session', KEY_STORAGE_NAMES.textSupportsVision) ||
+      readFromStorage('local', KEY_STORAGE_NAMES.textSupportsVision) ||
+      '').trim();
+
+  return {
+    baseUrl: normalizeChatCompletionsUrl(rawBase, { fallback: DEFAULT_BASE_URL }),
+    apiKey: getApiKey(),
+    model: getModel(),
+    rememberKey: getRememberKeyFlag(),
+    visionBaseUrl: normalizeChatCompletionsUrl(rawVisionBase, { fallback: '' }),
+    visionModel: rawVisionModel,
+    visionApiKey: getVisionApiKey(),
+    textSupportsVision: rawTextSupportsVision === '1' || rawTextSupportsVision === 'true'
+  };
+}
+
+export function setProviderConfig(patch = {}) {
+  if (!patch || typeof patch !== 'object') {
+    return getProviderConfig();
+  }
+
+  // Snapshot existing keys BEFORE any storage mutation (setApiKey with rememberOnDevice=false
+  // wipes localStorage.visionApiKey, which would lose visionApiKey in a freshly reopened tab).
+  const prevApiKey = getApiKey();
+  const prevVisionKey = getVisionApiKey();
+
+  const hasRememberPatch =
+    Object.prototype.hasOwnProperty.call(patch, 'rememberOnDevice') ||
+    Object.prototype.hasOwnProperty.call(patch, 'rememberKey');
+  const remember =
+    patch.rememberOnDevice !== undefined
+      ? Boolean(patch.rememberOnDevice)
+      : patch.rememberKey !== undefined
+        ? Boolean(patch.rememberKey)
+        : getRememberKeyFlag();
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'baseUrl')) {
+    setBaseUrl(patch.baseUrl);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'model')) {
+    setModel(patch.model);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'visionBaseUrl')) {
+    const rawVisionBase = typeof patch.visionBaseUrl === 'string' ? patch.visionBaseUrl.trim() : '';
+    const normalizedVisionBase = normalizeChatCompletionsUrl(rawVisionBase, { fallback: '' });
+    if (normalizedVisionBase) {
+      writeToStorage('session', KEY_STORAGE_NAMES.visionBaseUrl, normalizedVisionBase);
+      writeToStorage('local', KEY_STORAGE_NAMES.visionBaseUrl, normalizedVisionBase);
+    } else {
+      removeFromStorage('session', KEY_STORAGE_NAMES.visionBaseUrl);
+      removeFromStorage('local', KEY_STORAGE_NAMES.visionBaseUrl);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'visionModel')) {
+    const cleanVisionModel = typeof patch.visionModel === 'string' ? patch.visionModel.trim() : '';
+    if (cleanVisionModel) {
+      writeToStorage('session', KEY_STORAGE_NAMES.visionModel, cleanVisionModel);
+      writeToStorage('local', KEY_STORAGE_NAMES.visionModel, cleanVisionModel);
+    } else {
+      removeFromStorage('session', KEY_STORAGE_NAMES.visionModel);
+      removeFromStorage('local', KEY_STORAGE_NAMES.visionModel);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, 'textSupportsVision')) {
+    if (patch.textSupportsVision) {
+      writeToStorage('session', KEY_STORAGE_NAMES.textSupportsVision, '1');
+      writeToStorage('local', KEY_STORAGE_NAMES.textSupportsVision, '1');
+    } else {
+      removeFromStorage('session', KEY_STORAGE_NAMES.textSupportsVision);
+      removeFromStorage('local', KEY_STORAGE_NAMES.textSupportsVision);
+    }
+  }
+
+  const hasApiKeyPatch = Object.prototype.hasOwnProperty.call(patch, 'apiKey');
+  const hasVisionApiKeyPatch = Object.prototype.hasOwnProperty.call(patch, 'visionApiKey');
+
+  if (hasApiKeyPatch) {
+    setApiKey(patch.apiKey, { rememberOnDevice: remember });
+  } else if (hasRememberPatch) {
+    if (prevApiKey) {
+      setApiKey(prevApiKey, { rememberOnDevice: remember });
+    } else if (!remember) {
+      removeFromStorage('local', KEY_STORAGE_NAMES.apiKey);
+      removeFromStorage('local', KEY_STORAGE_NAMES.remember);
+    }
+  }
+
+  if (hasVisionApiKeyPatch) {
+    setVisionApiKey(patch.visionApiKey, { rememberOnDevice: remember });
+  } else if (hasRememberPatch || (hasApiKeyPatch && !remember && prevVisionKey)) {
+    if (prevVisionKey) {
+      setVisionApiKey(prevVisionKey, { rememberOnDevice: remember });
+    } else if (!remember) {
+      removeFromStorage('local', KEY_STORAGE_NAMES.visionApiKey);
+    }
+  }
+
+  if (hasRememberPatch && !remember) {
+    removeFromStorage('local', KEY_STORAGE_NAMES.apiKey);
+    removeFromStorage('local', KEY_STORAGE_NAMES.visionApiKey);
+    removeFromStorage('local', KEY_STORAGE_NAMES.remember);
+  }
+
+  return getProviderConfig();
+}
+
+function hasSameOrigin(urlA, urlB) {
+  if (!urlA || !urlB) return false;
+  try {
+    return new URL(urlA).origin === new URL(urlB).origin;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveModelRoute({
+  hasImage = false,
+  config = getProviderConfig(),
+  wsReady = false
+} = {}) {
+  const cfg = config && typeof config === 'object' ? config : getProviderConfig();
+  const textApiUrl = normalizeChatCompletionsUrl(cfg.baseUrl, { fallback: DEFAULT_BASE_URL });
+  const textModel = typeof cfg.model === 'string' && cfg.model.trim() ? cfg.model.trim() : DEFAULT_MODEL;
+  const textApiKey = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
+  const textIsLocal = isLocalEndpoint(textApiUrl);
+
+  const visionModel = typeof cfg.visionModel === 'string' ? cfg.visionModel.trim() : '';
+  const normalizedVisionBase = normalizeChatCompletionsUrl(cfg.visionBaseUrl, { fallback: '' });
+  const visionApiUrl = normalizedVisionBase || textApiUrl;
+  const canInheritTextKey = !normalizedVisionBase || hasSameOrigin(visionApiUrl, textApiUrl);
+  const explicitVisionKey = typeof cfg.visionApiKey === 'string' ? cfg.visionApiKey.trim() : '';
+  const visionApiKey = explicitVisionKey || (canInheritTextKey ? textApiKey : '');
+  const visionIsLocal = isLocalEndpoint(visionApiUrl);
+
+  const deepSeekOfficial = isDeepSeekOfficialEndpoint(textApiUrl);
+  const textCanSee = deepSeekOfficial
+    ? /deepseek-vl/i.test(textModel)
+    : Boolean(cfg.textSupportsVision) || isKnownMultimodalModel(textModel);
+
+  // Branch 1: Local WS backend active
+  if (wsReady) {
+    return {
+      ok: true,
+      channel: 'ws',
+      apiUrl: '',
+      apiKey: '',
+      model: textModel,
+      requiresKey: false,
+      isLocal: true
+    };
+  }
+
+  // Branch 2: Text-only turn
+  if (!hasImage) {
+    if (!textIsLocal && !textApiKey) {
+      return {
+        ok: false,
+        code: 'api_key_missing',
+        channel: 'text',
+        canStripImage: false,
+        requiresKey: true,
+        apiUrl: textApiUrl,
+        model: textModel,
+        message: '请先在「连接与模型设置」填写 API Key，或切换本地 Ollama / 本地 5060 Ti 语音后端。'
+      };
+    }
+    return {
+      ok: true,
+      channel: 'text',
+      apiUrl: textApiUrl,
+      apiKey: textApiKey,
+      model: textModel,
+      requiresKey: !textIsLocal,
+      isLocal: textIsLocal
+    };
+  }
+
+  // Branch 3: Dedicated Vision channel configured
+  if (visionModel) {
+    if (!visionIsLocal && !visionApiKey) {
+      return {
+        ok: false,
+        code: 'api_key_missing',
+        channel: 'vision',
+        canStripImage: Boolean(textIsLocal || textApiKey),
+        requiresKey: true,
+        apiUrl: visionApiUrl,
+        model: visionModel,
+        message: canInheritTextKey
+          ? '已配置视觉模型，但尚未填写视觉通道或主通道 API Key。请前往「连接与模型设置」补充 Key，或移除图片仅发文字。'
+          : '已配置独立域名视觉接口，但尚未填写视觉通道 API Key。请前往「连接与模型设置」补充视觉 Key，或移除图片仅发文字。'
+      };
+    }
+    return {
+      ok: true,
+      channel: 'vision',
+      apiUrl: visionApiUrl,
+      apiKey: visionApiKey,
+      model: visionModel,
+      requiresKey: !visionIsLocal,
+      isLocal: visionIsLocal
+    };
+  }
+
+  // Branch 4: Primary text model itself is multimodal (known VLM or user opt-in on non-DeepSeek endpoint)
+  if (textCanSee) {
+    if (!textIsLocal && !textApiKey) {
+      return {
+        ok: false,
+        code: 'api_key_missing',
+        channel: 'text_multimodal',
+        canStripImage: false,
+        requiresKey: true,
+        apiUrl: textApiUrl,
+        model: textModel,
+        message: '当前多模态模型尚未填写 API Key，请前往「连接与模型设置」填写后再试。'
+      };
+    }
+    return {
+      ok: true,
+      channel: 'text_multimodal',
+      apiUrl: textApiUrl,
+      apiKey: textApiKey,
+      model: textModel,
+      requiresKey: !textIsLocal,
+      isLocal: textIsLocal
+    };
+  }
+
+  // Branch 5: Graceful degradation — vision model unconfigured
+  return {
+    ok: false,
+    code: 'vision_model_unconfigured',
+    channel: 'vision',
+    canStripImage: true,
+    requiresKey: false,
+    apiUrl: textApiUrl,
+    model: textModel,
+    message: '当前对话模型不支持看图或屏幕画面。请前往「连接与模型设置」配置视觉模型（如 Qwen2.5-VL / Gemini Flash / GPT-4o-mini），或移除图片仅发文字。'
+  };
+}
+
+export function getVisionReadiness(config = getProviderConfig(), { wsReady = false } = {}) {
+  const route = resolveModelRoute({ hasImage: true, config, wsReady });
+  if (route.ok) {
+    return {
+      ready: true,
+      channel: route.channel,
+      model: route.model,
+      badgeText: route.channel === 'ws' ? '视觉通道已就绪 · 本地后端' : '视觉通道已就绪',
+      reason: 'ok'
+    };
+  }
+  if (route.code === 'api_key_missing') {
+    return {
+      ready: false,
+      channel: route.channel,
+      model: route.model,
+      badgeText: '视觉模型待填 Key',
+      reason: route.code
+    };
+  }
+  return {
+    ready: false,
+    channel: 'none',
+    model: '',
+    badgeText: '未配置视觉模型 · 仅纯文本',
+    reason: route.code || 'vision_model_unconfigured'
+  };
 }
 
 function isActiveConfirmedMemory(item) {

@@ -131,7 +131,10 @@ function mapSpeechError(code) {
 export function createVoiceRecorder({
   maxDurationMs = DEFAULT_MAX_RECORD_MS,
   onStateChange = () => {},
-  onAutoStop = () => {}
+  onAutoStop = () => {},
+  onInterimTranscript = () => {},
+  onTranscript = () => {},
+  onError = () => {}
 } = {}) {
   let mode = 'idle'; // 'idle' | 'recording_backend' | 'recognizing_browser'
   let mediaStream = null;
@@ -143,8 +146,56 @@ export function createVoiceRecorder({
   let pendingStopPromise = null;
   let stopResolver = null;
   let cancelledBackend = false;
+  let backendSeq = 0;
 
   let recognition = null;
+  let browserSeq = 0;
+  let browserSession = null;
+
+  function finalizeBrowserSession(transcript = '', { cancelled = false } = {}) {
+    const session = browserSession;
+    if (!session) return;
+    browserSession = null;
+    if (session.stopTimer !== null) {
+      clearTimeout(session.stopTimer);
+      session.stopTimer = null;
+    }
+    try {
+      onInterimTranscript('');
+    } catch {}
+    if (cancelled) {
+      session.delivered = true;
+      if (session.resolveStop) {
+        const resolver = session.resolveStop;
+        session.resolveStop = null;
+        resolver({
+          ok: false,
+          cancelled: true,
+          channel: 'browser',
+          transcript: ''
+        });
+      }
+      return;
+    }
+    const finalText = String(transcript || session.latestTranscript || '').trim();
+    const wasDelivered = Boolean(session.delivered);
+    if (session.resolveStop) {
+      const resolver = session.resolveStop;
+      session.resolveStop = null;
+      session.delivered = true;
+      resolver({
+        ok: Boolean(finalText),
+        channel: 'browser',
+        transcript: finalText,
+        alreadyDelivered: wasDelivered
+      });
+    } else if (finalText && !wasDelivered) {
+      session.delivered = true;
+      try {
+        onTranscript(finalText);
+      } catch {}
+    }
+  }
 
   function setMode(nextMode) {
     if (mode === nextMode) return;
@@ -174,9 +225,17 @@ export function createVoiceRecorder({
     }
   }
 
-  function cleanupBackendRefs() {
+  function cleanupBackendRefs({ cancelPendingStop = false } = {}) {
+    const pendingResolver = cancelPendingStop ? stopResolver : null;
     clearMaxTimer();
     releaseMediaTracks();
+    if (mediaRecorder) {
+      try {
+        mediaRecorder.ondataavailable = null;
+        mediaRecorder.onerror = null;
+        mediaRecorder.onstop = null;
+      } catch {}
+    }
     mediaRecorder = null;
     audioChunks = [];
     recordStartedAt = 0;
@@ -184,6 +243,15 @@ export function createVoiceRecorder({
     pendingStopPromise = null;
     stopResolver = null;
     cancelledBackend = false;
+    if (pendingResolver) {
+      pendingResolver({
+        ok: false,
+        cancelled: true,
+        audioBase64: '',
+        mimeType: '',
+        durationMs: 0
+      });
+    }
   }
 
   async function startBackendRecording({ maxDurationMs: overrideMaxMs } = {}) {
@@ -195,12 +263,16 @@ export function createVoiceRecorder({
       };
     }
 
-    if (mode === 'recognizing_browser') {
-      stopBrowserRecognition();
+    if (browserSession) {
+      finalizeBrowserSession('', { cancelled: true });
+    }
+    if (mode === 'recognizing_browser' || recognition) {
+      stopBrowserRecognition({ cancel: true });
     } else if (mode === 'recording_backend') {
       cancelBackendRecording();
     }
 
+    const mySeq = ++backendSeq;
     let stream = null;
     try {
       stream = await globalThis.navigator.mediaDevices.getUserMedia({
@@ -211,8 +283,22 @@ export function createVoiceRecorder({
         }
       });
     } catch (err) {
+      if (mySeq !== backendSeq) {
+        return { ok: false, cancelled: true, reason: 'cancelled' };
+      }
       const mapped = mapMediaError(err);
       return { ok: false, ...mapped };
+    }
+
+    if (mySeq !== backendSeq) {
+      try {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {}
+        }
+      } catch {}
+      return { ok: false, cancelled: true, reason: 'cancelled' };
     }
 
     const chosenMime = selectBestAudioMimeType();
@@ -237,15 +323,19 @@ export function createVoiceRecorder({
     audioChunks = [];
     recordStartedAt = Date.now();
     recordMimeType = recorder.mimeType || chosenMime || 'audio/webm';
+    pendingStopPromise = null;
+    stopResolver = null;
     cancelledBackend = false;
 
     recorder.ondataavailable = (evt) => {
+      if (mediaRecorder !== recorder) return;
       if (evt?.data && evt.data.size > 0) {
         audioChunks.push(evt.data);
       }
     };
 
     recorder.onerror = () => {
+      if (mediaRecorder !== recorder) return;
       const resolver = stopResolver;
       cleanupBackendRefs();
       setMode('idle');
@@ -262,6 +352,7 @@ export function createVoiceRecorder({
     };
 
     recorder.onstop = async () => {
+      if (mediaRecorder !== recorder) return;
       const wasCancelled = cancelledBackend;
       const chunks = audioChunks.slice();
       const durationMs = Math.max(0, Date.now() - recordStartedAt);
@@ -326,7 +417,7 @@ export function createVoiceRecorder({
     const limitMs = Math.max(1000, Number(overrideMaxMs) || maxDurationMs || DEFAULT_MAX_RECORD_MS);
     maxDurationTimer = setTimeout(() => {
       maxDurationTimer = null;
-      if (mode === 'recording_backend') {
+      if (mode === 'recording_backend' && mediaRecorder === recorder) {
         stopBackendRecording()
           .then((result) => {
             try {
@@ -345,6 +436,7 @@ export function createVoiceRecorder({
       return pendingStopPromise;
     }
     if (mode !== 'recording_backend' || !mediaRecorder) {
+      backendSeq += 1;
       cleanupBackendRefs();
       setMode('idle');
       return Promise.resolve({
@@ -357,55 +449,57 @@ export function createVoiceRecorder({
     }
 
     clearMaxTimer();
-    pendingStopPromise = new Promise((resolve) => {
-      stopResolver = resolve;
-      try {
-        if (mediaRecorder.state !== 'inactive') {
-          mediaRecorder.stop();
-        } else {
-          cleanupBackendRefs();
-          setMode('idle');
-          resolve({
-            ok: false,
-            reason: 'already_inactive',
-            audioBase64: '',
-            mimeType: '',
-            durationMs: 0
-          });
-        }
-      } catch {
-        cleanupBackendRefs();
-        setMode('idle');
-        resolve({
-          ok: false,
-          reason: 'stop_failed',
-          audioBase64: '',
-          mimeType: '',
-          durationMs: 0
-        });
-      }
-    });
+    if (mediaRecorder.state === 'inactive') {
+      cleanupBackendRefs();
+      setMode('idle');
+      return Promise.resolve({
+        ok: false,
+        reason: 'already_inactive',
+        audioBase64: '',
+        mimeType: '',
+        durationMs: 0
+      });
+    }
 
-    return pendingStopPromise;
+    let resolveStop = null;
+    const stopPromise = new Promise((resolve) => {
+      resolveStop = resolve;
+    });
+    pendingStopPromise = stopPromise;
+    stopResolver = resolveStop;
+
+    try {
+      mediaRecorder.stop();
+    } catch {
+      cleanupBackendRefs();
+      setMode('idle');
+      resolveStop({
+        ok: false,
+        reason: 'stop_failed',
+        audioBase64: '',
+        mimeType: '',
+        durationMs: 0
+      });
+    }
+
+    return stopPromise;
   }
 
   function cancelBackendRecording() {
+    backendSeq += 1;
     if (mode !== 'recording_backend') {
       releaseMediaTracks();
       return;
     }
     cancelledBackend = true;
     clearMaxTimer();
-    try {
-      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-        mediaRecorder.stop();
-      } else {
-        cleanupBackendRefs();
-        setMode('idle');
-      }
-    } catch {
-      cleanupBackendRefs();
-      setMode('idle');
+    const rec = mediaRecorder;
+    cleanupBackendRefs({ cancelPendingStop: true });
+    setMode('idle');
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {}
     }
   }
 
@@ -426,10 +520,11 @@ export function createVoiceRecorder({
       };
     }
 
+    backendSeq += 1;
     if (mode === 'recording_backend') {
       cancelBackendRecording();
-    } else if (mode === 'recognizing_browser') {
-      stopBrowserRecognition();
+    } else if (mode === 'recognizing_browser' || recognition) {
+      stopBrowserRecognition({ cancel: true });
     }
 
     let rec = null;
@@ -447,6 +542,7 @@ export function createVoiceRecorder({
       };
     }
 
+    const myBrowserSeq = ++browserSeq;
     let latestTranscript = '';
     let delivered = false;
 
@@ -460,6 +556,7 @@ export function createVoiceRecorder({
     };
 
     rec.onresult = (event) => {
+      if (myBrowserSeq !== browserSeq) return;
       if (!event?.results) return;
       let finalText = '';
       let interimText = '';
@@ -487,6 +584,7 @@ export function createVoiceRecorder({
     };
 
     rec.onerror = (event) => {
+      if (myBrowserSeq !== browserSeq) return;
       const errCode = event?.error || 'unknown';
       const message = mapSpeechError(errCode);
       if (message) {
@@ -497,6 +595,7 @@ export function createVoiceRecorder({
     };
 
     rec.onend = () => {
+      if (myBrowserSeq !== browserSeq) return;
       if (recognition === rec) {
         recognition = null;
       }
@@ -515,7 +614,17 @@ export function createVoiceRecorder({
     try {
       rec.start();
     } catch (err) {
-      recognition = null;
+      if (myBrowserSeq === browserSeq) {
+        browserSeq += 1;
+      }
+      if (recognition === rec) {
+        recognition = null;
+      }
+      try {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+      } catch {}
       return {
         ok: false,
         reason: 'speech_recognition_start_failed',
@@ -527,9 +636,35 @@ export function createVoiceRecorder({
     return { ok: true };
   }
 
-  function stopBrowserRecognition() {
+  function stopBrowserRecognition({ cancel = false } = {}) {
     const rec = recognition;
-    recognition = null;
+    if (cancel) {
+      browserSeq += 1;
+      recognition = null;
+      if (rec) {
+        try {
+          rec.onresult = null;
+          rec.onerror = null;
+          rec.onend = null;
+        } catch {}
+        try {
+          if (typeof rec.abort === 'function') {
+            rec.abort();
+          } else if (typeof rec.stop === 'function') {
+            rec.stop();
+          }
+        } catch {
+          try {
+            rec.stop?.();
+          } catch {}
+        }
+      }
+      if (mode === 'recognizing_browser') {
+        setMode('idle');
+      }
+      return;
+    }
+
     if (rec) {
       try {
         rec.stop();
@@ -539,9 +674,129 @@ export function createVoiceRecorder({
         } catch {}
       }
     }
-    if (mode === 'recognizing_browser') {
+    if (!rec && mode === 'recognizing_browser') {
       setMode('idle');
     }
+  }
+
+  async function start({
+    preferredChannel = 'backend',
+    lang = 'zh-CN',
+    interimResults = true,
+    maxDurationMs: overrideMaxMs
+  } = {}) {
+    if (preferredChannel === 'backend') {
+      const res = await startBackendRecording({ maxDurationMs: overrideMaxMs });
+      if (res.ok) {
+        return { ok: true, channel: 'backend', mimeType: res.mimeType };
+      }
+      if (res.reason !== 'media_recorder_unsupported') {
+        return { ok: false, channel: 'backend', ...res };
+      }
+      // Fall through to native browser SpeechRecognition when MediaRecorder is unavailable
+    }
+
+    if (browserSession) {
+      finalizeBrowserSession('', { cancelled: true });
+    }
+    const session = {
+      latestTranscript: '',
+      delivered: false,
+      manualStop: false,
+      resolveStop: null,
+      stopPromise: null,
+      stopTimer: null
+    };
+    browserSession = session;
+
+    const res = startBrowserRecognition({
+      lang,
+      interimResults,
+      onInterim: (text) => {
+        if (browserSession !== session) return;
+        session.latestTranscript = text;
+        try {
+          onInterimTranscript(text);
+        } catch {}
+      },
+      onTranscript: (text) => {
+        if (browserSession !== session) return;
+        session.latestTranscript = text;
+        if (!session.manualStop && !session.delivered) {
+          session.delivered = true;
+          try {
+            onTranscript(text);
+          } catch {}
+        }
+      },
+      onError: (err) => {
+        if (browserSession !== session) return;
+        try {
+          onError(err);
+        } catch {}
+      },
+      onEnd: ({ transcript }) => {
+        if (browserSession === session) {
+          finalizeBrowserSession(transcript);
+        }
+      }
+    });
+
+    if (!res.ok) {
+      if (browserSession === session) {
+        browserSession = null;
+      }
+      return { ok: false, channel: 'browser', ...res };
+    }
+    return { ok: true, channel: 'browser' };
+  }
+
+  async function stop() {
+    if (mode === 'recording_backend') {
+      const res = await stopBackendRecording();
+      return { ...res, channel: 'backend' };
+    }
+    backendSeq += 1;
+    if (mode === 'recognizing_browser') {
+      if (browserSession) {
+        const session = browserSession;
+        if (session.stopPromise) {
+          return session.stopPromise;
+        }
+        session.manualStop = true;
+        session.stopPromise = new Promise((resolve) => {
+          session.resolveStop = resolve;
+          session.stopTimer = setTimeout(() => {
+            if (browserSession === session) {
+              stopBrowserRecognition({ cancel: true });
+              finalizeBrowserSession(session.latestTranscript);
+            }
+          }, 350);
+          stopBrowserRecognition({ cancel: false });
+        });
+        return session.stopPromise;
+      }
+      stopBrowserRecognition({ cancel: true });
+      return { ok: false, channel: 'browser', transcript: '' };
+    }
+    if (browserSession) {
+      const session = browserSession;
+      if (session.stopPromise) {
+        return session.stopPromise;
+      }
+      session.stopPromise = new Promise((resolve) => {
+        session.resolveStop = resolve;
+        finalizeBrowserSession(session.latestTranscript);
+      });
+      return session.stopPromise;
+    }
+    return {
+      ok: false,
+      channel: 'idle',
+      reason: 'not_recording',
+      transcript: '',
+      audioBase64: ''
+    };
   }
 
   function getMode() {
@@ -553,13 +808,19 @@ export function createVoiceRecorder({
   }
 
   function dispose() {
+    backendSeq += 1;
+    if (browserSession) {
+      finalizeBrowserSession('', { cancelled: true });
+    }
     cancelBackendRecording();
-    stopBrowserRecognition();
-    cleanupBackendRefs();
+    stopBrowserRecognition({ cancel: true });
+    cleanupBackendRefs({ cancelPendingStop: true });
     setMode('idle');
   }
 
   return {
+    start,
+    stop,
     startBackendRecording,
     stopBackendRecording,
     cancelBackendRecording,

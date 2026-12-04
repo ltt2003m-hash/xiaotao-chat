@@ -3,31 +3,50 @@
 
 import { EVENT_TYPES, createEvent } from '../core/events.js';
 import { mapMoodToAction } from '../config/scenes.js';
-import { DEFAULT_MODEL, createMoodTagStreamParser } from './modelAdapter.js';
+import {
+  DEFAULT_MODEL,
+  createMoodTagStreamParser,
+  isLocalEndpoint,
+  normalizeChatCompletionsUrl
+} from './modelAdapter.js';
 
 export const DEFAULT_DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
 
 const REASONING_EFFORT_NONE_MODELS = new Set(['deepseek-flash', 'deepseek-v4-pro']);
 
-export function formatDeepSeekHttpError(status, detail = '') {
-  const cleanDetail = typeof detail === 'string' ? detail.trim() : '';
+const SECRET_BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SECRET_SK_RE = /sk-[A-Za-z0-9_-]{6,}/gi;
+
+function redactSecretText(text) {
+  if (typeof text !== 'string' || !text) return '';
+  return text.replace(SECRET_BEARER_RE, '[REDACTED]').replace(SECRET_SK_RE, '[REDACTED]');
+}
+
+export function formatDeepSeekHttpError(status, detail = '', { hasImage = false } = {}) {
+  const cleanDetail = redactSecretText(typeof detail === 'string' ? detail.trim() : '');
   if (status === 401) {
-    return 'API Key 无效或已过期，请点右上角“API Key”核对后再试。';
+    return 'API Key 无效或已过期，请前往「连接与模型设置」核对 Key 与接口地址后再试。';
   }
   if (status === 402) {
-    return 'DeepSeek 账户余额不足，请先到 DeepSeek 开放平台充值。';
+    return '当前模型账户余额不足，请先充值或切换其他 OpenAI 兼容服务商 / 本地 Ollama。';
   }
   if (status === 429) {
     return '请求太频繁或触发限流，请稍等几秒再试。';
   }
+  if (
+    status === 400 &&
+    (hasImage || /(image_url|multimodal|vision|unknown variant|expected a string|invalid.*content)/i.test(cleanDetail))
+  ) {
+    return `当前模型或接口不支持图片输入 (400)：请前往「连接与模型设置」配置视觉模型（如 Qwen2.5-VL / Gemini Flash / GPT-4o-mini），或移除图片仅发文字。${cleanDetail ? `（${cleanDetail.slice(0, 120)}）` : ''}`;
+  }
   if (status === 404 || status === 400) {
-    return `接口返回错误 (${status})：${cleanDetail || '模型名称或参数不受支持，可在 API Key 面板切换模型试试。'}`;
+    return `接口返回错误 (${status})：${cleanDetail || '模型名称、Base URL 或参数不受支持，可在「连接与模型设置」核对后再试。'}`;
   }
   return `请求失败 (${status})：${cleanDetail || '请稍后重试。'}`;
 }
 
-export function formatDeepSeekNetworkError(err) {
-  const rawMessage = err && typeof err.message === 'string' ? err.message : '';
+export function formatDeepSeekNetworkError(err, { apiUrl = '' } = {}) {
+  const rawMessage = redactSecretText(err && typeof err.message === 'string' ? err.message : '');
   const isFetchFailure =
     rawMessage === 'Failed to fetch' ||
     /failed to fetch/i.test(rawMessage) ||
@@ -35,7 +54,10 @@ export function formatDeepSeekNetworkError(err) {
     /load failed/i.test(rawMessage);
 
   if (isFetchFailure) {
-    return '网络请求失败（Failed to fetch）：请检查网络，或确认当前打开环境未拦截外网请求（建议直接用手机/电脑浏览器打开本页面）。';
+    if (apiUrl && isLocalEndpoint(apiUrl)) {
+      return '本地模型连接失败（Failed to fetch）：请确认本机 Ollama 或兼容服务已启动，且已允许浏览器跨域（例如启动 Ollama 时设置 OLLAMA_ORIGINS=*）。';
+    }
+    return '网络请求失败（Failed to fetch）：请检查网络与 Base URL，或确认该服务商支持浏览器 CORS 跨域直连（推荐使用 DeepSeek / OpenRouter / 硅基流动 / 百炼，或通过本地 Python 网关中转）。';
   }
   return rawMessage || '请求出错，请稍后重试。';
 }
@@ -51,6 +73,8 @@ export function createDeepSeekTextAdapter({
   fetchImpl = globalThis.fetch
 } = {}) {
   async function streamTurn({
+    apiUrl: callApiUrl = null,
+    baseUrl: callBaseUrl = null,
     apiKey,
     model = DEFAULT_MODEL,
     messages = [],
@@ -68,6 +92,15 @@ export function createDeepSeekTextAdapter({
     const startedAt = Date.now();
     const resolvedModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_MODEL;
     const normalizedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    const rawEndpoint =
+      (typeof callApiUrl === 'string' && callApiUrl.trim()) ||
+      (typeof callBaseUrl === 'string' && callBaseUrl.trim()) ||
+      (typeof apiUrl === 'string' && apiUrl.trim()) ||
+      '';
+    const resolvedUrl = rawEndpoint
+      ? normalizeChatCompletionsUrl(rawEndpoint, { fallback: '' })
+      : DEFAULT_DEEPSEEK_API_URL;
+    const localEndpoint = resolvedUrl ? isLocalEndpoint(resolvedUrl) : false;
 
     let replyText = '';
     let detectedMood = null;
@@ -278,8 +311,15 @@ export function createDeepSeekTextAdapter({
       return finishAborted();
     }
 
-    if (!normalizedKey) {
-      return finishError('请先填写并保存 DeepSeek API Key。', {
+    if (!resolvedUrl) {
+      return finishError('接口地址格式无效，请检查 Base URL 是否为合法的 http:// 或 https:// 地址。', {
+        code: 'invalid_api_url',
+        reason: 'invalid_api_url'
+      });
+    }
+
+    if (!normalizedKey && !localEndpoint) {
+      return finishError('请先在「连接与模型设置」填写 API Key（本地 Ollama 可留空）。', {
         status: 401,
         code: 'missing_api_key',
         reason: 'missing_api_key'
@@ -317,6 +357,10 @@ export function createDeepSeekTextAdapter({
         .filter((msg) => msg && (typeof msg.content === 'string' ? msg.content.length > 0 : msg.content.length > 0))
       : [];
 
+    const hasImage = normalizedMessages.some(
+      (msg) => Array.isArray(msg.content) && msg.content.some((part) => part?.type === 'image_url')
+    );
+
     const payload = {
       model: resolvedModel,
       messages: normalizedMessages,
@@ -343,12 +387,16 @@ export function createDeepSeekTextAdapter({
     };
 
     try {
-      const res = await fetchImpl(apiUrl, {
+      const headers = {
+        'Content-Type': 'application/json'
+      };
+      if (normalizedKey) {
+        headers.Authorization = `Bearer ${normalizedKey}`;
+      }
+
+      const res = await fetchImpl(resolvedUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${normalizedKey}`
-        },
+        headers,
         body: JSON.stringify(payload),
         signal
       });
@@ -361,7 +409,7 @@ export function createDeepSeekTextAdapter({
         } catch {
           detail = await res.text().catch(() => '');
         }
-        const errMsg = formatDeepSeekHttpError(res.status, detail);
+        const errMsg = formatDeepSeekHttpError(res.status, detail, { hasImage });
         return finishError(errMsg, {
           status: res.status,
           code: `http_${res.status}`,
@@ -436,7 +484,7 @@ export function createDeepSeekTextAdapter({
       if (isAbortError(err, signal)) {
         return finishAborted();
       }
-      const message = formatDeepSeekNetworkError(err);
+      const message = formatDeepSeekNetworkError(err, { apiUrl: resolvedUrl });
       return finishError(message, {
         code: 'network_error',
         reason: 'network_error'

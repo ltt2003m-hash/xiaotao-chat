@@ -26,7 +26,17 @@ from server.asr_provider import (
     SenseVoiceHTTPASRProvider,
     parse_sensevoice_output,
 )
-from server.llm_provider import BaseLLMProvider, MockLLMProvider, OpenAICompatLLMProvider
+from server.llm_provider import (
+    BaseLLMProvider,
+    LLMProviderError,
+    MockLLMProvider,
+    OpenAICompatLLMProvider,
+    _is_local_url,
+    create_llm_provider_from_env,
+    format_http_error,
+    messages_contain_image,
+    normalize_chat_completions_url,
+)
 from server.protocol import EVENT_TYPES, map_mood_to_action
 from server.safety_guardrail import evaluate_user_input_safety
 from server.sentence_splitter import SentenceUnit, StreamingSentenceSplitter, infer_fallback_mood
@@ -1199,6 +1209,257 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ws_evt["payload"]["source"], "ios_shortcut")
             self.assertEqual(ws_evt["payload"]["sceneId"], "rainy-home")
             self.assertEqual(ws_evt["payload"]["data"]["tagId"], "nfc_door_01")
+
+    async def test_14_vision_route_fallback_and_zero_vision_key_leakage(self) -> None:
+        import os
+
+        self.assertEqual(
+            normalize_chat_completions_url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/chat/completions",
+        )
+
+        text_msgs = [{"role": "user", "content": "晚上吃什么"}]
+        vision_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "帮我看看这张图"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+                ],
+            }
+        ]
+        self.assertFalse(messages_contain_image(text_msgs))
+        self.assertTrue(messages_contain_image(vision_msgs))
+
+        text_key = "sk-primary-secret-999999"
+        vision_key = "sk-vision-secret-888888"
+
+        # 1) Dedicated vision endpoint + model + key
+        provider = OpenAICompatLLMProvider(
+            base_url="https://api.deepseek.com",
+            api_key=text_key,
+            default_model="deepseek-flash",
+            vision_base_url="https://openrouter.ai/api/v1",
+            vision_api_key=vision_key,
+            vision_model="google/gemini-2.5-flash",
+        )
+        self.assertTrue(provider.is_configured)
+        self.assertTrue(provider.vision_configured)
+
+        t_url, t_key, t_model, t_is_vision = provider.resolve_target(text_msgs)
+        self.assertEqual(t_url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(t_key, text_key)
+        self.assertEqual(t_model, "deepseek-flash")
+        self.assertFalse(t_is_vision)
+
+        v_url, v_key, v_model, v_is_vision = provider.resolve_target(vision_msgs)
+        self.assertEqual(v_url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(v_key, vision_key)
+        self.assertEqual(v_model, "google/gemini-2.5-flash")
+        self.assertTrue(v_is_vision)
+
+        v_payload = provider._build_payload(vision_msgs, v_model)
+        self.assertEqual(v_payload["model"], "google/gemini-2.5-flash")
+        self.assertNotIn("reasoning_effort", v_payload)
+        self.assertEqual(provider._build_headers(v_key)["Authorization"], f"Bearer {vision_key}")
+
+        # 2) Inherit primary base_url & api_key when vision_base_url / vision_api_key are omitted
+        inherited = OpenAICompatLLMProvider(
+            base_url="https://api.siliconflow.cn/v1",
+            api_key=text_key,
+            default_model="deepseek-ai/DeepSeek-V3",
+            vision_model="Qwen/Qwen2.5-VL-72B-Instruct",
+        )
+        i_url, i_key, i_model, i_is_vision = inherited.resolve_target(vision_msgs)
+        self.assertEqual(i_url, "https://api.siliconflow.cn/v1/chat/completions")
+        self.assertEqual(i_key, text_key)
+        self.assertEqual(i_model, "Qwen/Qwen2.5-VL-72B-Instruct")
+        self.assertTrue(i_is_vision)
+
+        # 3) Env var factory reads XIAOTAO_VISION_* cleanly
+        env_patch = {
+            "XIAOTAO_LLM_PROVIDER": "openai_compat",
+            "XIAOTAO_LLM_BASE_URL": "https://api.deepseek.com",
+            "XIAOTAO_LLM_API_KEY": text_key,
+            "XIAOTAO_LLM_MODEL": "deepseek-flash",
+            "XIAOTAO_VISION_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "XIAOTAO_VISION_API_KEY": vision_key,
+            "XIAOTAO_VISION_MODEL": "qwen-vl-plus",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            env_provider = create_llm_provider_from_env()
+        self.assertIsInstance(env_provider, OpenAICompatLLMProvider)
+        e_url, e_key, e_model, e_is_vision = env_provider.resolve_target(vision_msgs)
+        self.assertEqual(e_url, "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+        self.assertEqual(e_key, vision_key)
+        self.assertEqual(e_model, "qwen-vl-plus")
+        self.assertTrue(e_is_vision)
+
+        # 4) Zero key leakage on /health and /api/capabilities
+        app = create_app(
+            llm_provider=provider,
+            tts_provider=MockTTSProvider(delay_ms=1),
+            asr_provider=NoneASRProvider(),
+        )
+        for path in ("/health", "/api/capabilities"):
+            status, _headers, body = await asgi_http_get(app, path)
+            self.assertEqual(status, 200)
+            raw = body.decode("utf-8")
+            self.assertNotIn(text_key, raw)
+            self.assertNotIn(vision_key, raw)
+            self.assertNotIn("sk-", raw)
+
+    async def test_15_cross_origin_vision_isolation_url_hardening_and_redaction(self) -> None:
+        vision_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看看图"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+                ],
+            }
+        ]
+        primary_key = "sk-deepseek-PRIMARY-SECRET-999"
+
+        # 1) Cross-origin local Ollama vision MUST NOT inherit primary API key
+        local_vis = OpenAICompatLLMProvider(
+            base_url="https://api.deepseek.com",
+            api_key=primary_key,
+            default_model="deepseek-flash",
+            vision_base_url="http://127.0.0.1:11434/v1",
+            vision_api_key="",
+            vision_model="qwen2.5vl:7b",
+        )
+        self.assertTrue(local_vis.vision_configured)
+        lv_url, lv_key, lv_model, lv_is_vis = local_vis.resolve_target(vision_msgs)
+        self.assertEqual(lv_url, "http://127.0.0.1:11434/v1/chat/completions")
+        self.assertEqual(lv_key, "")
+        self.assertEqual(lv_model, "qwen2.5vl:7b")
+        self.assertTrue(lv_is_vis)
+        self.assertNotIn("Authorization", local_vis._build_headers(lv_key))
+
+        # 2) Cross-origin remote vision without vision_api_key MUST NOT inherit primary key
+        remote_vis = OpenAICompatLLMProvider(
+            base_url="https://api.deepseek.com",
+            api_key=primary_key,
+            default_model="deepseek-flash",
+            vision_base_url="https://openrouter.ai/api/v1",
+            vision_api_key="",
+            vision_model="google/gemini-2.5-flash",
+        )
+        self.assertFalse(remote_vis.vision_configured)
+        rv_url, rv_key, rv_model, rv_is_vis = remote_vis.resolve_target(vision_msgs)
+        self.assertEqual(rv_url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(rv_key, "")
+        self.assertEqual(rv_model, "google/gemini-2.5-flash")
+        self.assertTrue(rv_is_vis)
+
+        # 3) Same-origin explicit vision_base_url STILL inherits primary key
+        same_origin_vis = OpenAICompatLLMProvider(
+            base_url="https://api.siliconflow.cn/v1",
+            api_key=primary_key,
+            default_model="deepseek-ai/DeepSeek-V3",
+            vision_base_url="https://api.siliconflow.cn/v1/chat/completions",
+            vision_api_key="",
+            vision_model="Qwen/Qwen2.5-VL-72B-Instruct",
+        )
+        self.assertTrue(same_origin_vis.vision_configured)
+        _su, sv_key, _sm, _sv = same_origin_vis.resolve_target(vision_msgs)
+        self.assertEqual(sv_key, primary_key)
+
+        # 4) URL normalization rejects unsafe schemes, whitespace, and invalid ports
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "mailto:test@example.com",
+            "ftp://example.com/v1",
+            "ws://127.0.0.1:8000/ws/chat",
+            "file:///etc/passwd",
+            "https://example.com/v1 with space",
+            "foo:notaport",
+        ):
+            self.assertEqual(
+                normalize_chat_completions_url(bad_url),
+                "",
+                f"Expected empty string for unsafe URL: {bad_url!r}",
+            )
+
+        self.assertEqual(
+            normalize_chat_completions_url("127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("0.0.0.0:11434/v1"),
+            "http://0.0.0.0:11434/v1/chat/completions",
+        )
+        self.assertTrue(_is_local_url("http://0.0.0.0:11434/v1/chat/completions"))
+
+        # 5) format_http_error redacts sk-* and Bearer secrets
+        err_msg = format_http_error(
+            400,
+            "Invalid key sk-secret12345678 and header Bearer tok_abcdef123456",
+        )
+        self.assertIn("[REDACTED]", err_msg)
+        self.assertNotIn("sk-secret12345678", err_msg)
+        self.assertNotIn("tok_abcdef123456", err_msg)
+
+        # 6) _stream_via_httpx and _stream_via_urllib MUST redact Bearer * and sk-* in network exceptions
+        class _FakeTimeout:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+        class _FakeAsyncClient:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+            def stream(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError("Proxy rejected Bearer sk-httpx-secret-111111 and sk-other-222222")
+
+        class _FakeHttpxMod:
+            Timeout = _FakeTimeout
+            AsyncClient = _FakeAsyncClient
+
+        with self.assertRaises(LLMProviderError) as httpx_ctx:
+            async for _ in local_vis._stream_via_httpx(
+                _FakeHttpxMod,
+                {"model": "qwen2.5vl:7b", "messages": []},
+                {},
+                target_url="http://127.0.0.1:11434/v1/chat/completions",
+            ):
+                pass
+        self.assertIn("[REDACTED]", httpx_ctx.exception.message)
+        self.assertNotIn("sk-httpx-secret-111111", httpx_ctx.exception.message)
+        self.assertNotIn("sk-other-222222", httpx_ctx.exception.message)
+
+        def _failing_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("Tunnel failed with Bearer tok_urllib_333333 and sk-urllib-444444")
+
+        with patch("server.llm_provider.urllib.request.urlopen", side_effect=_failing_urlopen):
+            with self.assertRaises(LLMProviderError) as urllib_ctx:
+                async for _ in local_vis._stream_via_urllib(
+                    {"model": "qwen2.5vl:7b", "messages": []},
+                    {},
+                    target_url="http://127.0.0.1:11434/v1/chat/completions",
+                ):
+                    pass
+        self.assertIn("[REDACTED]", urllib_ctx.exception.message)
+        self.assertNotIn("tok_urllib_333333", urllib_ctx.exception.message)
+        self.assertNotIn("sk-urllib-444444", urllib_ctx.exception.message)
 
 
 if __name__ == "__main__":

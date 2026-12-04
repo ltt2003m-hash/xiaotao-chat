@@ -43,19 +43,25 @@ import {
   registerSprint2BuiltinPlugins
 } from '../plugins/index.js';
 import {
+  PROACTIVE_WHISPER_PROMPT_DIRECTIVE,
+  parseProactiveWhisperResult
+} from '../plugins/watchTogetherPlugin.js';
+import {
   decryptArchivePayload,
   encryptArchivePayload
 } from '../core/archiveCrypto.js';
 
 import {
+  DEFAULT_BASE_URL,
   DEFAULT_MODEL,
   buildBoundedContext,
   clearApiKey,
-  getApiKey,
-  getModel,
-  getRememberKeyFlag,
-  setApiKey,
-  setModel
+  clearVisionApiKey,
+  getProviderConfig,
+  getVisionReadiness,
+  isLocalEndpoint,
+  resolveModelRoute,
+  setProviderConfig
 } from '../adapters/modelAdapter.js';
 import { createDeepSeekTextAdapter } from '../adapters/deepseekText.js';
 import {
@@ -126,14 +132,7 @@ function detectPetMode() {
   }
 }
 
-function readFileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-    reader.onerror = () => reject(reader.error || new Error('读取图片失败'));
-    reader.readAsDataURL(file);
-  });
-}
+
 
 function mapCharAvatarModeToDriver(charMode) {
   if (charMode === 'vrm') return AVATAR_MODES.VRM_3D;
@@ -165,11 +164,26 @@ export function App() {
   const runDreamRef = useRef(null);
   const deepLinkAppliedRef = useRef(false);
 
-  // Active turn cancellation controller
+  // Active turn cancellation controller & fresh callback/race-guard refs
   const activeAbortRef = useRef(null);
   const activeRunIdRef = useRef(null);
+  const workspaceLoadSeqRef = useRef(0);
+  const sendMessageRef = useRef(null);
+  const stopCurrentTurnRef = useRef(null);
+  const wsEnabledRef = useRef(false);
+  const wsUrlRef = useRef('');
+  const activeCharIdRef = useRef(DEFAULT_CHARACTER_ID);
   const sessionStartRef = useRef(Date.now());
   const lateNightDismissedRef = useRef(false);
+
+  // Watch-Together proactive whisper runtime refs
+  const proactiveAbortRef = useRef(null);
+  const proactiveRunIdRef = useRef(null);
+  const proactiveInFlightRef = useRef(false);
+  const lastComposerInputAtRef = useRef(0);
+  const lastUserActivityAtRef = useRef(0);
+  const proactiveRuntimeRef = useRef({});
+  const triggerProactiveEvalRef = useRef(null);
 
   // App UI State
   const [ready, setReady] = useState(false);
@@ -194,7 +208,14 @@ export function App() {
     framesSkippedThrottled: 0,
     lastDiffRatio: 0,
     minIntervalMs: 8000,
-    diffThreshold: 0.08
+    diffThreshold: 0.08,
+    proactiveEnabled: false,
+    proactiveMuted: false,
+    proactiveCooldownMs: 60000,
+    proactiveCount10Min: 0,
+    proactiveMaxPer10Min: 4,
+    lastProactiveAt: null,
+    hasSettledProactiveCandidate: false
   });
   const [pomodoroState, setPomodoroState] = useState({
     phase: 'idle',
@@ -246,15 +267,16 @@ export function App() {
   const [streamingText, setStreamingText] = useState('');
   const [liveSubtitle, setLiveSubtitle] = useState('');
   const [attachedVision, setAttachedVision] = useState(null);
+  const [visionDegradePrompt, setVisionDegradePrompt] = useState(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceInterimText, setVoiceInterimText] = useState('');
   const [callState, setCallState] = useState('idle');
   const [lateNightNudge, setLateNightNudge] = useState(null);
 
-  // Connection & settings
-  const [apiKey, setApiKeyState] = useState(() => getApiKey());
-  const [rememberKey, setRememberKeyState] = useState(() => getRememberKeyFlag());
-  const [model, setModelState] = useState(() => getModel() || DEFAULT_MODEL);
+  // Connection & dual-channel provider settings
+  const [providerConfig, setProviderConfigState] = useState(() => getProviderConfig());
+  const apiKey = providerConfig.apiKey;
+  const model = providerConfig.model || DEFAULT_MODEL;
   const [wsUrl, setWsUrlState] = useState(() => getSavedWsUrl());
   const [wsEnabled, setWsEnabledState] = useState(() => getWsBackendEnabled());
   const [wsStatus, setWsStatus] = useState(() => (getWsBackendEnabled() ? '已配置' : '浏览器直连'));
@@ -266,11 +288,91 @@ export function App() {
   const [pluginDrawerOpen, setPluginDrawerOpen] = useState(false);
   const [pluginDrawerTab, setPluginDrawerTab] = useState('overview');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusVision, setSettingsFocusVision] = useState(false);
 
   const activeCharacter = useMemo(
     () => characters.find((c) => c.id === activeCharId) || characters[0] || null,
     [characters, activeCharId]
   );
+
+  const wsReady = Boolean(wsEnabled && wsUrl);
+  const isLocalTextEndpoint = isLocalEndpoint(providerConfig.baseUrl || DEFAULT_BASE_URL);
+  const textRouteReady = Boolean(wsReady || providerConfig.apiKey || isLocalTextEndpoint);
+  const visionReadiness = useMemo(
+    () => getVisionReadiness(providerConfig, { wsReady }),
+    [providerConfig, wsReady]
+  );
+  const visionReady = visionReadiness.ready;
+
+  // Keep synchronous refs fresh on every render for callbacks/async timers
+  wsEnabledRef.current = wsEnabled;
+  wsUrlRef.current = wsUrl;
+  activeCharIdRef.current = activeCharId;
+  proactiveRuntimeRef.current = {
+    visionReady,
+    providerConfig,
+    wsReady,
+    isStreaming,
+    activeCharacter,
+    messages,
+    memoryDocs,
+    episodicSummary,
+    currentPose,
+    nightTheme
+  };
+
+  const abortProactiveWhisper = useCallback(() => {
+    proactiveRunIdRef.current = null;
+    proactiveInFlightRef.current = false;
+    try {
+      proactiveAbortRef.current?.abort?.();
+    } catch {}
+    proactiveAbortRef.current = null;
+  }, []);
+
+  const isUserCurrentlyTyping = useCallback((nowTs = Date.now()) => {
+    if (nowTs - lastComposerInputAtRef.current < 6000) {
+      return true;
+    }
+    try {
+      const el = document.activeElement;
+      if (el?.matches?.('textarea[aria-label="输入消息"]') && String(el.value || '').trim().length > 0) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }, []);
+
+  // Auto-lock Watch-Together proactive commentary whenever vision model becomes unavailable
+  useEffect(() => {
+    if (!visionReady && watchTogetherRef.current?.getState?.().proactiveEnabled) {
+      watchTogetherRef.current.setProactiveEnabled(false);
+      abortProactiveWhisper();
+    }
+  }, [visionReady, abortProactiveWhisper]);
+
+  // Helper to dispatch recorded backend audio to local SenseVoice ASR via wsBackend.sendAudioInput
+  const dispatchBackendAudioToAsr = useCallback(async (recRes) => {
+    if (!recRes?.audioBase64 || !wsEnabledRef.current || !wsUrlRef.current || !wsAdapterRef.current) {
+      return;
+    }
+    try {
+      const asr = await wsAdapterRef.current.sendAudioInput({
+        audioBase64: recRes.audioBase64,
+        mimeType: recRes.mimeType || 'audio/webm',
+        sessionId: activeCharIdRef.current || DEFAULT_CHARACTER_ID
+      });
+      if (asr?.text?.trim()) {
+        sendMessageRef.current?.(asr.text.trim());
+      } else if (asr?.fallbackToBrowserAsr) {
+        toast.info(asr.message || '本地语音识别不可用，可改用浏览器语音识别或直接打字');
+      } else {
+        toast.info(asr?.message || '没有听清说话内容，请再试一次');
+      }
+    } catch {
+      toast.error('语音识别失败，请检查本地语音后端');
+    }
+  }, []);
 
   // Apply day / night theme & pet mode class
   useEffect(() => {
@@ -300,6 +402,7 @@ export function App() {
   const loadCharacterWorkspace = useCallback(async (charObj) => {
     if (!charObj || !hermesRef.current || !charStoreRef.current) return;
     const cid = charObj.id;
+    const seq = ++workspaceLoadSeqRef.current;
 
     const [timeline, docs, cands, tombs, logs, photoAsset, vrmAsset] = await Promise.all([
       hermesRef.current.getTimeline(cid),
@@ -310,6 +413,7 @@ export function App() {
       charStoreRef.current.getCharacterAsset(cid, 'photo'),
       charStoreRef.current.getCharacterAsset(cid, 'vrm')
     ]);
+    if (workspaceLoadSeqRef.current !== seq) return;
 
     let timelineMessages = Array.isArray(timeline?.messages) ? timeline.messages : [];
     if (timelineMessages.length === 0 && charObj.openingMessage) {
@@ -320,6 +424,7 @@ export function App() {
         ts: Date.now()
       };
       await hermesRef.current.appendTurn(cid, opening);
+      if (workspaceLoadSeqRef.current !== seq) return;
       timelineMessages = [opening];
     }
 
@@ -348,9 +453,11 @@ export function App() {
 
     // Check cross-session idle Dreaming consolidation gently in background (online LLM if configured -> offline fallback)
     if (shouldTriggerDream(timeline, { minIdleHours: 6, minPendingTurns: 6 })) {
+      const cfg = getProviderConfig();
       const idleLlmCaller = createDreamLlmCaller({
-        apiKey: getApiKey(),
-        model: getModel() || DEFAULT_MODEL,
+        apiUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model || DEFAULT_MODEL,
         wsEnabled: getWsBackendEnabled(),
         wsUrl: getSavedWsUrl()
       });
@@ -362,23 +469,253 @@ export function App() {
         pluginRegistry: pluginRegRef.current
       })
         .then(async (res) => {
-          if (res?.ok) {
-            const [nextDocs, nextLogs] = await Promise.all([
-              hermesRef.current.getMemoryDocs(cid),
-              hermesRef.current.listDreamLogs(cid)
-            ]);
-            setMemoryDocs(nextDocs);
-            setDreamLogs(nextLogs);
-            if (res.dreamNote) {
-              toast.message(`${charObj.name} 刚睡醒，整理了上次聊天的记忆`, {
-                description: res.dreamNote
-              });
-            }
+          if (!res?.ok || activeCharIdRef.current !== cid) return;
+          const [nextDocs, nextLogs, nextTimeline] = await Promise.all([
+            hermesRef.current.getMemoryDocs(cid),
+            hermesRef.current.listDreamLogs(cid),
+            hermesRef.current.getTimeline(cid)
+          ]);
+          if (activeCharIdRef.current !== cid) return;
+          setMemoryDocs(nextDocs);
+          setDreamLogs(nextLogs);
+          setEpisodicSummary(nextTimeline?.episodicSummary || res.episodicSummary || '');
+          if (res.dreamNote) {
+            toast.message(`${charObj.name} 刚睡醒，整理了上次聊天的记忆`, {
+              description: res.dreamNote
+            });
           }
         })
         .catch(() => {});
     }
   }, [avatarMode]);
+
+  // Evaluate and run Watch-Together proactive whisper commentary (silently buffers for [SKIP])
+  const evaluateAndRunProactiveWhisper = useCallback(async () => {
+    const wtCtrl = watchTogetherRef.current;
+    const rt = proactiveRuntimeRef.current;
+    if (!wtCtrl || !rt?.activeCharacter || !hermesRef.current || proactiveInFlightRef.current) {
+      return;
+    }
+
+    const nowTs = Date.now();
+    const decision = wtCtrl.evaluateProactiveTrigger({
+      now: nowTs,
+      visionReady: Boolean(rt.visionReady),
+      isStreaming: Boolean(rt.isStreaming || proactiveInFlightRef.current),
+      isUserTyping: isUserCurrentlyTyping(nowTs),
+      isSpeaking: Boolean(lipSyncRef.current?.isSpeaking?.()),
+      isTabHidden: typeof document !== 'undefined' ? Boolean(document.hidden) : false,
+      lastUserActivityAt: lastUserActivityAtRef.current
+    });
+
+    if (!decision.shouldTrigger || !decision.frame?.dataUrl) {
+      return;
+    }
+
+    const route = resolveModelRoute({
+      hasImage: true,
+      config: rt.providerConfig,
+      wsReady: Boolean(rt.wsReady)
+    });
+    if (!route.ok) {
+      return;
+    }
+
+    // Lock cooldown & 10-min cap immediately before starting background request
+    wtCtrl.recordProactiveTriggered(nowTs);
+
+    const charObj = rt.activeCharacter;
+    const charId = charObj.id;
+    const activity = resolveCharacterActivity(charObj);
+    const recentHistory = (Array.isArray(rt.messages) ? rt.messages : [])
+      .filter((m) => m.kind !== 'safety_crisis' && m.kind !== 'dream_note')
+      .slice(-8)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const bounded = buildBoundedContext({
+      personaPrompt: `${charObj.systemPrompt}\n\n【此刻时间与状态】${activity.periodLabel}：${activity.activity}`,
+      includeStageHint: true,
+      sceneState: {
+        sceneId: charId,
+        pose: rt.currentPose || 'idle',
+        nightAmbience: Boolean(rt.nightTheme)
+      },
+      recentMessages: [
+        ...recentHistory,
+        {
+          role: 'user',
+          content: '（当前屏幕画面刚刚发生了明显变化，若值得轻声搭话请自然说一句，否则只回复 [SKIP]）'
+        }
+      ],
+      pendingImage: decision.frame.dataUrl,
+      hermesUserMd: rt.memoryDocs?.userMd || '',
+      hermesMemoryMd: rt.memoryDocs?.memoryMd || '',
+      episodicSummary: rt.episodicSummary || '',
+      pluginContextHints: [PROACTIVE_WHISPER_PROMPT_DIRECTIVE],
+      enableAnchor: true
+    });
+
+    const runId = createId('proactive');
+    const abortCtrl = new AbortController();
+    proactiveAbortRef.current = abortCtrl;
+    proactiveRunIdRef.current = runId;
+    proactiveInFlightRef.current = true;
+
+    let acc = '';
+    let bufferedAction = null;
+
+    const finalizeWhisper = async (rawText) => {
+      if (proactiveRunIdRef.current !== runId) return;
+      proactiveRunIdRef.current = null;
+      proactiveAbortRef.current = null;
+      proactiveInFlightRef.current = false;
+
+      const latestWt = wtCtrl.getState();
+      if (
+        activeCharIdRef.current !== charId ||
+        !latestWt.active ||
+        latestWt.paused ||
+        !latestWt.proactiveEnabled ||
+        latestWt.proactiveMuted ||
+        isUserCurrentlyTyping(Date.now()) ||
+        proactiveRuntimeRef.current?.isStreaming
+      ) {
+        return;
+      }
+
+      const parsed = parseProactiveWhisperResult(rawText);
+      if (parsed.skip || !parsed.text) {
+        return;
+      }
+
+      if (bufferedAction) {
+        const mood = bufferedAction.payload?.mood;
+        const expr = bufferedAction.payload?.expr;
+        const action = bufferedAction.payload?.action || bufferedAction.actionId;
+        if (action) {
+          avatarMgrRef.current?.playMotion?.(action);
+          setCurrentPose(mapActionToPose(action));
+        } else if (mood) {
+          avatarMgrRef.current?.setPose?.(mood);
+          setCurrentPose(mood);
+        }
+        if (expr) {
+          avatarMgrRef.current?.setExpression?.(expr);
+          setCurrentExpr(expr);
+        }
+      }
+
+      const whisperMsg = {
+        id: createId('whisper'),
+        role: 'assistant',
+        content: parsed.text,
+        isProactiveWhisper: true,
+        source: 'watch_together_proactive',
+        ts: Date.now()
+      };
+      setMessages((prev) => [...prev, whisperMsg]);
+      setLiveSubtitle(parsed.text);
+      await hermesRef.current?.appendTurn?.(charId, whisperMsg).catch(() => {});
+    };
+
+    try {
+      if (route.channel === 'ws' && wsAdapterRef.current) {
+        await wsAdapterRef.current.streamTurn({
+          messages: bounded.messages,
+          model: route.model,
+          runId,
+          sceneRevision: 1,
+          sessionId: charId,
+          signal: abortCtrl.signal,
+          onAction: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
+            if (proactiveRunIdRef.current === runId) {
+              bufferedAction = evt;
+            }
+          },
+          onChunk: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
+            if (proactiveRunIdRef.current !== runId) return;
+            acc += evt?.payload?.delta || '';
+          },
+          onDone: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
+            finalizeWhisper(evt?.payload?.text || evt?.payload?.replyText || acc);
+          },
+          onError: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
+            if (proactiveRunIdRef.current === runId) {
+              abortProactiveWhisper();
+            }
+          }
+        });
+      } else if (deepseekRef.current) {
+        await deepseekRef.current.streamTurn({
+          apiUrl: route.apiUrl,
+          apiKey: route.apiKey,
+          model: route.model,
+          messages: bounded.messages,
+          runId,
+          sceneRevision: 1,
+          sessionId: charId,
+          signal: abortCtrl.signal,
+          onAction: (evt) => {
+            if (proactiveRunIdRef.current === runId) {
+              bufferedAction = evt;
+            }
+          },
+          onChunk: (evt) => {
+            if (proactiveRunIdRef.current !== runId) return;
+            acc += evt?.payload?.delta || '';
+          },
+          onDone: (evt) => {
+            finalizeWhisper(evt?.payload?.text || evt?.payload?.replyText || acc);
+          },
+          onError: () => {
+            if (proactiveRunIdRef.current === runId) {
+              abortProactiveWhisper();
+            }
+          }
+        });
+      }
+    } catch {
+      if (proactiveRunIdRef.current === runId) {
+        abortProactiveWhisper();
+      }
+    } finally {
+      if (proactiveRunIdRef.current === runId) {
+        proactiveRunIdRef.current = null;
+        proactiveAbortRef.current = null;
+        proactiveInFlightRef.current = false;
+      }
+    }
+  }, [abortProactiveWhisper, isUserCurrentlyTyping]);
+
+  triggerProactiveEvalRef.current = evaluateAndRunProactiveWhisper;
+
+  // Gentle periodic retry ONLY while a settled proactive candidate is waiting for user typing/cooldown to clear
+  useEffect(() => {
+    const shouldPoll = Boolean(
+      watchTogetherState.active &&
+        !watchTogetherState.paused &&
+        watchTogetherState.proactiveEnabled &&
+        !watchTogetherState.proactiveMuted &&
+        watchTogetherState.hasSettledProactiveCandidate &&
+        visionReady
+    );
+    if (!shouldPoll) return undefined;
+    const timer = setInterval(() => {
+      triggerProactiveEvalRef.current?.();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [
+    watchTogetherState.active,
+    watchTogetherState.paused,
+    watchTogetherState.proactiveEnabled,
+    watchTogetherState.proactiveMuted,
+    watchTogetherState.hasSettledProactiveCandidate,
+    visionReady
+  ]);
 
   // One-time bootstrap of all core stores, Sprint 2 plugins, avatar drivers, audio, voice, and deep links
   useEffect(() => {
@@ -404,6 +741,11 @@ export function App() {
       const watchTogetherCtrl = createWatchTogetherController({
         onStateChange: (snap) => {
           if (!cancelled) setWatchTogetherState(snap);
+        },
+        onProactiveCandidateReady: () => {
+          if (!cancelled) {
+            triggerProactiveEvalRef.current?.();
+          }
         }
       });
       const screenSampler = createBrowserScreenSampler({
@@ -505,6 +847,7 @@ export function App() {
       const photoMap = Object.fromEntries(photoEntries);
       setCharacterPhotoMap(photoMap);
       setCharacters(list);
+      activeCharIdRef.current = activeObj.id;
       setActiveCharId(activeObj.id);
 
       // Initialize AvatarDriverManager with Photo-to-Live (Tier A), Chibi 2.5D, and 3D VRM
@@ -537,21 +880,25 @@ export function App() {
       });
       avatarMgrRef.current = avatarMgr;
 
-      // LipSync controller wired directly to AvatarDriverManager
+      // LipSync controller wired directly to AvatarDriverManager & hands-free echo protection
       const lipSync = createLipSyncController({
-        onVisemes: (visemes) => {
+        onViseme: (visemes) => {
           avatarMgr.setVisemes(visemes);
         },
-        onMouthOpen: (val) => {
-          avatarMgr.setMouthOpen(val);
+        onSpeakingChange: (speaking) => {
+          if (speaking) {
+            handsFreeRef.current?.notifyPlaybackStart?.();
+          } else {
+            handsFreeRef.current?.notifyPlaybackEnd?.();
+          }
         }
       });
       lipSyncRef.current = lipSync;
 
       // WebSocket local 5060 Ti backend adapter
       wsAdapterRef.current = createWsBackendAdapter({
-        url: getSavedWsUrl(),
-        onStatusChange: (st) => {
+        wsUrl: getSavedWsUrl(),
+        onConnectionChange: (st) => {
           if (st?.state === 'connected') setWsStatus('已连接 5060 Ti 后端');
           else if (st?.state === 'connecting') setWsStatus('连接中...');
           else if (st?.state === 'error') setWsStatus('后端离线 · 可切直连');
@@ -565,11 +912,28 @@ export function App() {
         }
       });
 
-      // Voice recorder
+      // Voice recorder with unified start/stop + auto-complete/auto-stop callbacks
       voiceRecRef.current = createVoiceRecorder({
-        onInterimTranscript: (text) => setVoiceInterimText(text),
+        onInterimTranscript: (text) => setVoiceInterimText(text || ''),
+        onTranscript: (text) => {
+          setVoiceInterimText('');
+          if (text?.trim()) {
+            sendMessageRef.current?.(text.trim());
+          }
+        },
+        onAutoStop: (result) => {
+          if (result?.ok && result.audioBase64) {
+            toast.info('已达录音时长上限，正在识别...');
+            dispatchBackendAudioToAsr(result);
+          }
+        },
+        onError: (err) => {
+          if (err?.message) toast.error(err.message);
+        },
         onStateChange: (st) => {
-          setIsRecordingVoice(st === 'recording');
+          const recording = typeof st === 'object' ? Boolean(st?.recording) : Boolean(st);
+          setIsRecordingVoice(recording);
+          if (!recording) setVoiceInterimText('');
         }
       });
 
@@ -632,13 +996,15 @@ export function App() {
     return () => {
       cancelled = true;
       cleanupFn?.();
+      abortProactiveWhisper();
       activeAbortRef.current?.abort?.();
       screenSamplerRef.current?.dispose?.();
       pomodoroRef.current?.dispose?.();
       sleepRef.current?.dispose?.();
-      lipSyncRef.current?.stopAll?.();
+      voiceRecRef.current?.dispose?.();
+      lipSyncRef.current?.dispose?.();
       ambientRef.current?.dispose?.();
-      handsFreeRef.current?.stop?.();
+      handsFreeRef.current?.dispose?.();
       avatarMgrRef.current?.dispose?.();
       wsAdapterRef.current?.disconnect?.();
     };
@@ -673,13 +1039,21 @@ export function App() {
 
   // Synchronous Local Stop (Redline <= 250ms)
   const stopCurrentTurn = useCallback(() => {
+    const prevRunId = activeRunIdRef.current;
     activeRunIdRef.current = null;
+    abortProactiveWhisper();
     try {
       activeAbortRef.current?.abort?.();
     } catch {}
     activeAbortRef.current = null;
     try {
-      wsAdapterRef.current?.interrupt?.();
+      if (wsAdapterRef.current?.isOpen?.()) {
+        wsAdapterRef.current.sendInterrupt({
+          sessionId: activeCharIdRef.current || DEFAULT_CHARACTER_ID,
+          runId: prevRunId,
+          reason: 'user_stop'
+        });
+      }
     } catch {}
     try {
       lipSyncRef.current?.stopAll?.();
@@ -687,7 +1061,8 @@ export function App() {
     avatarMgrRef.current?.setWatching?.(false);
     setIsStreaming(false);
     setStreamingText('');
-  }, []);
+  }, [abortProactiveWhisper]);
+  stopCurrentTurnRef.current = stopCurrentTurn;
 
   // Switch active character (never overwrites timelines!)
   const handleSelectCharacter = useCallback(async (charId) => {
@@ -695,26 +1070,33 @@ export function App() {
       setCharDrawerOpen(false);
       return;
     }
+    abortProactiveWhisper();
     stopCurrentTurn();
     const target = characters.find((c) => c.id === charId);
     if (!target) return;
     await charStoreRef.current.setActiveCharacterId(charId);
+    activeCharIdRef.current = charId;
     setActiveCharId(charId);
     await loadCharacterWorkspace(target);
     setCharDrawerOpen(false);
     toast.success(`已切换到「${target.name}」`);
-  }, [activeCharId, characters, loadCharacterWorkspace, stopCurrentTurn]);
+  }, [activeCharId, characters, loadCharacterWorkspace, stopCurrentTurn, abortProactiveWhisper]);
 
   // Save new or edited character
   const handleSaveCharacter = useCallback(async (draft) => {
     const saved = await charStoreRef.current.saveCharacter(draft);
     const updatedList = await charStoreRef.current.listCharacters();
     setCharacters(updatedList);
+    if (saved.id !== activeCharIdRef.current) {
+      abortProactiveWhisper();
+      stopCurrentTurn();
+    }
     await charStoreRef.current.setActiveCharacterId(saved.id);
+    activeCharIdRef.current = saved.id;
     setActiveCharId(saved.id);
     await loadCharacterWorkspace(saved);
     return saved;
-  }, [loadCharacterWorkspace]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
 
   const handleDeleteCharacter = useCallback(async (charId) => {
     try {
@@ -722,38 +1104,63 @@ export function App() {
       const updatedList = await charStoreRef.current.listCharacters();
       setCharacters(updatedList);
       const nextActive = updatedList.find((c) => c.id === res.activeCharacterId) || updatedList[0];
+      if (charId === activeCharIdRef.current || nextActive.id !== activeCharIdRef.current) {
+        abortProactiveWhisper();
+        stopCurrentTurn();
+      }
+      activeCharIdRef.current = nextActive.id;
       setActiveCharId(nextActive.id);
       await loadCharacterWorkspace(nextActive);
       toast.success('已删除角色');
     } catch (err) {
       toast.error(err?.message || '删除角色失败');
     }
-  }, [loadCharacterWorkspace]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
 
   const handleImportCardJson = useCallback(async (rawJson) => {
     const imported = await charStoreRef.current.importCharacterCard(rawJson);
     const updatedList = await charStoreRef.current.listCharacters();
     setCharacters(updatedList);
+    abortProactiveWhisper();
+    stopCurrentTurn();
     await charStoreRef.current.setActiveCharacterId(imported.id);
+    activeCharIdRef.current = imported.id;
     setActiveCharId(imported.id);
     await loadCharacterWorkspace(imported);
     return imported;
-  }, [loadCharacterWorkspace]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
 
-  const handleUploadCharacterPhoto = useCallback(async (charId, dataUrl) => {
-    await charStoreRef.current.saveCharacterAsset(charId, 'photo', dataUrl);
-    setCharacterPhotoMap((prev) => ({ ...prev, [charId]: dataUrl }));
-    if (charId === activeCharId) {
-      avatarMgrRef.current?.setPhotoSource(dataUrl);
+  const handleUploadCharacterPhoto = useCallback(async (charId, dataUrlOrFile) => {
+    let finalDataUrl = '';
+    if (dataUrlOrFile && typeof dataUrlOrFile !== 'string') {
+      const compressed = await compressImageBlobToDataUrl(dataUrlOrFile, { maxEdge: 1280, quality: 0.86 });
+      finalDataUrl = compressed.dataUrl;
+    } else if (typeof dataUrlOrFile === 'string') {
+      finalDataUrl = dataUrlOrFile;
+      if (finalDataUrl.startsWith('data:image/') && finalDataUrl.length > 2 * 1024 * 1024 && typeof fetch === 'function') {
+        try {
+          const blob = await (await fetch(finalDataUrl)).blob();
+          const compressed = await compressImageBlobToDataUrl(blob, { maxEdge: 1280, quality: 0.86 });
+          finalDataUrl = compressed.dataUrl;
+        } catch {
+          // Keep original dataUrl if browser refuses data: fetch
+        }
+      }
+    }
+    if (!finalDataUrl) return;
+    await charStoreRef.current.saveCharacterAsset(charId, 'photo', finalDataUrl);
+    setCharacterPhotoMap((prev) => ({ ...prev, [charId]: finalDataUrl }));
+    if (charId === activeCharIdRef.current) {
+      avatarMgrRef.current?.setPhotoSource(finalDataUrl);
       if (avatarMode !== AVATAR_MODES.LIVE_PHOTO) {
         await avatarMgrRef.current?.setMode(AVATAR_MODES.LIVE_PHOTO);
       }
     }
-  }, [activeCharId, avatarMode]);
+  }, [avatarMode]);
 
   const handleUploadCharacterVrm = useCallback(async (charId, file) => {
     await charStoreRef.current.saveCharacterAsset(charId, 'vrm', file, { fileName: file.name });
-    if (charId === activeCharId) {
+    if (charId === activeCharIdRef.current) {
       const res = await avatarMgrRef.current?.loadCustomVrm(file);
       if (res?.ok) {
         toast.success(`已载入 3D VRM 模型：${file.name}`);
@@ -761,13 +1168,13 @@ export function App() {
         toast.error(res?.userMessage || 'VRM 模型载入失败');
       }
     }
-  }, [activeCharId]);
+  }, []);
 
   const handleQuickStagePhoto = useCallback(async (file) => {
-    if (!activeCharacter) return;
+    if (!activeCharacter || !file) return;
     try {
-      const dataUrl = await readFileAsDataUrl(file);
-      await handleUploadCharacterPhoto(activeCharacter.id, dataUrl);
+      const compressed = await compressImageBlobToDataUrl(file, { maxEdge: 1280, quality: 0.86 });
+      await handleUploadCharacterPhoto(activeCharacter.id, compressed.dataUrl);
       toast.success(`已为「${activeCharacter.name}」激活单图动态化身`);
     } catch (err) {
       toast.error(err?.message || '图片载入失败');
@@ -779,14 +1186,17 @@ export function App() {
     await handleUploadCharacterVrm(activeCharacter.id, file);
   }, [activeCharacter, handleUploadCharacterVrm]);
 
-  // Main message send pipeline (Safety Guardrail -> Plugin Hooks -> Hermes Recall -> DeepSeek / WS -> Inline Multi-Emotion -> Candidate Extraction)
-  const handleSendMessage = useCallback(async (rawText) => {
+  // Main message send pipeline (Safety Guardrail -> Plugin Hooks -> Dual-Channel Pre-Flight -> Hermes Recall -> Stream -> Candidates)
+  const handleSendMessage = useCallback(async (rawText, { stripImage = false } = {}) => {
     if (!activeCharacter || !hermesRef.current) return;
     const text = String(rawText || '').trim();
-    const visionToUse = attachedVision;
+    const visionToUse = stripImage ? null : attachedVision;
     if (!text && !visionToUse) return;
 
+    lastUserActivityAtRef.current = Date.now();
+    abortProactiveWhisper();
     stopCurrentTurn();
+    setVisionDegradePrompt(null);
 
     // Check gentle late-night care nudge (00:00-05:00 & >= 120m)
     if (!lateNightDismissedRef.current) {
@@ -799,46 +1209,28 @@ export function App() {
       }
     }
 
-    // Run plugin before-send hooks (isolated)
-    let outgoingText = text || '帮我看看这张图。';
-    let beforeSendHints = [];
-    let volatileWatchFrame = null;
-    if (pluginRegRef.current) {
-      const hookOut = await pluginRegRef.current.runBeforeSendHooks({
-        characterId: activeCharacter.id,
-        text: outgoingText,
-        hasExplicitVision: Boolean(visionToUse)
-      });
-      const hookPayload = hookOut?.payload || {};
-      if (Array.isArray(hookPayload.contextHints) && hookPayload.contextHints.length > 0) {
-        beforeSendHints = hookPayload.contextHints;
-      }
-      if (!visionToUse && typeof hookPayload.watchFrameDataUrl === 'string' && hookPayload.watchFrameDataUrl.startsWith('data:image/')) {
-        volatileWatchFrame = hookPayload.watchFrameDataUrl;
-      }
-    }
+    const outgoingText = text || '帮我看看这张图。';
 
-    // Append user turn to persistent per-character timeline (NEVER persist volatile watch frames)
-    const userMsg = {
-      id: createId('usr'),
-      role: 'user',
-      content: outgoingText,
-      imagePreview: visionToUse?.dataUrl || null,
-      ts: Date.now()
-    };
-    setAttachedVision(null);
-    setCheckinCard(null);
-    setMessages((prev) => [...prev, userMsg]);
-    await hermesRef.current.appendTurn(activeCharacter.id, {
-      id: userMsg.id,
-      role: 'user',
-      content: outgoingText,
-      ts: userMsg.ts
-    });
-
-    // 1. Independent Crisis Safety Guardrail (NEVER overridden by any persona)
+    // 1. Independent Crisis Safety Guardrail FIRST (NEVER blocked by missing API key or vision model)
     const safety = evaluateUserInputSafety(outgoingText);
     if (safety.triggered) {
+      const userMsg = {
+        id: createId('usr'),
+        role: 'user',
+        content: outgoingText,
+        imagePreview: visionToUse?.dataUrl || null,
+        ts: Date.now()
+      };
+      setAttachedVision(null);
+      setCheckinCard(null);
+      setMessages((prev) => [...prev, userMsg]);
+      await hermesRef.current.appendTurn(activeCharacter.id, {
+        id: userMsg.id,
+        role: 'user',
+        content: outgoingText,
+        ts: userMsg.ts
+      });
+
       avatarMgrRef.current?.setPose('soft');
       avatarMgrRef.current?.setExpression('gentle');
       setCurrentPose('soft');
@@ -857,15 +1249,83 @@ export function App() {
       return;
     }
 
-    // Check API connection before calling model
-    const useWs = Boolean(wsEnabled && wsUrl);
-    if (!useWs && !apiKey) {
+    // 2. Run plugin before-send hooks (isolated)
+    let beforeSendHints = [];
+    let volatileWatchFrame = null;
+    if (pluginRegRef.current) {
+      const hookOut = await pluginRegRef.current.runBeforeSendHooks({
+        characterId: activeCharacter.id,
+        text: outgoingText,
+        hasExplicitVision: Boolean(visionToUse)
+      });
+      const hookPayload = hookOut?.payload || {};
+      if (Array.isArray(hookPayload.contextHints) && hookPayload.contextHints.length > 0) {
+        beforeSendHints = hookPayload.contextHints;
+      }
+      if (
+        !stripImage &&
+        !visionToUse &&
+        typeof hookPayload.watchFrameDataUrl === 'string' &&
+        hookPayload.watchFrameDataUrl.startsWith('data:image/')
+      ) {
+        volatileWatchFrame = hookPayload.watchFrameDataUrl;
+      }
+    }
+
+    // 3. Pre-Flight Dual-Channel Route Check BEFORE appending user bubble or clearing attachedVision
+    const hasExplicitImage = Boolean(visionToUse?.dataUrl);
+    let effectiveImageDataUrl = hasExplicitImage ? visionToUse.dataUrl : volatileWatchFrame;
+    let route = resolveModelRoute({
+      hasImage: Boolean(effectiveImageDataUrl),
+      config: providerConfig,
+      wsReady
+    });
+
+    if (!route.ok && !hasExplicitImage && volatileWatchFrame) {
+      effectiveImageDataUrl = null;
+      toast.info('当前未配置视觉模型，已仅发送文字；可在设置中配置视觉模型开启识图');
+      route = resolveModelRoute({
+        hasImage: false,
+        config: providerConfig,
+        wsReady
+      });
+    }
+
+    if (!route.ok) {
+      if (hasExplicitImage && (route.code === 'vision_model_unconfigured' || route.canStripImage)) {
+        setVisionDegradePrompt({
+          pendingText: text,
+          message: route.message,
+          code: route.code,
+          canStripImage: Boolean(route.canStripImage)
+        });
+        return;
+      }
+      setSettingsFocusVision(false);
       setSettingsOpen(true);
-      toast.info('请先填写 DeepSeek API Key，或配置本地 5060 Ti 语音后端');
+      toast.info(route.message);
       return;
     }
 
-    // 2. Build bounded Hermes + Session Recall + Plugin Context + A-Anchor payload
+    // 4. Route confirmed ready — append user turn & clear transient attachment
+    const userMsg = {
+      id: createId('usr'),
+      role: 'user',
+      content: outgoingText,
+      imagePreview: visionToUse?.dataUrl || null,
+      ts: Date.now()
+    };
+    setAttachedVision(null);
+    setCheckinCard(null);
+    setMessages((prev) => [...prev, userMsg]);
+    await hermesRef.current.appendTurn(activeCharacter.id, {
+      id: userMsg.id,
+      role: 'user',
+      content: outgoingText,
+      ts: userMsg.ts
+    });
+
+    // 5. Build bounded Hermes + Session Recall + Plugin Context + A-Anchor payload
     const [recalled, pluginCtx] = await Promise.all([
       hermesRef.current.searchSessions(activeCharacter.id, outgoingText, { limit: 3 }).catch(() => []),
       pluginRegRef.current
@@ -896,7 +1356,7 @@ export function App() {
         nightAmbience: nightTheme
       },
       recentMessages: contextRecent,
-      pendingImage: visionToUse?.dataUrl || volatileWatchFrame || null,
+      pendingImage: effectiveImageDataUrl || null,
       hermesUserMd: memoryDocs.userMd,
       hermesMemoryMd: memoryDocs.memoryMd,
       episodicSummary,
@@ -915,6 +1375,7 @@ export function App() {
     avatarMgrRef.current?.setWatching?.(true);
 
     const handleActionEvent = (evt) => {
+      if (evt?.runId && evt.runId !== runId) return;
       if (activeRunIdRef.current !== runId) return;
       const mood = evt?.payload?.mood;
       const expr = evt?.payload?.expr;
@@ -975,17 +1436,18 @@ export function App() {
     };
 
     try {
-      if (useWs && wsAdapterRef.current) {
+      if (route.channel === 'ws' && wsAdapterRef.current) {
         let acc = '';
-        await wsAdapterRef.current.streamTurn({
+        const wsRes = await wsAdapterRef.current.streamTurn({
           messages: bounded.messages,
-          model,
+          model: route.model,
           runId,
           sceneRevision: 1,
           sessionId: activeCharacter.id,
           signal: abortCtrl.signal,
           onAction: handleActionEvent,
           onChunk: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
             if (activeRunIdRef.current !== runId) return;
             const delta = evt?.payload?.delta || '';
             acc += delta;
@@ -993,25 +1455,38 @@ export function App() {
             setLiveSubtitle(acc);
           },
           onAudioChunk: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
             if (activeRunIdRef.current !== runId) return;
-            if (evt?.payload?.audioBase64) {
-              lipSyncRef.current?.enqueueAudio?.(evt.payload);
+            const p = evt?.payload;
+            if (p && (p.audioBase64 || p.pcm16Base64 || p.audioUrl)) {
+              lipSyncRef.current?.enqueueAudio?.(p);
             }
           },
           onDone: (evt) => {
-            finalizeAssistantTurn(evt?.payload?.replyText || acc);
+            if (evt?.runId && evt.runId !== runId) return;
+            finalizeAssistantTurn(evt?.payload?.text || evt?.payload?.replyText || acc);
           },
           onError: (evt) => {
+            if (evt?.runId && evt.runId !== runId) return;
             if (activeRunIdRef.current !== runId) return;
             stopCurrentTurn();
-            toast.error(evt?.payload?.userMessage || '本地语音后端连接异常，可在设置中切回浏览器直连');
+            toast.error(
+              evt?.payload?.message ||
+                evt?.payload?.userMessage ||
+                '本地语音后端连接异常，可在设置中切回浏览器直连'
+            );
           }
         });
+        if (activeRunIdRef.current === runId && wsRes && !wsRes.ok && !wsRes.aborted) {
+          stopCurrentTurn();
+          toast.error(wsRes.error || '本地语音后端连接异常，可在设置中切回浏览器直连');
+        }
       } else {
         let acc = '';
         await deepseekRef.current.streamTurn({
-          apiKey,
-          model,
+          apiUrl: route.apiUrl,
+          apiKey: route.apiKey,
+          model: route.model,
           messages: bounded.messages,
           runId,
           sceneRevision: 1,
@@ -1026,12 +1501,16 @@ export function App() {
             setLiveSubtitle(acc);
           },
           onDone: (evt) => {
-            finalizeAssistantTurn(evt?.payload?.replyText || acc);
+            finalizeAssistantTurn(evt?.payload?.text || evt?.payload?.replyText || acc);
           },
           onError: (evt) => {
             if (activeRunIdRef.current !== runId) return;
             stopCurrentTurn();
-            toast.error(evt?.payload?.userMessage || '请求模型失败，请检查网络或 API Key');
+            toast.error(
+              evt?.payload?.message ||
+                evt?.payload?.userMessage ||
+                '请求模型失败，请检查网络或接口设置'
+            );
           }
         });
       }
@@ -1046,17 +1525,17 @@ export function App() {
   }, [
     activeCharacter,
     attachedVision,
+    abortProactiveWhisper,
     stopCurrentTurn,
-    wsEnabled,
-    wsUrl,
-    apiKey,
+    providerConfig,
+    wsReady,
     messages,
     currentPose,
     nightTheme,
     memoryDocs,
-    episodicSummary,
-    model
+    episodicSummary
   ]);
+  sendMessageRef.current = handleSendMessage;
 
   // 1-Tap Candidate Memory confirm / ignore
   const handleConfirmCandidate = useCallback(async (candId) => {
@@ -1081,52 +1560,59 @@ export function App() {
   // Anthropic Dreaming sleep consolidation trigger (Online LLM -> Offline Heuristic fallback) & Undo
   const handleRunDream = useCallback(async ({ source = 'manual' } = {}) => {
     if (!activeCharacter || !hermesRef.current || dreamRunning) return;
+    const targetChar = activeCharacter;
+    const cid = targetChar.id;
     setDreamRunning(true);
     try {
       const llmCaller = createDreamLlmCaller({
-        apiKey,
-        model,
+        apiUrl: providerConfig.baseUrl,
+        apiKey: providerConfig.apiKey,
+        model: providerConfig.model || DEFAULT_MODEL,
         wsEnabled,
         wsUrl
       });
 
       const res = await runDreamConsolidation({
-        characterId: activeCharacter.id,
-        character: activeCharacter,
+        characterId: cid,
+        character: targetChar,
         memoryStore: hermesRef.current,
         llmCaller,
         pluginRegistry: pluginRegRef.current
       });
 
-      const [nextDocs, nextLogs, nextTimeline] = await Promise.all([
-        hermesRef.current.getMemoryDocs(activeCharacter.id),
-        hermesRef.current.listDreamLogs(activeCharacter.id),
-        hermesRef.current.getTimeline(activeCharacter.id)
-      ]);
-      setMemoryDocs(nextDocs);
-      setDreamLogs(nextLogs);
-      setEpisodicSummary(nextTimeline?.episodicSummary || '');
-
-      if (res?.dreamNote) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: createId('dream_msg'),
-            role: 'assistant',
-            kind: 'dream_note',
-            content: res.dreamNote,
-            ts: Date.now()
-          }
+      if (activeCharIdRef.current === cid) {
+        const [nextDocs, nextLogs, nextTimeline] = await Promise.all([
+          hermesRef.current.getMemoryDocs(cid),
+          hermesRef.current.listDreamLogs(cid),
+          hermesRef.current.getTimeline(cid)
         ]);
+        if (activeCharIdRef.current === cid) {
+          setMemoryDocs(nextDocs);
+          setDreamLogs(nextLogs);
+          setEpisodicSummary(nextTimeline?.episodicSummary || '');
+
+          if (res?.dreamNote) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: createId('dream_msg'),
+                role: 'assistant',
+                kind: 'dream_note',
+                content: res.dreamNote,
+                ts: Date.now()
+              }
+            ]);
+          }
+        }
       }
 
       const modeTitle = res?.usedLlm
-        ? `「${activeCharacter.name}」睡醒啦（在线模型巩固完成）`
+        ? `「${targetChar.name}」睡醒啦（在线模型巩固完成）`
         : llmCaller && res?.fallbackReason
-          ? `「${activeCharacter.name}」睡醒啦（已自动降级为离线巩固）`
+          ? `「${targetChar.name}」睡醒啦（已自动降级为离线巩固）`
           : source === 'late_night_sleep'
-            ? `伴眠结束，「${activeCharacter.name}」已自动整理今晚记忆`
-            : `「${activeCharacter.name}」睡醒啦，记忆已整理完成`;
+            ? `伴眠结束，「${targetChar.name}」已自动整理今晚记忆`
+            : `「${targetChar.name}」睡醒啦，记忆已整理完成`;
 
       toast.success(modeTitle, {
         description: res?.dreamNote || `新增 ${res?.added?.length || 0} 条，精简 ${res?.pruned?.length || 0} 条`,
@@ -1142,7 +1628,7 @@ export function App() {
     } finally {
       setDreamRunning(false);
     }
-  }, [activeCharacter, dreamRunning, apiKey, model, wsEnabled, wsUrl]);
+  }, [activeCharacter, dreamRunning, providerConfig, wsEnabled, wsUrl]);
 
   useEffect(() => {
     runDreamRef.current = handleRunDream;
@@ -1168,25 +1654,15 @@ export function App() {
   const handleToggleVoiceRecord = useCallback(async () => {
     const rec = voiceRecRef.current;
     if (!rec) return;
+    lastUserActivityAtRef.current = Date.now();
+    abortProactiveWhisper();
     if (isRecordingVoice) {
       const res = await rec.stop();
       setVoiceInterimText('');
-      if (res?.transcript?.trim()) {
+      if (res?.transcript?.trim() && !res?.alreadyDelivered) {
         handleSendMessage(res.transcript.trim());
       } else if (res?.audioBase64 && wsEnabled && wsUrl && wsAdapterRef.current) {
-        try {
-          const asr = await wsAdapterRef.current.recognizeAudio({
-            audioBase64: res.audioBase64,
-            mimeType: res.mimeType
-          });
-          if (asr?.text?.trim()) {
-            handleSendMessage(asr.text.trim());
-          } else {
-            toast.info('没有听清说话内容，请再试一次');
-          }
-        } catch {
-          toast.error('语音识别失败，请检查本地语音后端');
-        }
+        await dispatchBackendAudioToAsr(res);
       }
       return;
     }
@@ -1195,9 +1671,9 @@ export function App() {
     if (!started?.ok) {
       toast.error(started?.message || '当前浏览器不支持麦克风语音输入');
     }
-  }, [isRecordingVoice, handleSendMessage, wsEnabled, wsUrl]);
+  }, [isRecordingVoice, handleSendMessage, wsEnabled, wsUrl, dispatchBackendAudioToAsr, abortProactiveWhisper]);
 
-  // Hands-free full-duplex call toggle
+  // Hands-free full-duplex call toggle (all callbacks use fresh refs — zero stale closures)
   const handleToggleHandsFreeCall = useCallback(async () => {
     if (callState !== 'idle' && handsFreeRef.current) {
       await handsFreeRef.current.stop();
@@ -1208,11 +1684,88 @@ export function App() {
     if (!handsFreeRef.current) {
       handsFreeRef.current = createHandsFreeCallController({
         onStateChange: ({ state }) => setCallState(state),
-        onInterruptPlayback: () => stopCurrentTurn(),
-        onTranscriptReady: async ({ text }) => {
-          if (text?.trim()) {
-            await handleSendMessage(text.trim());
+        onInterruptPlayback: () => stopCurrentTurnRef.current?.(),
+        onStartSegmentRecord: async () => {
+          if (wsEnabledRef.current && wsUrlRef.current && voiceRecRef.current) {
+            return voiceRecRef.current.startBackendRecording();
           }
+          return { ok: true };
+        },
+        onStopSegmentRecord: async () => {
+          if (voiceRecRef.current?.getMode?.() === 'recording_backend') {
+            return voiceRecRef.current.stopBackendRecording();
+          }
+          if (!(wsEnabledRef.current && wsUrlRef.current)) {
+            return {
+              ok: false,
+              audioBase64: '',
+              mimeType: '',
+              durationMs: 500,
+              fallbackToBrowserAsr: true,
+              message: '未配置本地语音后端，尝试使用浏览器语音识别'
+            };
+          }
+          return { ok: false, audioBase64: '', mimeType: '', durationMs: 0, reason: 'not_recording' };
+        },
+        onCancelSegmentRecord: () => {
+          voiceRecRef.current?.cancelBackendRecording?.();
+          voiceRecRef.current?.stopBrowserRecognition?.();
+        },
+        onRecognizeAudio: async ({ audioBase64, mimeType }) => {
+          if (wsEnabledRef.current && wsUrlRef.current && wsAdapterRef.current) {
+            return wsAdapterRef.current.sendAudioInput({
+              audioBase64,
+              mimeType,
+              sessionId: activeCharIdRef.current || DEFAULT_CHARACTER_ID
+            });
+          }
+          return {
+            ok: false,
+            text: '',
+            emotionHint: '',
+            fallbackToBrowserAsr: true,
+            message: '本地语音后端未连接，切换浏览器语音识别'
+          };
+        },
+        fallbackBrowserRecognition: () =>
+          new Promise((resolve) => {
+            const rec = voiceRecRef.current;
+            if (!rec) {
+              resolve({ ok: false, text: '', message: '语音录制器未就绪' });
+              return;
+            }
+            let settled = false;
+            const finish = (payload) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              setVoiceInterimText('');
+              resolve(payload);
+            };
+            const timer = setTimeout(() => {
+              rec.stopBrowserRecognition?.();
+              finish({ ok: false, text: '', message: '浏览器语音识别超时' });
+            }, 10000);
+            const started = rec.startBrowserRecognition({
+              lang: 'zh-CN',
+              interimResults: true,
+              onInterim: (t) => setVoiceInterimText(t || ''),
+              onTranscript: (text) => finish({ ok: true, text }),
+              onError: (err) => finish({ ok: false, text: '', message: err?.message || '浏览器语音识别失败' }),
+              onEnd: ({ transcript }) => finish({ ok: Boolean(transcript), text: transcript || '' })
+            });
+            if (!started?.ok) {
+              finish({ ok: false, text: '', message: started?.message || '当前浏览器不支持原生语音识别' });
+            }
+          }),
+        onTranscriptReady: async ({ text }) => {
+          const cleaned = text?.trim();
+          if (!cleaned) return { ok: false };
+          await sendMessageRef.current?.(cleaned);
+          if (!lipSyncRef.current?.isSpeaking?.()) {
+            handsFreeRef.current?.notifyPlaybackEnd?.();
+          }
+          return { ok: true };
         },
         onError: (err) => {
           toast.error(err?.message || '免提通话不可用');
@@ -1224,9 +1777,9 @@ export function App() {
       toast.success('免提通话已开启，直接开口说话即可');
     } else {
       setCallState('idle');
-      toast.error(res?.message || '需要麦克风权限才能开启免提通话');
+      toast.error(res?.error || res?.message || '需要麦克风权限才能开启免提通话');
     }
-  }, [callState, handleSendMessage, stopCurrentTurn]);
+  }, [callState]);
 
   // Vision capture actions
   const handlePickVisionPhoto = useCallback(async (file) => {
@@ -1331,6 +1884,7 @@ export function App() {
 
     if (!nextEnabled) {
       if (pluginId === WATCH_TOGETHER_PLUGIN_ID) {
+        abortProactiveWhisper();
         screenSamplerRef.current?.stopSharing?.();
       } else if (pluginId === FOCUS_POMODORO_PLUGIN_ID) {
         pomodoroRef.current?.cancel?.();
@@ -1338,13 +1892,13 @@ export function App() {
         sleepRef.current?.stop?.({ restoreTheme: false });
       }
     }
-  }, []);
+  }, [abortProactiveWhisper]);
 
   // Direct-entry daily check-in quick reply handler
   const handleSelectCheckinReply = useCallback(async (replyText) => {
     setCheckinCard(null);
     if (!replyText) return;
-    if ((wsEnabled && wsUrl) || apiKey) {
+    if (textRouteReady) {
       await handleSendMessage(replyText);
       return;
     }
@@ -1365,7 +1919,7 @@ export function App() {
     setLiveSubtitle(localReply.content);
     await hermesRef.current.appendTurn(activeCharacter.id, userTurn);
     await hermesRef.current.appendTurn(activeCharacter.id, localReply);
-  }, [wsEnabled, wsUrl, apiKey, handleSendMessage, activeCharacter]);
+  }, [textRouteReady, handleSendMessage, activeCharacter]);
 
   // Unified context passed to all 4 dynamic plugin UI slots
   const pluginSlotContext = useMemo(
@@ -1373,6 +1927,13 @@ export function App() {
       watchTogetherState,
       pomodoroState,
       sleepState,
+      visionReady,
+      visionBadgeText: visionReadiness.badgeText,
+      onOpenVisionSettings: () => {
+        setPluginDrawerOpen(false);
+        setSettingsFocusVision(true);
+        setSettingsOpen(true);
+      },
       onOpenPluginTab: (tabId) => {
         setPluginDrawerTab(tabId || 'overview');
         setPluginDrawerOpen(true);
@@ -1387,6 +1948,7 @@ export function App() {
         }
       },
       onPauseWatchTogether: () => {
+        abortProactiveWhisper();
         watchTogetherRef.current?.pause?.();
         toast.info('陪我看已隐私暂停，临时画面缓存已清空');
       },
@@ -1395,11 +1957,37 @@ export function App() {
         toast.success('已恢复陪我看像素差分采样');
       },
       onStopWatchTogether: () => {
+        abortProactiveWhisper();
         screenSamplerRef.current?.stopSharing?.();
         toast.info('已停止屏幕共享并立即清空临时画面缓存');
       },
       onConfigureWatchTogether: (cfg) => {
         watchTogetherRef.current?.configure?.(cfg);
+      },
+      onToggleWatchTogetherProactive: (enabled) => {
+        if (enabled && !visionReady) {
+          toast.info('请先在设置中配置视觉模型，再开启画面大变化主动搭话');
+          return;
+        }
+        if (!enabled) {
+          abortProactiveWhisper();
+        }
+        watchTogetherRef.current?.setProactiveEnabled?.(Boolean(enabled));
+        toast.success(
+          enabled
+            ? '已开启「画面大变化主动搭话」（强冷却节流，随时可一键静音）'
+            : '已关闭画面大变化主动搭话'
+        );
+      },
+      onToggleWatchTogetherProactiveMute: (muted) => {
+        if (muted) {
+          abortProactiveWhisper();
+        }
+        watchTogetherRef.current?.setProactiveMuted?.(Boolean(muted));
+        toast.info(muted ? '已静音主动搭话（仍保留陪我看画面共享）' : '已恢复主动轻声搭话');
+      },
+      onSetWatchTogetherProactiveCooldown: (ms) => {
+        watchTogetherRef.current?.setProactiveCooldownMs?.(ms);
       },
       // Focus Pomodoro actions
       onSetPomodoroTask: (label) => {
@@ -1431,7 +2019,7 @@ export function App() {
         toast.success('专注验收已记录，将在下次睡眠梦境中自动巩固', {
           description: res.record.reviewNote || `${res.record.minutes} 分钟专注（${res.record.taskLabel}）`
         });
-        if ((wsEnabled && wsUrl) || apiKey) {
+        if (textRouteReady) {
           await handleSendMessage(res.reviewMessage);
         } else if (activeCharacter && hermesRef.current) {
           const summaryMsg = {
@@ -1477,13 +2065,14 @@ export function App() {
       watchTogetherState,
       pomodoroState,
       sleepState,
-      wsEnabled,
-      wsUrl,
-      apiKey,
+      visionReady,
+      visionReadiness.badgeText,
+      textRouteReady,
       handleSendMessage,
       activeCharacter,
       nightTheme,
-      handleRunDream
+      handleRunDream,
+      abortProactiveWhisper
     ]
   );
 
@@ -1513,7 +2102,25 @@ export function App() {
   }
 
   return (
-    <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)]">
+    <div
+      className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)]"
+      onInputCapture={(e) => {
+        if (e.target?.matches?.('textarea[aria-label="输入消息"]')) {
+          const nowTs = Date.now();
+          lastComposerInputAtRef.current = nowTs;
+          lastUserActivityAtRef.current = nowTs;
+          abortProactiveWhisper();
+        }
+      }}
+      onKeyDownCapture={(e) => {
+        if (e.target?.matches?.('textarea[aria-label="输入消息"]')) {
+          const nowTs = Date.now();
+          lastComposerInputAtRef.current = nowTs;
+          lastUserActivityAtRef.current = nowTs;
+          abortProactiveWhisper();
+        }
+      }}
+    >
       <Toaster position="top-center" theme={nightTheme ? 'dark' : 'light'} />
 
       {/* Minimal Top Bar */}
@@ -1536,7 +2143,7 @@ export function App() {
                 {activeCharacter?.name || '小涛'}
               </h1>
               <span className="hidden sm:inline-block rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                {wsEnabled && wsUrl ? '本地语音后端' : apiKey ? '已就绪' : '待填 Key'}
+                {wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '待填 Key'}
               </span>
             </div>
             <p className="truncate text-[12px] text-[var(--text-muted)]">
@@ -1570,12 +2177,15 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsFocusVision(false);
+              setSettingsOpen(true);
+            }}
             aria-label="连接与模型设置"
             className="tx-surface relative inline-flex h-9 w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <Settings2 className="h-4 w-4" strokeWidth={1.7} />
-            {!apiKey && !(wsEnabled && wsUrl) && (
+            {!textRouteReady && (
               <span
                 aria-hidden="true"
                 className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent-main)]"
@@ -1636,47 +2246,109 @@ export function App() {
           }
         />
 
-        <TimelineChat
-          character={activeCharacter}
-          messages={messages}
-          streamingText={streamingText}
-          isStreaming={isStreaming}
-          pendingCandidates={pendingCandidates}
-          lateNightNudge={lateNightNudge}
-          outboundSummary={outboundSummary}
-          attachedVision={attachedVision}
-          isRecordingVoice={isRecordingVoice}
-          voiceInterimText={voiceInterimText}
-          pluginCount={plugins.length}
-          enabledPluginCount={enabledPluginCount}
-          checkinCard={checkinCard}
-          onSelectCheckinReply={handleSelectCheckinReply}
-          onDismissCheckinCard={() => setCheckinCard(null)}
-          composerDockSlot={
-            <PluginSlotRenderer
-              slot={PLUGIN_SLOTS.COMPOSER_DOCK}
-              plugins={plugins}
-              context={pluginSlotContext}
-            />
-          }
-          onSendMessage={handleSendMessage}
-          onStopStreaming={stopCurrentTurn}
-          onConfirmCandidate={handleConfirmCandidate}
-          onIgnoreCandidate={handleIgnoreCandidate}
-          onDismissLateNightNudge={() => {
-            lateNightDismissedRef.current = true;
-            setLateNightNudge(null);
-          }}
-          onPickVisionPhoto={handlePickVisionPhoto}
-          onCaptureVisionCamera={handleCaptureCamera}
-          onCaptureVisionScreen={handleCaptureScreen}
-          onClearVision={() => setAttachedVision(null)}
-          onToggleVoiceRecord={handleToggleVoiceRecord}
-          onOpenPluginDock={() => {
-            setPluginDrawerTab('overview');
-            setPluginDrawerOpen(true);
-          }}
-        />
+        <div className="flex flex-1 min-h-0 min-w-0 flex-col">
+          {visionDegradePrompt && (
+            <div
+              role="alert"
+              data-vision-degrade-banner="true"
+              className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-[16px] border border-[var(--safety-border)] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)] space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
+                  {visionDegradePrompt.message}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setVisionDegradePrompt(null)}
+                  aria-label="关闭提示"
+                  className="tx-surface shrink-0 rounded-[10px] px-1.5 py-0.5 text-[14px] leading-none text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+              {visionDegradePrompt.pendingText && (
+                <p className="truncate text-[11.5px] text-[var(--text-muted)]">
+                  待发文字：「{visionDegradePrompt.pendingText}」
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsFocusVision(true);
+                    setSettingsOpen(true);
+                  }}
+                  className="tx-surface h-8 px-3 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[12px] font-medium hover:opacity-90 cursor-pointer"
+                >
+                  打开设置配置视觉模型
+                </button>
+                {visionDegradePrompt.canStripImage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const textOnly = visionDegradePrompt.pendingText;
+                      setVisionDegradePrompt(null);
+                      setAttachedVision(null);
+                      if (textOnly) {
+                        handleSendMessage(textOnly, { stripImage: true });
+                      } else {
+                        toast.info('已移除图片，可直接输入文字发送');
+                      }
+                    }}
+                    className="tx-surface h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    移除图片仅发文字
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <TimelineChat
+            character={activeCharacter}
+            messages={messages}
+            streamingText={streamingText}
+            isStreaming={isStreaming}
+            pendingCandidates={pendingCandidates}
+            lateNightNudge={lateNightNudge}
+            outboundSummary={outboundSummary}
+            attachedVision={attachedVision}
+            isRecordingVoice={isRecordingVoice}
+            voiceInterimText={voiceInterimText}
+            pluginCount={plugins.length}
+            enabledPluginCount={enabledPluginCount}
+            checkinCard={checkinCard}
+            onSelectCheckinReply={handleSelectCheckinReply}
+            onDismissCheckinCard={() => setCheckinCard(null)}
+            composerDockSlot={
+              <PluginSlotRenderer
+                slot={PLUGIN_SLOTS.COMPOSER_DOCK}
+                plugins={plugins}
+                context={pluginSlotContext}
+              />
+            }
+            onSendMessage={handleSendMessage}
+            onStopStreaming={stopCurrentTurn}
+            onConfirmCandidate={handleConfirmCandidate}
+            onIgnoreCandidate={handleIgnoreCandidate}
+            onDismissLateNightNudge={() => {
+              lateNightDismissedRef.current = true;
+              setLateNightNudge(null);
+            }}
+            onPickVisionPhoto={handlePickVisionPhoto}
+            onCaptureVisionCamera={handleCaptureCamera}
+            onCaptureVisionScreen={handleCaptureScreen}
+            onClearVision={() => {
+              setAttachedVision(null);
+              setVisionDegradePrompt(null);
+            }}
+            onToggleVoiceRecord={handleToggleVoiceRecord}
+            onOpenPluginDock={() => {
+              setPluginDrawerTab('overview');
+              setPluginDrawerOpen(true);
+            }}
+          />
+        </div>
       </div>
 
       {/* Drawers & Modals */}
@@ -1748,44 +2420,60 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        apiKey={apiKey}
-        rememberKey={rememberKey}
-        model={model}
+        onOpenChange={(nextOpen) => {
+          setSettingsOpen(nextOpen);
+          if (!nextOpen) {
+            setSettingsFocusVision(false);
+          }
+        }}
+        initialExpandVision={settingsFocusVision}
+        providerConfig={providerConfig}
         wsUrl={wsUrl}
         wsEnabled={wsEnabled}
         wsStatus={wsStatus}
-        onSaveApiKey={(key, remember) => {
-          setApiKey(key, { rememberOnDevice: remember });
-          setApiKeyState(key);
-          setRememberKeyState(remember);
+        onSaveProviderConfig={(patch) => {
+          const next = setProviderConfig(patch);
+          setProviderConfigState(next);
+          if (getVisionReadiness(next, { wsReady }).ready) {
+            setVisionDegradePrompt(null);
+          }
         }}
         onClearApiKey={() => {
           clearApiKey();
-          setApiKeyState('');
-          setRememberKeyState(false);
+          setProviderConfigState(getProviderConfig());
         }}
-        onChangeModel={(nextModel) => {
-          setModel(nextModel);
-          setModelState(nextModel);
+        onClearVisionApiKey={() => {
+          clearVisionApiKey();
+          setProviderConfigState(getProviderConfig());
         }}
         onSaveWsConfig={(url, enabled) => {
           setSavedWsUrl(url);
           setWsBackendEnabled(enabled);
           setWsUrlState(url);
           setWsEnabledState(enabled);
+          if (!enabled) {
+            wsAdapterRef.current?.disconnect?.('disabled');
+          }
           wsAdapterRef.current?.setUrl?.(url);
           setWsStatus(enabled ? '已启用' : '浏览器直连');
+          if (enabled && url) {
+            setVisionDegradePrompt(null);
+          }
         }}
         onTestWsConnection={async (url) => {
-          const t0 = performance.now();
-          const healthUrl = url.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws\/chat.*$/i, '/health');
-          const res = await fetch(healthUrl, { method: 'GET' });
-          if (!res.ok) return { ok: false, message: `HTTP ${res.status}` };
-          return { ok: true, latencyMs: Math.round(performance.now() - t0) };
+          if (!wsAdapterRef.current?.checkHealth) {
+            return { ok: false, message: 'WebSocket 适配器尚未就绪' };
+          }
+          const res = await wsAdapterRef.current.checkHealth(url);
+          return {
+            ...res,
+            message: res?.error || res?.message || ''
+          };
         }}
         onClearWsConfig={() => {
           clearSavedWsUrl();
+          wsAdapterRef.current?.disconnect?.('config_cleared');
+          wsAdapterRef.current?.setUrl?.('');
           setWsUrlState('');
           setWsEnabledState(false);
           setWsStatus('浏览器直连');
