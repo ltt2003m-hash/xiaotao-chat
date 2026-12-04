@@ -1461,7 +1461,132 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tok_urllib_333333", urllib_ctx.exception.message)
         self.assertNotIn("sk-urllib-444444", urllib_ctx.exception.message)
 
+    async def test_16_video_proxy_endpoints_and_zero_key_leakage(self) -> None:
+        from server.video_provider import (
+            MOCK_MP4_BYTES,
+            DisabledVideoProvider,
+            MockVideoProvider,
+            MuseVideoHttpProvider,
+            PROVIDER_PRESETS,
+            extract_task_id,
+            extract_video_url,
+            sanitize_video_error,
+        )
+
+        # 1. Disabled provider returns 503 and exposes videoEnabled=False
+        app_disabled = create_app(
+            llm_provider=MockLLMProvider(),
+            tts_provider=MockTTSProvider(),
+            video_provider=DisabledVideoProvider(),
+        )
+        st, _, body = await asgi_http_get(app_disabled, "/api/capabilities")
+        self.assertEqual(st, 200)
+        caps = json.loads(body.decode("utf-8"))
+        self.assertFalse(caps["videoEnabled"])
+        self.assertEqual(caps["videoProvider"], "none")
+
+        st, _, body = await asgi_http_post(
+            app_disabled,
+            "/api/video/generate",
+            json_body={"slot": "idle", "imageDataUrl": "data:image/png;base64,iVBORw0KGgo="},
+        )
+        self.assertEqual(st, 503)
+        self.assertFalse(json.loads(body.decode("utf-8"))["ok"])
+
+        # 2. Mock provider full async round-trip: submit -> poll -> download MP4
+        app_mock = create_app(
+            llm_provider=MockLLMProvider(),
+            tts_provider=MockTTSProvider(),
+            video_provider=MockVideoProvider(polls_until_done=2),
+        )
+        st, _, body = await asgi_http_get(app_mock, "/api/capabilities")
+        self.assertEqual(st, 200)
+        caps = json.loads(body.decode("utf-8"))
+        self.assertTrue(caps["videoEnabled"])
+        self.assertEqual(caps["videoProvider"], "mock")
+        self.assertEqual(caps["videoModel"], "mock-muse-video")
+
+        st, _, body = await asgi_http_post(
+            app_mock,
+            "/api/video/generate",
+            json_body={"slot": "thinking", "imageDataUrl": "data:image/png;base64,iVBORw0KGgo=", "characterName": "小涛"},
+        )
+        self.assertEqual(st, 200)
+        sub_data = json.loads(body.decode("utf-8"))
+        self.assertTrue(sub_data["ok"])
+        task_id = sub_data["taskId"]
+        self.assertEqual(sub_data["slot"], "thinking")
+
+        st, _, body = await asgi_http_get(app_mock, f"/api/video/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        poll1 = json.loads(body.decode("utf-8"))
+        self.assertEqual(poll1["status"], "processing")
+        self.assertIsNone(poll1["downloadUrl"])
+
+        st, _, body = await asgi_http_get(app_mock, f"/api/video/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        poll2 = json.loads(body.decode("utf-8"))
+        self.assertEqual(poll2["status"], "completed")
+        self.assertEqual(poll2["downloadUrl"], f"/api/video/tasks/{task_id}/download")
+
+        st, hdrs, dl_bytes = await asgi_http_get(app_mock, poll2["downloadUrl"])
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type", "").split(";")[0], "video/mp4")
+        self.assertEqual(dl_bytes, MOCK_MP4_BYTES)
+
+        # 3. APIMart / APIMODELS payload & parser compliance + zero key leakage
+        secret_key = "sk-secret-muse-video-99887766"
+        apimart = MuseVideoHttpProvider(
+            provider_name="apimart",
+            api_key=secret_key,
+            **{k: v for k, v in PROVIDER_PRESETS["apimart"].items()},
+        )
+        p_art = apimart.build_submit_payload(slot="idle", image_data_url="data:image/jpeg;base64,AAA")
+        self.assertEqual(p_art["model"], "muse-video-ext")
+        self.assertEqual(p_art["image_urls"], ["data:image/jpeg;base64,AAA"])
+        self.assertEqual(p_art["resolution"], "720p")
+        self.assertNotIn("audio", p_art)
+
+        apimodels = MuseVideoHttpProvider(
+            provider_name="apimodels",
+            api_key=secret_key,
+            **{k: v for k, v in PROVIDER_PRESETS["apimodels"].items()},
+        )
+        p_mod = apimodels.build_submit_payload(slot="happy", image_data_url="data:image/jpeg;base64,BBB")
+        self.assertEqual(p_mod["model"], "muse-video")
+        self.assertEqual(p_mod["image_url"], "data:image/jpeg;base64,BBB")
+        self.assertEqual(p_mod["aspect_ratio"], "9:16")
+        self.assertEqual(p_mod["resolution"], "720p")
+        self.assertNotIn("generate_audio", p_mod)
+
+        self.assertEqual(extract_task_id({"data": [{"task_id": "task_art_1"}]}), "task_art_1")
+        self.assertEqual(extract_task_id({"id": "vid_mod_2", "status": "queued"}), "vid_mod_2")
+        self.assertEqual(
+            extract_video_url({"data": {"status": "completed", "result": {"videos": [{"url": ["https://cdn.example/a.mp4"]}]}}}),
+            "https://cdn.example/a.mp4",
+        )
+        self.assertEqual(
+            extract_video_url({"status": "succeeded", "output": {"video_url": "https://cdn.example/b.mp4"}}),
+            "https://cdn.example/b.mp4",
+        )
+
+        # Verify zero API key leakage in capabilities, health, and error redaction
+        app_http = create_app(
+            llm_provider=MockLLMProvider(),
+            tts_provider=MockTTSProvider(),
+            video_provider=apimart,
+        )
+        _, _, h_bytes = await asgi_http_get(app_http, "/health")
+        _, _, c_bytes = await asgi_http_get(app_http, "/api/capabilities")
+        self.assertNotIn(secret_key, h_bytes.decode("utf-8"))
+        self.assertNotIn(secret_key, c_bytes.decode("utf-8"))
+
+        redacted = sanitize_video_error(f"Upstream auth failed Bearer {secret_key}", secret_key)
+        self.assertNotIn(secret_key, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

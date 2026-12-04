@@ -1604,7 +1604,9 @@ export function App() {
 
   const handleUploadVideoLoop = useCallback(async (charId, slotId, file) => {
     if (!charId || !slotId || !file || !charStoreRef.current) return;
-    await charStoreRef.current.saveCharacterAsset(charId, `video_${slotId}`, file, { fileName: file.name });
+    await charStoreRef.current.saveCharacterAsset(charId, `video_${slotId}`, file, {
+      fileName: file.name || `${slotId}.mp4`
+    });
     if (charId === activeCharIdRef.current) {
       const slots = ['idle', 'thinking', 'speaking', 'happy'];
       const assets = await Promise.all(
@@ -3341,6 +3343,7 @@ export function App() {
         onImportCardJson={handleImportCardJson}
         avatarTelemetry={avatarTelemetry}
         videoLoopSlots={videoLoopSlots}
+        wsUrl={wsUrl}
         onUploadCharacterPhoto={handleUploadCharacterPhoto}
         onUploadCharacterVrm={handleUploadCharacterVrm}
         onUploadVideoLoop={handleUploadVideoLoop}

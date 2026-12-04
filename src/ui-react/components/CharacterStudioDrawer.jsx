@@ -288,6 +288,7 @@ export function CharacterStudioDrawer({
   characterPhotoMap,
   avatarTelemetry = null,
   videoLoopSlots = {},
+  wsUrl = '',
   onSelectCharacter,
   onSaveCharacter,
   onDeleteCharacter,
@@ -310,12 +311,16 @@ export function CharacterStudioDrawer({
   const [calibOpen, setCalibOpen] = useState(false);
   const [draggingKey, setDraggingKey] = useState(null);
   const [previewingRig, setPreviewingRig] = useState(false);
+  const [videoGenState, setVideoGenState] = useState({});
+  const [videoBatchRunning, setVideoBatchRunning] = useState(false);
+  const [videoBackendInfo, setVideoBackendInfo] = useState(null);
 
   const photoInputRef = useRef(null);
   const vrmInputRef = useRef(null);
   const cardInputRef = useRef(null);
   const calibBoxRef = useRef(null);
   const previewTimerRef = useRef(null);
+  const videoAbortRef = useRef(null);
 
   const activeChar = characters.find((c) => c.id === activeCharacterId) || characters[0] || null;
   const activeThumb = (activeChar && characterPhotoMap?.[activeChar.id]) || activeChar?.defaultAvatarUrl || './assets/xiaotao-idle.webp';
@@ -323,6 +328,9 @@ export function CharacterStudioDrawer({
   useEffect(() => {
     return () => {
       if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
+      try {
+        videoAbortRef.current?.abort?.();
+      } catch {}
     };
   }, []);
 
@@ -536,6 +544,113 @@ export function CharacterStudioDrawer({
       await onUploadVideoLoop?.(activeChar.id, slotId, file);
     } catch (err) {
       toast.error(err?.message || '视频循环绑定失败，已保持单图动态渲染');
+    }
+  };
+
+  const handleCheckVideoBackend = async () => {
+    try {
+      const { fetchVideoCapabilities } = await import('../../adapters/videoApi.js');
+      const info = await fetchVideoCapabilities(wsUrl);
+      setVideoBackendInfo(info);
+      if (!info.reachable) {
+        toast.info(`未检测到本机后端（${info.baseUrl}）`, {
+          description: '请先在本机 server/.env 填入 XIAOTAO_VIDEO_API_KEY 并启动 uvicorn server.app:app --port 8000'
+        });
+      } else if (!info.videoEnabled) {
+        toast.info('本机后端已连通，但尚未配置图生视频 Key', {
+          description: '请在 server/.env 填入 XIAOTAO_VIDEO_PROVIDER 与 XIAOTAO_VIDEO_API_KEY 后重启后端'
+        });
+      } else {
+        toast.success(`本机图生视频代理就绪（${info.videoProvider} · ${info.videoModel}）`);
+      }
+      return info;
+    } catch {
+      toast.error('检测本机视频代理失败');
+      return null;
+    }
+  };
+
+  const handleCancelVideoGen = () => {
+    try {
+      videoAbortRef.current?.abort?.();
+    } catch {}
+    videoAbortRef.current = null;
+    setVideoBatchRunning(false);
+    setVideoGenState({});
+    toast.info('已停止等待视频生成');
+  };
+
+  const handleGenerateVideoSlots = async (slotIds) => {
+    if (!activeChar || videoBatchRunning) return;
+    const targets = Array.isArray(slotIds) && slotIds.length > 0 ? slotIds : ['idle'];
+    const controller = new AbortController();
+    videoAbortRef.current = controller;
+    setVideoBatchRunning(true);
+
+    try {
+      const { fetchVideoCapabilities, generateAvatarVideoSlot } = await import('../../adapters/videoApi.js');
+      const info = await fetchVideoCapabilities(wsUrl);
+      setVideoBackendInfo(info);
+
+      if (!info.reachable) {
+        toast.error(`无法连接本机后端（${info.baseUrl}）`, {
+          description: '请先在本机运行 uvicorn server.app:app --port 8000，再点 AI 生成'
+        });
+        return;
+      }
+      if (!info.videoEnabled) {
+        toast.error('本机后端未启用图生视频代理', {
+          description: '请在 server/.env 填好 XIAOTAO_VIDEO_PROVIDER 和 XIAOTAO_VIDEO_API_KEY 后重启后端'
+        });
+        return;
+      }
+
+      let succeeded = 0;
+      for (const slotId of targets) {
+        if (controller.signal.aborted) break;
+        setVideoGenState((prev) => ({
+          ...prev,
+          [slotId]: { stage: 'submitting', label: '提交中…', progress: 10 }
+        }));
+        try {
+          const result = await generateAvatarVideoSlot({
+            wsUrl,
+            slot: slotId,
+            imageUrl: activeThumb,
+            characterName: activeChar.name || '',
+            signal: controller.signal,
+            onStatus: (st) => {
+              setVideoGenState((prev) => ({ ...prev, [slotId]: st }));
+            }
+          });
+          if (controller.signal.aborted) break;
+          await onUploadVideoLoop?.(activeChar.id, slotId, result.blob);
+          succeeded += 1;
+          setVideoGenState((prev) => {
+            const next = { ...prev };
+            delete next[slotId];
+            return next;
+          });
+        } catch (err) {
+          if (err?.name === 'AbortError') break;
+          setVideoGenState((prev) => {
+            const next = { ...prev };
+            delete next[slotId];
+            return next;
+          });
+          toast.error(`${slotId} 视频生成失败：${err?.message || '请稍后重试'}`);
+          if (targets.length === 1) break;
+        }
+      }
+
+      if (!controller.signal.aborted && succeeded > 1) {
+        toast.success(`已为「${activeChar.name}」生成并离线保存 ${succeeded}/${targets.length} 段动态视频`);
+      }
+    } finally {
+      if (videoAbortRef.current === controller) {
+        videoAbortRef.current = null;
+      }
+      setVideoBatchRunning(false);
     }
   };
 
@@ -914,18 +1029,77 @@ export function CharacterStudioDrawer({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[13.5px] font-bold text-[var(--text-ink)]">
                     <Film className="size-4 text-[var(--accent-main)]" strokeWidth={2} />
-                    多态动态视频循环（可选增强）
+                    多态动态视频循环（Muse Video / 本地挂载）
                   </div>
                   <span className="rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-main)]">
                     双缓冲无缝淡入
                   </span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                  可为 4 个状态挂载短循环 MP4 / WebM 视频；未绑定或加载异常时自动零缝回退到单图动态渲染。
+                  可直接上传 MP4 / WebM，或通过本机 <code className="rounded-[6px] bg-[var(--bg-subtle)] px-1 py-0.5 text-[11px]">server/</code> 代理调用 Muse Video 从角色头像一键生成并永久离线保存（Key 仅存本机，绝不暴露给浏览器）。
                 </p>
+
+                {/* Local proxy AI video generation bar */}
+                <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!videoBatchRunning ? (
+                      <>
+                        <button
+                          type="button"
+                          data-video-ai-generate="all"
+                          onClick={() => {
+                            haptic('tap');
+                            handleGenerateVideoSlots(['idle', 'thinking', 'speaking', 'happy']);
+                          }}
+                          className="press inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--accent-main)] px-3 text-[11.5px] font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] cursor-pointer"
+                        >
+                          <Sparkles className="size-3.5" strokeWidth={2} />
+                          AI 生成全部 4 态
+                        </button>
+                        <button
+                          type="button"
+                          data-video-ai-generate="idle"
+                          onClick={() => {
+                            haptic('tap');
+                            handleGenerateVideoSlots(['idle']);
+                          }}
+                          className="press inline-flex h-8 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11.5px] font-medium text-[var(--accent-main)] hover:opacity-90 cursor-pointer"
+                        >
+                          先试 1 段待机
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCheckVideoBackend}
+                          className="press inline-flex h-8 items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer"
+                        >
+                          检测本机代理
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCancelVideoGen}
+                        className="press inline-flex h-8 items-center gap-1 rounded-full bg-[var(--danger-main)] px-3 text-[11.5px] font-semibold text-[var(--danger-ink)] cursor-pointer"
+                      >
+                        停止等待
+                      </button>
+                    )}
+                  </div>
+                  {videoBackendInfo && (
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {videoBackendInfo.reachable && videoBackendInfo.videoEnabled
+                        ? `本机代理就绪：${videoBackendInfo.videoProvider}（${videoBackendInfo.videoModel}） · ${videoBackendInfo.baseUrl}`
+                        : videoBackendInfo.reachable
+                          ? `本机后端已连通（${videoBackendInfo.baseUrl}），请在 server/.env 配置 XIAOTAO_VIDEO_PROVIDER 与 XIAOTAO_VIDEO_API_KEY 后重启。`
+                          : `未检测到本机后端（${videoBackendInfo.baseUrl}），请在本机启动 uvicorn server.app:app --port 8000。`}
+                    </div>
+                  )}
+                </div>
+
                 <div className="space-y-2">
                   {VIDEO_SLOT_META.map((slot) => {
                     const bound = Boolean(videoLoopSlots?.[slot.id]);
+                    const genInfo = videoGenState?.[slot.id];
                     return (
                       <div
                         key={slot.id}
@@ -933,17 +1107,34 @@ export function CharacterStudioDrawer({
                         className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-ink)]">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-ink)]">
                             <span>{slot.label}</span>
-                            {bound && (
+                            {genInfo ? (
+                              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-main)]">
+                                {genInfo.label || '生成中…'}
+                              </span>
+                            ) : bound ? (
                               <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-main)]">
                                 已绑定
                               </span>
-                            )}
+                            ) : null}
                           </div>
                           <div className="text-[11px] text-[var(--text-muted)]">{slot.hint}</div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={videoBatchRunning}
+                            aria-label={`AI 生成 ${slot.id} 视频循环`}
+                            onClick={() => {
+                              haptic('tap');
+                              handleGenerateVideoSlots([slot.id]);
+                            }}
+                            className="press inline-flex h-8 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent-main)] hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                          >
+                            <Sparkles className="size-3" strokeWidth={2} />
+                            AI
+                          </button>
                           <label className="press inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer">
                             <Upload className="size-3" strokeWidth={2} />
                             {bound ? '替换' : '上传'}

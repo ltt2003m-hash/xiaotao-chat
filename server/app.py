@@ -28,7 +28,7 @@ from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .asr_provider import BaseASRProvider, create_asr_provider_from_env
@@ -54,6 +54,12 @@ from .protocol import (
 from .safety_guardrail import evaluate_user_input_safety
 from .sentence_splitter import StreamingSentenceSplitter, infer_fallback_mood
 from .tts_provider import BaseTTSProvider, create_tts_provider_from_env
+from .video_provider import (
+    VIDEO_SLOTS,
+    BaseVideoProvider,
+    VideoProviderError,
+    create_video_provider_from_env,
+)
 
 logger = logging.getLogger("xiaotao.gateway")
 
@@ -115,6 +121,17 @@ class WebhookTriggerRequest(BaseModel):
     sceneId: str | None = None
     message: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class VideoGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    slot: str = Field(default="idle", min_length=1)
+    imageDataUrl: str = Field(min_length=1)
+    characterName: str | None = None
+    prompt: str | None = None
+    duration: int | None = Field(default=None, ge=2, le=20)
+    aspectRatio: str | None = None
 
 
 class _ConnectionState:
@@ -221,6 +238,7 @@ def create_app(
     llm_provider: BaseLLMProvider | None = None,
     tts_provider: BaseTTSProvider | None = None,
     asr_provider: BaseASRProvider | None = None,
+    video_provider: BaseVideoProvider | None = None,
 ) -> FastAPI:
     """Create and configure the Xiaotao V3/V4 FastAPI gateway application."""
     load_env_file()
@@ -228,6 +246,7 @@ def create_app(
     llm = llm_provider or create_llm_provider_from_env()
     tts = tts_provider or create_tts_provider_from_env()
     asr = asr_provider or create_asr_provider_from_env()
+    video = video_provider or create_video_provider_from_env()
 
     application = FastAPI(
         title="Xiaotao V4 Full-Duplex Voice & Agent Gateway",
@@ -251,6 +270,7 @@ def create_app(
     application.state.llm_provider = llm
     application.state.tts_provider = tts
     application.state.asr_provider = asr
+    application.state.video_provider = video
     application.state.active_connections = active_connections
 
     def build_capabilities_payload() -> dict[str, Any]:
@@ -264,6 +284,11 @@ def create_app(
             "managedLlm": llm.is_configured,
             "llmProvider": llm.name,
             "defaultModel": llm.default_model,
+            "videoEnabled": bool(video.enabled),
+            "videoProvider": video.name,
+            "videoModel": video.model,
+            "videoSlots": list(VIDEO_SLOTS),
+            "videoGenerateEndpoint": "/api/video/generate",
             "bargeInSupported": True,
             "inlineMultiMood": True,
             "safetyGuardrail": True,
@@ -279,12 +304,15 @@ def create_app(
             "version": GATEWAY_VERSION,
             "asrProvider": asr.name,
             "ttsProvider": tts.name,
+            "videoProvider": video.name,
+            "videoEnabled": bool(video.enabled),
             "supportsEmotionAsr": bool(asr.supports_emotion_asr),
             "onlineClients": sum(1 for c in active_connections if not c.closed),
             "providers": {
                 "llm": llm.name,
                 "tts": tts.name,
                 "asr": asr.name,
+                "video": video.name,
             },
         }
 
@@ -577,6 +605,132 @@ def create_app(
             "eventId": event_id,
             "ts": ts,
         }
+
+    @application.post("/api/video/generate")
+    async def video_generate(req: VideoGenerateRequest) -> Any:
+        """Submit an async Image-to-Video task using server-side credentials only (zero browser key exposure)."""
+        try:
+            task = await video.submit_generation(
+                slot=req.slot.strip().lower(),
+                image_data_url=req.imageDataUrl,
+                prompt=req.prompt or "",
+                character_name=req.characterName or "",
+                duration=req.duration,
+                aspect_ratio=req.aspectRatio,
+            )
+            return {
+                "ok": True,
+                "taskId": task.task_id,
+                "slot": task.slot,
+                "provider": task.provider,
+                "model": task.model,
+                "status": task.status,
+                "progress": task.progress,
+                "downloadUrl": f"/api/video/tasks/{task.task_id}/download" if task.status == "completed" else None,
+            }
+        except VideoProviderError as exc:
+            return JSONResponse(
+                status_code=exc.status or 502,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(exc.message),
+                        "code": exc.code,
+                        "type": exc.reason,
+                    },
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(f"视频生成网关异常：{exc}"),
+                        "code": "video_internal_error",
+                        "type": "internal_error",
+                    },
+                },
+            )
+
+    @application.get("/api/video/tasks/{task_id}")
+    async def video_task_status(task_id: str) -> Any:
+        """Poll an async Image-to-Video task and return normalized status + same-origin download path."""
+        try:
+            task = await video.poll_task(task_id)
+            return {
+                "ok": True,
+                "taskId": task.task_id,
+                "slot": task.slot,
+                "provider": task.provider,
+                "model": task.model,
+                "status": task.status,
+                "progress": task.progress,
+                "error": _sanitize_public_text(task.error) if task.error else None,
+                "downloadUrl": f"/api/video/tasks/{task.task_id}/download" if task.status == "completed" else None,
+            }
+        except VideoProviderError as exc:
+            return JSONResponse(
+                status_code=exc.status or 502,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(exc.message),
+                        "code": exc.code,
+                        "type": exc.reason,
+                    },
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(f"查询视频任务异常：{exc}"),
+                        "code": "video_internal_error",
+                        "type": "internal_error",
+                    },
+                },
+            )
+
+    @application.get("/api/video/tasks/{task_id}/download")
+    async def video_task_download(task_id: str) -> Any:
+        """Proxy-download the finished MP4 from upstream CDN so the browser can save it permanently in IndexedDB."""
+        try:
+            content, content_type = await video.download_video(task_id)
+            return Response(
+                content=content,
+                media_type=content_type or "video/mp4",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except VideoProviderError as exc:
+            return JSONResponse(
+                status_code=exc.status or 502,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(exc.message),
+                        "code": exc.code,
+                        "type": exc.reason,
+                    },
+                },
+            )
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "ok": False,
+                    "error": {
+                        "message": _sanitize_public_text(f"下载视频文件异常：{exc}"),
+                        "code": "video_internal_error",
+                        "type": "internal_error",
+                    },
+                },
+            )
 
     async def run_turn_pipeline(
         state: _ConnectionState,
