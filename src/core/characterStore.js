@@ -41,6 +41,24 @@ const XIAOTAO_DAILY_SCHEDULE = Object.freeze({
   lateNight: '客厅大灯已关，温好一杯热牛奶放在床头柜上，在暖黄小灯旁守着你安心入睡'
 });
 
+export const DEFAULT_FACE_RIG = Object.freeze({
+  calibrated: false,
+  leftEye: Object.freeze({ x: 0.43, y: 0.34 }),
+  rightEye: Object.freeze({ x: 0.57, y: 0.34 }),
+  mouth: Object.freeze({ x: 0.50, y: 0.46 }),
+  neck: Object.freeze({ x: 0.50, y: 0.58 }),
+  faceScale: 1.0
+});
+
+export const DEFAULT_VOICE_PROFILE = Object.freeze({
+  style: 'warm',
+  rate: 1.0,
+  pitch: 1.0,
+  voiceName: ''
+});
+
+const VALID_VOICE_STYLES = new Set(['warm', 'warm_firm', 'gentle', 'crisp', 'calm']);
+
 const INLINE_SENSITIVE_REPLACE_PATTERNS = [
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}/gi,
   /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi,
@@ -165,6 +183,102 @@ function normalizeDailySchedule(schedule, fallback = DEFAULT_DAILY_SCHEDULE) {
   };
 }
 
+function parseStrictFiniteNumber(val) {
+  if (typeof val !== 'number' && typeof val !== 'string') return NaN;
+  if (typeof val === 'string' && !val.trim()) return NaN;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : NaN;
+}
+
+function clampRigCoord(val, fallback) {
+  const num = parseStrictFiniteNumber(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.round(Math.min(0.9, Math.max(0.1, num)) * 10000) / 10000;
+}
+
+function normalizeRigPoint(pt, fallback) {
+  return {
+    x: clampRigCoord(pt?.x, fallback.x),
+    y: clampRigCoord(pt?.y, fallback.y)
+  };
+}
+
+export function normalizeFaceRig(raw) {
+  if (!isPlainObject(raw)) {
+    return {
+      calibrated: false,
+      leftEye: { x: DEFAULT_FACE_RIG.leftEye.x, y: DEFAULT_FACE_RIG.leftEye.y },
+      rightEye: { x: DEFAULT_FACE_RIG.rightEye.x, y: DEFAULT_FACE_RIG.rightEye.y },
+      mouth: { x: DEFAULT_FACE_RIG.mouth.x, y: DEFAULT_FACE_RIG.mouth.y },
+      neck: { x: DEFAULT_FACE_RIG.neck.x, y: DEFAULT_FACE_RIG.neck.y },
+      faceScale: DEFAULT_FACE_RIG.faceScale
+    };
+  }
+
+  const leftEye = normalizeRigPoint(raw.leftEye, DEFAULT_FACE_RIG.leftEye);
+  const rightEye = normalizeRigPoint(raw.rightEye, DEFAULT_FACE_RIG.rightEye);
+  const mouth = normalizeRigPoint(raw.mouth, DEFAULT_FACE_RIG.mouth);
+  const iod = Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y);
+
+  const hasExplicitNeck =
+    isPlainObject(raw.neck) &&
+    Number.isFinite(parseStrictFiniteNumber(raw.neck.x)) &&
+    Number.isFinite(parseStrictFiniteNumber(raw.neck.y));
+
+  const neck = hasExplicitNeck
+    ? normalizeRigPoint(raw.neck, DEFAULT_FACE_RIG.neck)
+    : {
+        x: clampRigCoord((leftEye.x + rightEye.x) * 0.5, DEFAULT_FACE_RIG.neck.x),
+        y: clampRigCoord(mouth.y + Math.max(0.08, iod * 0.85), DEFAULT_FACE_RIG.neck.y)
+      };
+
+  const rawScale = parseStrictFiniteNumber(raw.faceScale);
+  const derivedScale = iod > 0.01 ? iod / 0.14 : 1.0;
+  const chosenScale = Number.isFinite(rawScale) ? rawScale : derivedScale;
+  const faceScale = Math.round(Math.min(2.2, Math.max(0.45, chosenScale)) * 10000) / 10000;
+
+  return {
+    calibrated: Boolean(raw.calibrated),
+    leftEye,
+    rightEye,
+    mouth,
+    neck,
+    faceScale
+  };
+}
+
+export function normalizeVoiceProfile(raw, fallback = DEFAULT_VOICE_PROFILE) {
+  const src = isPlainObject(raw) ? raw : {};
+  const fb = isPlainObject(fallback) ? fallback : DEFAULT_VOICE_PROFILE;
+  const style =
+    typeof src.style === 'string' && VALID_VOICE_STYLES.has(src.style)
+      ? src.style
+      : VALID_VOICE_STYLES.has(fb.style)
+        ? fb.style
+        : 'warm';
+  const rawRate = parseStrictFiniteNumber(src.rate);
+  const fbRate = parseStrictFiniteNumber(fb.rate);
+  const rate = Number.isFinite(rawRate)
+    ? Math.round(Math.min(1.5, Math.max(0.6, rawRate)) * 100) / 100
+    : Number.isFinite(fbRate)
+      ? Math.round(Math.min(1.5, Math.max(0.6, fbRate)) * 100) / 100
+      : 1.0;
+  const rawPitch = parseStrictFiniteNumber(src.pitch);
+  const fbPitch = parseStrictFiniteNumber(fb.pitch);
+  const pitch = Number.isFinite(rawPitch)
+    ? Math.round(Math.min(1.5, Math.max(0.6, rawPitch)) * 100) / 100
+    : Number.isFinite(fbPitch)
+      ? Math.round(Math.min(1.5, Math.max(0.6, fbPitch)) * 100) / 100
+      : 1.0;
+  const voiceName =
+    typeof src.voiceName === 'string'
+      ? redactInlineSecrets(src.voiceName).slice(0, 120)
+      : typeof fb.voiceName === 'string'
+        ? redactInlineSecrets(fb.voiceName).slice(0, 120)
+        : '';
+  return { style, rate, pitch, voiceName };
+}
+
 function buildSynthesizedSystemPrompt({ name, description, personality, scenario, exampleDialogue, customSystemPrompt }) {
   if (typeof customSystemPrompt === 'string' && customSystemPrompt.trim()) {
     return redactInlineSecrets(customSystemPrompt);
@@ -249,9 +363,11 @@ function normalizeCharacterProfile(raw, { preserveExactSystemPrompt = false } = 
     avatarMode,
     defaultAvatarUrl:
       typeof cleanRaw.defaultAvatarUrl === 'string' ? cleanRaw.defaultAvatarUrl : '',
-    voiceProfile: isPlainObject(cleanRaw.voiceProfile)
-      ? deepClone(cleanRaw.voiceProfile)
-      : { style: 'warm', rate: 1.0, pitch: 1.0 },
+    voiceProfile: normalizeVoiceProfile(
+      cleanRaw.voiceProfile,
+      isXiaotao ? { style: 'warm_firm', rate: 1.0, pitch: 1.0, voiceName: '' } : DEFAULT_VOICE_PROFILE
+    ),
+    faceRig: normalizeFaceRig(cleanRaw.faceRig),
     dailySchedule: normalizeDailySchedule(cleanRaw.dailySchedule, fallbackSchedule),
     tags: normalizeTags(cleanRaw.tags),
     personaVersion:
@@ -291,7 +407,8 @@ export function createXiaotaoPresetCharacter() {
     userAddress: '老婆',
     avatarMode: 'photo_live',
     defaultAvatarUrl: './assets/xiaotao-idle.webp',
-    voiceProfile: { style: 'warm_firm', rate: 1.0, pitch: 1.0 },
+    voiceProfile: { style: 'warm_firm', rate: 1.0, pitch: 1.0, voiceName: '' },
+    faceRig: normalizeFaceRig(DEFAULT_FACE_RIG),
     dailySchedule: { ...XIAOTAO_DAILY_SCHEDULE },
     tags: ['内置示范', '古风反差', '忠犬贤夫', '日常陪伴'],
     personaVersion: PERSONA_VERSION,
@@ -319,7 +436,8 @@ export function createBlankCharacterDraft(overrides = {}) {
     userAddress: '你',
     avatarMode: 'photo_live',
     defaultAvatarUrl: '',
-    voiceProfile: { style: 'warm', rate: 1.0, pitch: 1.0 },
+    voiceProfile: normalizeVoiceProfile(DEFAULT_VOICE_PROFILE),
+    faceRig: normalizeFaceRig(DEFAULT_FACE_RIG),
     dailySchedule: { ...DEFAULT_DAILY_SCHEDULE },
     tags: [],
     personaVersion: 'v4-custom-1',
@@ -335,6 +453,8 @@ export function createBlankCharacterDraft(overrides = {}) {
   return {
     ...base,
     ...cleanOverrides,
+    voiceProfile: normalizeVoiceProfile(cleanOverrides.voiceProfile, DEFAULT_VOICE_PROFILE),
+    faceRig: normalizeFaceRig(cleanOverrides.faceRig),
     dailySchedule: normalizeDailySchedule(cleanOverrides.dailySchedule, DEFAULT_DAILY_SCHEDULE),
     tags: normalizeTags(cleanOverrides.tags ?? base.tags)
   };
@@ -441,7 +561,8 @@ export function parseSillyTavernCardV2(rawInput) {
     creatorNotes,
     userAddress: typeof ext.userAddress === 'string' && ext.userAddress.trim() ? ext.userAddress : '你',
     avatarMode: typeof ext.avatarMode === 'string' ? ext.avatarMode : 'photo_live',
-    voiceProfile: isPlainObject(ext.voiceProfile) ? ext.voiceProfile : { style: 'warm', rate: 1.0, pitch: 1.0 },
+    voiceProfile: normalizeVoiceProfile(ext.voiceProfile, DEFAULT_VOICE_PROFILE),
+    faceRig: normalizeFaceRig(ext.faceRig),
     dailySchedule: normalizeDailySchedule(ext.dailySchedule, DEFAULT_DAILY_SCHEDULE),
     tags,
     sourceFormat,
@@ -485,9 +606,8 @@ export function exportCharacterCard(character) {
           avatarMode: clean.avatarMode || 'photo_live',
           userAddress: clean.userAddress || '你',
           dailySchedule: normalizeDailySchedule(clean.dailySchedule, DEFAULT_DAILY_SCHEDULE),
-          voiceProfile: isPlainObject(clean.voiceProfile)
-            ? stripSensitiveObject(clean.voiceProfile)
-            : { style: 'warm', rate: 1.0, pitch: 1.0 }
+          voiceProfile: normalizeVoiceProfile(clean.voiceProfile, DEFAULT_VOICE_PROFILE),
+          faceRig: normalizeFaceRig(clean.faceRig)
         }
       }
     }

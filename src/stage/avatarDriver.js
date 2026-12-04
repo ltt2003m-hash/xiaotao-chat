@@ -88,6 +88,8 @@ export function createAvatarDriverManager({
     isWatching: false,
     nightAmbience: false,
     photoSource: null,
+    faceRig: null,
+    isListening: false,
     status: 'idle', // 'idle' | 'loading' | 'ready' | 'fallback' | 'disposed'
     statusMessage: ''
   };
@@ -126,6 +128,9 @@ export function createAvatarDriverManager({
       if (state.photoSource !== null) {
         forwardPhotoSource(driver, state.photoSource);
       }
+      if (state.faceRig) {
+        driver.setFaceRig?.(state.faceRig);
+      }
       driver.setPose?.(state.pose);
       driver.setExpression?.(state.expression);
       if (typeof driver.setVisemes === 'function') {
@@ -135,6 +140,7 @@ export function createAvatarDriverManager({
       }
       driver.setGaze?.(state.gaze);
       driver.setWatching?.(state.isWatching);
+      driver.setListening?.(state.isListening);
       driver.setNightAmbience?.(state.nightAmbience);
     } catch {
       // Ignore non-fatal sync errors on driver init.
@@ -364,10 +370,56 @@ export function createAvatarDriverManager({
   function setPhotoSource(src) {
     const normalized = normalizePhotoSource(src);
     state.photoSource = normalized;
-    forwardPhotoSource(activeDriver, normalized);
-    const livePhotoDriver = registry.get(AVATAR_MODES.LIVE_PHOTO);
-    if (livePhotoDriver && livePhotoDriver !== activeDriver) {
-      forwardPhotoSource(livePhotoDriver, normalized);
+    const seen = new Set();
+    if (activeDriver) {
+      forwardPhotoSource(activeDriver, normalized);
+      seen.add(activeDriver);
+    }
+    for (const driver of registry.values()) {
+      if (driver && !seen.has(driver) && typeof driver.setPhotoSource === 'function') {
+        forwardPhotoSource(driver, normalized);
+        seen.add(driver);
+      }
+    }
+  }
+
+  function setFaceRig(rig) {
+    state.faceRig = rig && typeof rig === 'object' ? { ...rig } : null;
+    try {
+      activeDriver?.setFaceRig?.(state.faceRig);
+      const livePhotoDriver = registry.get(AVATAR_MODES.LIVE_PHOTO);
+      if (livePhotoDriver && livePhotoDriver !== activeDriver) {
+        livePhotoDriver.setFaceRig?.(state.faceRig);
+      }
+    } catch {}
+  }
+
+  function setListening(flag) {
+    state.isListening = Boolean(flag);
+    try {
+      activeDriver?.setListening?.(state.isListening);
+    } catch {}
+  }
+
+  function triggerTapReaction() {
+    try {
+      activeDriver?.triggerTapReaction?.();
+    } catch {}
+  }
+
+  function captureSnapshot(options = {}) {
+    if (disposed || !activeDriver || typeof activeDriver.captureSnapshot !== 'function') {
+      return { ok: false, reason: 'snapshot_unavailable', dataUrl: '' };
+    }
+    try {
+      return activeDriver.captureSnapshot(options);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'snapshot_exception',
+        message: err?.message || '',
+        dataUrl: ''
+      };
     }
   }
 
@@ -436,7 +488,8 @@ export function createAvatarDriverManager({
     return {
       ...state,
       visemes: { ...state.visemes },
-      gaze: { ...state.gaze }
+      gaze: { ...state.gaze },
+      faceRig: state.faceRig ? { ...state.faceRig } : null
     };
   }
 
@@ -463,8 +516,12 @@ export function createAvatarDriverManager({
     setGaze,
     playMotion,
     setWatching,
+    setListening,
     setNightAmbience,
     setPhotoSource,
+    setFaceRig,
+    triggerTapReaction,
+    captureSnapshot,
     loadCustomVrm,
     resetCamera,
     setTransparentBackground,

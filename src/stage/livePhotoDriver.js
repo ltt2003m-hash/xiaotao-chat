@@ -1,6 +1,6 @@
 // Tier A AvatarDriver: Muse-grade Photo-to-Live WebGL2 Elastic Mesh Engine.
 // Brings any single character portrait / illustration / photo to life locally with zero GPU backend:
-// - Subdivided 24x24 WebGL2 elastic vertex mesh (with seamless Canvas2D elastic-strip fallback).
+// - Subdivided 36x36 WebGL2 elastic vertex mesh (with seamless Canvas2D elastic-strip fallback).
 // - Non-uniform chest/shoulder/head organic breathing (lower body anchored, head phase-lagged).
 // - 2.5D gaze parallax & damped micro-head-tilt around the facial center.
 // - Real-time audio speaking vitality (subtle lower-face micro-motion + warm acoustic halo).
@@ -9,9 +9,10 @@
 // - Respects prefers-reduced-motion: reduce; zero memory leaks; 100% Node 22 headless-safe.
 
 import { STAGE_POSES } from '../config/scenes.js';
+import { DEFAULT_FACE_RIG, normalizeFaceRig } from '../core/characterStore.js';
 import { clamp, mapActionToPose, normalizeExpression, normalizePose } from './avatarDriver.js';
 
-export const LIVE_PHOTO_GRID_SEGMENTS = 24;
+export const LIVE_PHOTO_GRID_SEGMENTS = 36;
 
 const MESH_OVERSCAN = 1.06;
 
@@ -27,6 +28,7 @@ uniform float uBreathChest;
 uniform float uBreathHead;
 uniform vec2 uSway;
 uniform vec2 uGaze;
+uniform vec2 uEyeGaze;
 uniform float uHeadTilt;
 uniform float uLeanZoom;
 uniform float uHeadNod;
@@ -34,13 +36,23 @@ uniform float uMouthOpen;
 uniform vec4 uVisemes; // aa, ih, ou, ee
 uniform float uVisemeOh;
 uniform vec3 uMotionPulse; // x: forward lean, y: vertical nod, z: roll tilt
+uniform vec2 uLeftEye;
+uniform vec2 uRightEye;
+uniform vec2 uMouthCenter;
+uniform vec2 uNeckPivot;
+uniform float uFaceRadius;
+uniform float uEyeRadius;
+uniform float uBlink;
+uniform float uSmile;
 
 out vec2 vTexUv;
 out vec2 vScreenUv;
+out vec2 vGridUv;
 
 void main() {
   float u = aGridUv.x;
   float v = aGridUv.y; // 0.0 = top (head), 1.0 = bottom (base)
+  vGridUv = aGridUv;
 
   // Aspect-preserving portrait-framed texture coordinates (strictly within [0, 1])
   vec2 texUv = (aGridUv - 0.5) * uImageScale + 0.5 + uImageOffset;
@@ -49,56 +61,88 @@ void main() {
   // Base clip-space coordinate with slight overscan bleed so edges never detach
   vec2 pos = vec2((u * 2.0 - 1.0) * uOverscan, (1.0 - v * 2.0) * uOverscan);
 
-  // Smooth anatomical weights (C1 continuous, zero creases)
-  float lowerAnchor = 1.0 - smoothstep(0.74, 1.0, v);
-  float upperBody = 1.0 - smoothstep(0.46, 0.98, v);
-  float headMask = 1.0 - smoothstep(0.16, 0.60, v);
-  float chestMask = exp(-pow((v - 0.55) / 0.23, 2.0)) * lowerAnchor;
+  // Calibrated rig-anchored anatomical weights (C1 continuous, zero creases)
+  vec2 faceCenter = (uLeftEye + uRightEye) * 0.5;
+  float fRad = max(0.08, uFaceRadius);
+  float lowerAnchor = 1.0 - smoothstep(min(0.96, uNeckPivot.y + fRad * 1.15), 1.0, v);
+  float ubStart = min(0.94, uNeckPivot.y - fRad * 0.25);
+  float ubEnd = max(ubStart + 0.05, min(0.99, uNeckPivot.y + fRad * 2.2));
+  float upperBody = 1.0 - smoothstep(ubStart, ubEnd, v);
+  float hmStart = faceCenter.y - fRad * 0.3;
+  float hmEnd = max(hmStart + 0.08, uNeckPivot.y + fRad * 0.25);
+  float headMask = 1.0 - smoothstep(hmStart, hmEnd, v);
+  float chestV = min(0.88, uNeckPivot.y + fRad * 0.45);
+  float chestMask = exp(-pow((v - chestV) / max(0.14, fRad * 1.15), 2.0)) * lowerAnchor;
 
-  // Pseudo-depth mask centered on face & upper torso for 2.5D gaze parallax
-  vec2 dFace = vec2((u - 0.5) * 1.35, (v - 0.34) * 1.08);
-  float faceDepth = exp(-dot(dFace, dFace) * 2.15) * lowerAnchor;
+  // Pseudo-depth mask centered on calibrated face for 2.5D gaze parallax
+  vec2 dFace = (aGridUv - faceCenter) / max(0.08, fRad * 1.65);
+  float faceDepth = exp(-dot(dFace, dFace) * 1.85) * lowerAnchor;
 
   // 1. Non-uniform organic chest & shoulder breathing + phase-lagged head float
-  pos.x += (u - 0.5) * uBreathChest * chestMask * 0.022;
+  pos.x += (u - faceCenter.x) * uBreathChest * chestMask * 0.022;
   pos.y += (uBreathChest * chestMask * 0.015 + uBreathHead * headMask * 0.012);
 
   // Gentle slow ambient micro-sway on upper body
   pos.x += uSway.x * upperBody * 0.014;
   pos.y += uSway.y * headMask * 0.009;
 
-  // 2. 2.5D Gaze parallax + subtle perspective foreshortening + neck-pivot head roll
+  // 2. 2.5D Gaze parallax + subtle perspective foreshortening + calibrated neck-pivot head roll
   pos.x += uGaze.x * (faceDepth * 0.030 + upperBody * 0.010);
   pos.y -= uGaze.y * (faceDepth * 0.022 + headMask * 0.009);
-  pos.x *= 1.0 + (u - 0.5) * uGaze.x * upperBody * 0.028;
+  pos.x *= 1.0 + (u - faceCenter.x) * uGaze.x * upperBody * 0.026;
 
-  // Rotate head gently around neck pivot (clip space x=0, y=-0.04 => v=0.52)
   float totalTilt = (uGaze.x * 0.028 + uHeadTilt + uMotionPulse.z) * headMask;
   if (abs(totalTilt) > 0.0001) {
-    vec2 neckPivot = vec2(0.0, -0.04);
-    vec2 rel = pos - neckPivot;
+    vec2 neckPivotClip = vec2((uNeckPivot.x * 2.0 - 1.0) * uOverscan, (1.0 - uNeckPivot.y * 2.0) * uOverscan);
+    vec2 rel = pos - neckPivotClip;
     float c = cos(totalTilt);
     float s = sin(totalTilt);
-    pos = neckPivot + vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+    pos = neckPivotClip + vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
   }
 
   // 3. Pose / expression / transient forward lean & gentle nod
   float leanScale = 1.0 + (uLeanZoom + uMotionPulse.x) * (0.35 + 0.65 * upperBody);
-  vec2 leanOrigin = vec2(0.0, -0.35);
+  vec2 leanOrigin = vec2((uNeckPivot.x * 2.0 - 1.0) * 0.4, -0.35);
   pos = leanOrigin + (pos - leanOrigin) * leanScale;
   pos.y += (uHeadNod + uMotionPulse.y) * (headMask * 0.024 + chestMask * 0.008);
 
-  // 4. Real-time audio speaking vitality (subtle localized lower-face micro-motion)
-  vec2 mouthRel = vec2(u - 0.5, v - 0.44);
-  float mouthMask = exp(-(mouthRel.x * mouthRel.x / 0.030 + mouthRel.y * mouthRel.y / 0.022)) * lowerAnchor;
-  float jawWeight = smoothstep(0.37, 0.50, v) * mouthMask;
-  float vowelOpen = clamp(uMouthOpen * 0.7 + uVisemes.x * 0.45 + uVisemeOh * 0.35, 0.0, 1.0);
-  float vowelWide = clamp(uVisemes.y * 0.55 + uVisemes.w * 0.65 - uVisemes.z * 0.45, -0.5, 0.7);
+  // 4. Localized Eyelid Pinch (Blink) + Eye-Region Micro-Gaze
+  float erx = max(0.015, uEyeRadius);
+  float ery = max(0.008, uEyeRadius * 0.56);
 
-  // Subtle vertical jaw vitality + cheek micro-lift + horizontal vowel shaping
-  pos.y -= jawWeight * vowelOpen * 0.015;
-  pos.y += mouthMask * uMouthOpen * 0.005;
-  pos.x += (u - 0.5) * mouthMask * vowelWide * 0.018;
+  vec2 dL = aGridUv - uLeftEye;
+  vec2 eNormL = vec2(dL.x / erx, dL.y / ery);
+  float eyeMaskL = exp(-dot(eNormL, eNormL) * 1.65) * lowerAnchor;
+  float lidAsymL = dL.y < 0.0 ? 1.50 : 0.55;
+  pos.y += dL.y * eyeMaskL * uBlink * lidAsymL * uOverscan;
+  pos.x += uEyeGaze.x * eyeMaskL * erx * 0.22;
+  pos.y -= uEyeGaze.y * eyeMaskL * ery * 0.20;
+
+  vec2 dR = aGridUv - uRightEye;
+  vec2 eNormR = vec2(dR.x / erx, dR.y / ery);
+  float eyeMaskR = exp(-dot(eNormR, eNormR) * 1.65) * lowerAnchor;
+  float lidAsymR = dR.y < 0.0 ? 1.50 : 0.55;
+  pos.y += dR.y * eyeMaskR * uBlink * lidAsymR * uOverscan;
+  pos.x += uEyeGaze.x * eyeMaskR * erx * 0.22;
+  pos.y -= uEyeGaze.y * eyeMaskR * ery * 0.20;
+
+  // 5. Calibrated Mouth / Jaw Viseme & Smile Retargeting
+  vec2 mouthRel = aGridUv - uMouthCenter;
+  float mrx = max(0.028, fRad * 0.42);
+  float mry = max(0.022, fRad * 0.34);
+  float mouthMask = exp(-(mouthRel.x * mouthRel.x / (mrx * mrx) + mouthRel.y * mouthRel.y / (mry * mry))) * lowerAnchor;
+  float jawWeight = smoothstep(-mry * 0.35, mry * 0.75, mouthRel.y) * mouthMask;
+  float vowelOpen = clamp(uMouthOpen * 0.72 + uVisemes.x * 0.48 + uVisemeOh * 0.38, 0.0, 1.0);
+  float vowelWide = clamp(uVisemes.y * 0.55 + uVisemes.w * 0.65 - uVisemes.z * 0.50, -0.55, 0.75);
+
+  pos.y -= jawWeight * vowelOpen * fRad * 0.11;
+  pos.y += mouthMask * uMouthOpen * fRad * 0.022;
+  pos.x += (mouthRel.x / mrx) * mouthMask * vowelWide * fRad * 0.06;
+
+  // Gentle smile corner lift
+  float cornerMask = smoothstep(mrx * 0.18, mrx * 0.85, abs(mouthRel.x)) * mouthMask;
+  pos.y += cornerMask * uSmile * fRad * 0.032;
+
   // Soft speech cadence micro-lift on head
   pos.y += headMask * uMouthOpen * 0.007;
 
@@ -112,6 +156,7 @@ precision highp float;
 
 in vec2 vTexUv;
 in vec2 vScreenUv;
+in vec2 vGridUv;
 
 uniform sampler2D uPhotoTex;
 uniform float uTime;
@@ -122,6 +167,11 @@ uniform float uWatching;
 uniform float uNightAmbience;
 uniform float uFade;
 uniform float uTransparent;
+uniform vec2 uLeftEye;
+uniform vec2 uRightEye;
+uniform vec2 uMouthCenter;
+uniform float uEyeRadius;
+uniform float uBlink;
 
 out vec4 fragColor;
 
@@ -134,9 +184,19 @@ void main() {
   vec2 centered = (uv - vec2(0.5, 0.46)) * vec2(1.0, 1.08);
   float dist = length(centered);
 
+  // 0. Subtle Upper-Eyelid Crease Shadow during Blink
+  if (uBlink > 0.01) {
+    float erx = max(0.015, uEyeRadius * 1.15);
+    float ery = max(0.005, uEyeRadius * 0.22);
+    vec2 eRelL = (vGridUv - uLeftEye) / vec2(erx, ery);
+    vec2 eRelR = (vGridUv - uRightEye) / vec2(erx, ery);
+    float lidShadow = max(exp(-dot(eRelL, eRelL) * 1.8), exp(-dot(eRelR, eRelR) * 1.8));
+    col = mix(col, col * 0.76, clamp(lidShadow * uBlink, 0.0, 0.68));
+  }
+
   // 1. Subtle crisp daylight key light (towel / proud)
   if (uCrispBoost > 0.005) {
-    float keyLight = smoothstep(0.95, 0.12, length(uv - vec2(0.30, 0.20)));
+    float keyLight = 1.0 - smoothstep(0.12, 0.95, length(uv - vec2(0.30, 0.20)));
     col *= 1.0 + uCrispBoost * (0.032 * keyLight + 0.012);
     col = mix(col, smoothstep(0.0, 1.0, col), uCrispBoost * 0.06);
   }
@@ -147,7 +207,6 @@ void main() {
     vec3 blushTint = mix(vec3(0.98, 0.81, 0.64), vec3(0.95, 0.70, 0.68), smoothstep(0.18, 0.85, uv.y));
     float auraAlpha = edgeGlow * uWarmBlush * 0.17;
     col = col + blushTint * auraAlpha * (1.0 - col * 0.55);
-    // Whisper of warmth across midtones
     col *= mix(vec3(1.0), vec3(1.025, 0.992, 0.968), uWarmBlush);
   }
 
@@ -155,13 +214,13 @@ void main() {
   if (uWatching > 0.005) {
     float focusVignette = smoothstep(0.38, 0.92, dist);
     col *= 1.0 - focusVignette * uWatching * 0.09;
-    float centerWarm = smoothstep(0.55, 0.08, dist);
+    float centerWarm = 1.0 - smoothstep(0.08, 0.55, dist);
     col += vec3(1.0, 0.94, 0.86) * centerWarm * uWatching * 0.025;
   }
 
-  // 4. Real-time speaking vitality: warm acoustic halo (ivory-champagne, never harsh)
+  // 4. Real-time speaking vitality: warm acoustic halo anchored near calibrated mouth
   if (uVoiceEnergy > 0.01) {
-    vec2 voiceCenter = vec2(0.5, 0.47);
+    vec2 voiceCenter = clamp(uMouthCenter, vec2(0.15), vec2(0.85));
     float voiceDist = length((uv - voiceCenter) * vec2(1.04, 1.0));
 
     float cycleA = fract(uTime * 0.52);
@@ -178,19 +237,18 @@ void main() {
     col = col + haloColor * haloStrength * (1.0 - col * 0.62);
   }
 
-  // 5. Night ambience: cozy warm home lamp glow & espresso-umber dusk vignette (zero purple/blue neon)
+  // 5. Night ambience: cozy warm home lamp glow & espresso-umber dusk vignette
   if (uNightAmbience > 0.005) {
     vec3 warmTone = mix(vec3(1.0), vec3(1.04, 0.94, 0.82), uNightAmbience);
     col *= warmTone;
 
-    float lampGlow = smoothstep(0.86, 0.06, length((uv - vec2(0.80, 0.18)) * vec2(0.92, 1.08)));
+    float lampGlow = 1.0 - smoothstep(0.06, 0.86, length((uv - vec2(0.80, 0.18)) * vec2(0.92, 1.08)));
     col += vec3(1.0, 0.82, 0.56) * lampGlow * uNightAmbience * 0.13 * (1.0 - col * 0.5);
 
     float nightVignette = smoothstep(0.28, 0.92, dist);
     vec3 duskShadow = vec3(0.12, 0.085, 0.062);
     col = mix(col, col * 0.72 + duskShadow * 0.16, nightVignette * uNightAmbience * 0.58);
   } else {
-    // Subtle natural gallery polish vignette in daytime mode
     float softVignette = smoothstep(0.50, 1.02, dist);
     col *= 1.0 - softVignette * 0.05;
   }
@@ -326,11 +384,23 @@ function buildElasticGridGeometry(segments) {
   return { vertices, indices, indexCount };
 }
 
-function computePortraitCoverTransform(canvasW, canvasH, imgW, imgH) {
-  const safeCanvasW = Math.max(1, canvasW || 1);
-  const safeCanvasH = Math.max(1, canvasH || 1);
-  const safeImgW = Math.max(1, imgW || 1);
-  const safeImgH = Math.max(1, imgH || 1);
+function parseStrictFinite(val) {
+  if (typeof val !== 'number' && typeof val !== 'string') return NaN;
+  if (typeof val === 'string' && !val.trim()) return NaN;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function parseStrictPositive(val, fallback) {
+  const n = parseStrictFinite(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function computePortraitCoverTransform(canvasW, canvasH, imgW, imgH) {
+  const safeCanvasW = Math.max(1, parseStrictPositive(canvasW, 1));
+  const safeCanvasH = Math.max(1, parseStrictPositive(canvasH, 1));
+  const safeImgW = Math.max(1, parseStrictPositive(imgW, 1));
+  const safeImgH = Math.max(1, parseStrictPositive(imgH, 1));
 
   const canvasAspect = safeCanvasW / safeCanvasH;
   const imgAspect = safeImgW / safeImgH;
@@ -355,6 +425,44 @@ function computePortraitCoverTransform(canvasW, canvasH, imgW, imgH) {
   return { scaleX, scaleY, offsetX, offsetY };
 }
 
+/**
+ * Exact algebraic inverse of the cover texture mapping:
+ * texUv = (gridUv - 0.5) * scale + 0.5 + offset
+ * => gridUv = (texUv - 0.5 - offset) / scale + 0.5
+ */
+export function projectImagePointToGridUv(pt, cover) {
+  const rawPx = parseStrictFinite(pt?.x);
+  const rawPy = parseStrictFinite(pt?.y);
+  const px = Number.isFinite(rawPx) ? rawPx : 0.5;
+  const py = Number.isFinite(rawPy) ? rawPy : 0.5;
+  const sx = Math.max(1e-4, parseStrictPositive(cover?.scaleX, 1));
+  const sy = Math.max(1e-4, parseStrictPositive(cover?.scaleY, 1));
+  const rawOx = parseStrictFinite(cover?.offsetX);
+  const rawOy = parseStrictFinite(cover?.offsetY);
+  const ox = Number.isFinite(rawOx) ? rawOx : 0;
+  const oy = Number.isFinite(rawOy) ? rawOy : 0;
+  return {
+    x: (px - 0.5 - ox) / sx + 0.5,
+    y: (py - 0.5 - oy) / sy + 0.5
+  };
+}
+
+/**
+ * Biological asymmetric eyelid blink weight curve in [0, 1]:
+ * 65ms fast smooth close -> 20ms closed dwell (65..85ms) -> 110ms gentler open (85..195ms).
+ */
+export function sampleBlinkWeight(elapsedMs) {
+  const ms = parseStrictFinite(elapsedMs);
+  if (!Number.isFinite(ms) || ms <= 0 || ms >= 195) return 0;
+  if (ms < 65) {
+    const t = ms / 65;
+    return clamp(t * t * (3 - 2 * t), 0, 1);
+  }
+  if (ms <= 85) return 1;
+  const t = (ms - 85) / 110;
+  return clamp(Math.pow(1 - t, 1.8), 0, 1);
+}
+
 function isRemoteCrossOriginUrl(url) {
   if (typeof url !== 'string') return false;
   if (!/^https?:\/\//i.test(url)) return false;
@@ -377,6 +485,7 @@ function resolveDefaultPoseUrls(poseId) {
 export function createLivePhotoDriver({
   photoSource = null,
   defaultPhotoUrl = null,
+  faceRig: initialFaceRig = null,
   gridSegments = LIVE_PHOTO_GRID_SEGMENTS,
   onPhotoLoaded = () => {},
   onPhotoError = () => {},
@@ -425,6 +534,9 @@ export function createLivePhotoDriver({
   let photoFade = 1;
   let loadSeq = 0;
 
+  // Calibrated FaceRig state
+  let faceRig = normalizeFaceRig(initialFaceRig || DEFAULT_FACE_RIG);
+
   // Animation & AvatarDriver state
   let currentPose = 'idle';
   let currentExpression = 'neutral';
@@ -434,21 +546,33 @@ export function createLivePhotoDriver({
   let smoothVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   let targetGaze = { x: 0, y: 0 };
   let smoothGaze = { x: 0, y: 0 };
+  let velGaze = { x: 0, y: 0 };
   let isWatching = false;
+  let isListening = false;
   let nightAmbience = false;
   let transparentBackground = false;
   let reducedMotion = detectReducedMotion();
 
-  // Smoothly damped mood / posture scalars
+  // Smoothly damped mood / posture scalars + second-order spring velocities
   let smoothWarmBlush = 0;
   let smoothCrispBoost = 0;
   let smoothWatching = 0;
   let smoothNight = 0;
   let smoothLeanZoom = 0;
   let smoothHeadNod = 0;
+  let velHeadNod = 0;
   let smoothHeadTilt = 0;
+  let velHeadTilt = 0;
+  let smoothSmile = 0;
+  let tapSmileBoost = 0;
+  let tapBlushBoost = 0;
 
-  // Transient motion pulse (playMotion)
+  // Procedural asymmetric blinking state
+  let blinkElapsedMs = -1;
+  let nextBlinkAtSec = 2.4 + Math.random() * 2.5;
+  let pendingDoubleBlink = false;
+
+  // Transient motion pulse (playMotion / tap_react)
   let activeMotion = null; // { id, elapsed, duration }
 
   // Ambient idle gaze micro-drift
@@ -572,6 +696,7 @@ export function createLivePhotoDriver({
         uBreathHead: gl.getUniformLocation(program, 'uBreathHead'),
         uSway: gl.getUniformLocation(program, 'uSway'),
         uGaze: gl.getUniformLocation(program, 'uGaze'),
+        uEyeGaze: gl.getUniformLocation(program, 'uEyeGaze'),
         uHeadTilt: gl.getUniformLocation(program, 'uHeadTilt'),
         uLeanZoom: gl.getUniformLocation(program, 'uLeanZoom'),
         uHeadNod: gl.getUniformLocation(program, 'uHeadNod'),
@@ -579,6 +704,14 @@ export function createLivePhotoDriver({
         uVisemes: gl.getUniformLocation(program, 'uVisemes'),
         uVisemeOh: gl.getUniformLocation(program, 'uVisemeOh'),
         uMotionPulse: gl.getUniformLocation(program, 'uMotionPulse'),
+        uLeftEye: gl.getUniformLocation(program, 'uLeftEye'),
+        uRightEye: gl.getUniformLocation(program, 'uRightEye'),
+        uMouthCenter: gl.getUniformLocation(program, 'uMouthCenter'),
+        uNeckPivot: gl.getUniformLocation(program, 'uNeckPivot'),
+        uFaceRadius: gl.getUniformLocation(program, 'uFaceRadius'),
+        uEyeRadius: gl.getUniformLocation(program, 'uEyeRadius'),
+        uBlink: gl.getUniformLocation(program, 'uBlink'),
+        uSmile: gl.getUniformLocation(program, 'uSmile'),
         uPhotoTex: gl.getUniformLocation(program, 'uPhotoTex'),
         uTime: gl.getUniformLocation(program, 'uTime'),
         uVoiceEnergy: gl.getUniformLocation(program, 'uVoiceEnergy'),
@@ -758,6 +891,19 @@ export function createLivePhotoDriver({
     }
   }
 
+  function stepSpringScalar(pos, vel, target, stiffness, damping, dt) {
+    const steps = dt > 0.025 ? 2 : 1;
+    const h = dt / steps;
+    let p = pos;
+    let v = vel;
+    for (let s = 0; s < steps; s += 1) {
+      const accel = (target - p) * stiffness - v * damping;
+      v += accel * h;
+      p += v * h;
+    }
+    return [p, v];
+  }
+
   function evaluateMoodTargets() {
     const isSoftMood =
       currentPose === 'soft' ||
@@ -767,10 +913,20 @@ export function createLivePhotoDriver({
       isWatching;
     const isProudMood = !isSoftMood && (currentPose === 'towel' || currentExpression === 'proud');
 
-    const warmBlushTarget = isSoftMood ? (currentExpression === 'blush' ? 1.0 : 0.78) : 0.0;
+    const warmBlushTarget = clamp(
+      (isSoftMood ? (currentExpression === 'blush' ? 1.0 : 0.78) : 0.0) + tapBlushBoost,
+      0,
+      1
+    );
     const crispBoostTarget = isProudMood ? 0.85 : 0.0;
     const watchingTarget = isWatching || currentExpression === 'listen' ? 1.0 : 0.0;
     const nightTarget = nightAmbience ? 1.0 : 0.0;
+
+    let smileTarget = 0.08;
+    if (currentExpression === 'proud' || currentPose === 'towel') smileTarget = 0.55;
+    else if (currentExpression === 'blush') smileTarget = 0.68;
+    else if (currentExpression === 'gentle' || currentPose === 'soft') smileTarget = 0.45;
+    smileTarget = clamp(smileTarget + tapSmileBoost, 0, 1);
 
     let leanZoomTarget = 0.0;
     let headNodTarget = 0.0;
@@ -778,12 +934,18 @@ export function createLivePhotoDriver({
 
     if (isSoftMood) {
       leanZoomTarget = 0.024;
-      headNodTarget = -0.32; // Gentle affectionate lean-in & slight downward listening inclination
+      headNodTarget = -0.32;
       headTiltTarget = isWatching ? 0.036 : 0.022;
     } else if (isProudMood) {
       leanZoomTarget = 0.018;
-      headNodTarget = 0.22; // Crisp poised chin-up posture
+      headNodTarget = 0.22;
       headTiltTarget = -0.014;
+    }
+
+    if (isListening) {
+      leanZoomTarget += 0.014;
+      headTiltTarget += 0.022;
+      headNodTarget -= 0.14;
     }
 
     return {
@@ -793,7 +955,8 @@ export function createLivePhotoDriver({
       nightTarget,
       leanZoomTarget,
       headNodTarget,
-      headTiltTarget
+      headTiltTarget,
+      smileTarget
     };
   }
 
@@ -810,11 +973,18 @@ export function createLivePhotoDriver({
       return { lean: 0, nod: 0, tilt: 0 };
     }
 
-    // Smooth quick attack + silky ease-out release bell
     const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
 
+    if (activeMotion.id === 'tap_react') {
+      const wave = Math.sin(t * Math.PI * 1.6);
+      return {
+        lean: 0.022 * env,
+        nod: -0.26 * env,
+        tilt: 0.044 * wave * (1 - t * 0.55)
+      };
+    }
+
     if (activeMotion.id === 'hand_towel') {
-      // Crisp forward reach + subtle shoulder twist + lively bounce settle
       const crispWave = Math.sin(t * Math.PI * 1.35);
       return {
         lean: 0.034 * env,
@@ -824,7 +994,6 @@ export function createLivePhotoDriver({
     }
 
     if (activeMotion.id === 'lower_voice') {
-      // Gentle reassuring downward nod + subtle warm lean-in
       const nodDip = Math.sin(Math.min(1, t * 1.15) * Math.PI);
       return {
         lean: 0.022 * env,
@@ -834,7 +1003,6 @@ export function createLivePhotoDriver({
     }
 
     if (activeMotion.id === 'listen') {
-      // Attentive slight head tilt with soft hold
       const holdEnv = Math.sin(Math.pow(t, 0.58) * Math.PI);
       return {
         lean: 0.016 * holdEnv,
@@ -854,9 +1022,18 @@ export function createLivePhotoDriver({
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
     ambientTime += safeDt;
 
-    // Photo fade-in progression
     if (photoFade < 1) {
       photoFade = Math.min(1, photoFade + safeDt * (reducedMotion ? 4.2 : 3.4));
+    }
+
+    // Decay interactive tap boosts smoothly
+    if (tapSmileBoost > 0.001) {
+      tapSmileBoost *= Math.exp(-2.6 * safeDt);
+      if (tapSmileBoost < 0.002) tapSmileBoost = 0;
+    }
+    if (tapBlushBoost > 0.001) {
+      tapBlushBoost *= Math.exp(-1.9 * safeDt);
+      if (tapBlushBoost < 0.002) tapBlushBoost = 0;
     }
 
     const targets = evaluateMoodTargets();
@@ -866,8 +1043,32 @@ export function createLivePhotoDriver({
     smoothWatching += (targets.watchingTarget - smoothWatching) * moodAlpha;
     smoothNight += (targets.nightTarget - smoothNight) * moodAlpha;
     smoothLeanZoom += (targets.leanZoomTarget - smoothLeanZoom) * moodAlpha;
-    smoothHeadNod += (targets.headNodTarget - smoothHeadNod) * moodAlpha;
-    smoothHeadTilt += (targets.headTiltTarget - smoothHeadTilt) * moodAlpha;
+    smoothSmile += (targets.smileTarget - smoothSmile) * moodAlpha;
+
+    // Second-order spring-damper head nod & head tilt
+    if (reducedMotion) {
+      smoothHeadNod = targets.headNodTarget;
+      velHeadNod = 0;
+      smoothHeadTilt = targets.headTiltTarget;
+      velHeadTilt = 0;
+    } else {
+      [smoothHeadNod, velHeadNod] = stepSpringScalar(
+        smoothHeadNod,
+        velHeadNod,
+        targets.headNodTarget,
+        26,
+        9.0,
+        safeDt
+      );
+      [smoothHeadTilt, velHeadTilt] = stepSpringScalar(
+        smoothHeadTilt,
+        velHeadTilt,
+        targets.headTiltTarget,
+        22,
+        8.2,
+        safeDt
+      );
+    }
 
     // Mouth & visemes smoothing
     const mouthSpeed = targetMouth > smoothMouth ? 22 : 12;
@@ -881,9 +1082,9 @@ export function createLivePhotoDriver({
       if (Math.abs(next - smoothVisemes[key]) < 0.002) smoothVisemes[key] = next;
     }
 
-    // Gaze damping + subtle organic idle micro-drift when gaze is quiet
+    // Idle gaze micro-saccade drift + spring-damper gaze
     if (!reducedMotion && ambientTime >= nextDriftAt) {
-      nextDriftAt = ambientTime + 2.8 + Math.random() * 3.4;
+      nextDriftAt = ambientTime + 2.6 + Math.random() * 3.2;
       const driftScale = isWatching ? 0.06 : 0.14;
       driftTarget = {
         x: (Math.random() * 2 - 1) * driftScale,
@@ -895,9 +1096,39 @@ export function createLivePhotoDriver({
     driftSmooth.x += (driftTarget.x - driftSmooth.x) * driftAlpha;
     driftSmooth.y += (driftTarget.y - driftSmooth.y) * driftAlpha;
 
-    const gazeAlpha = dampAlpha(4.8, safeDt);
-    smoothGaze.x += (targetGaze.x - smoothGaze.x) * gazeAlpha;
-    smoothGaze.y += (targetGaze.y - smoothGaze.y) * gazeAlpha;
+    if (reducedMotion) {
+      smoothGaze.x = targetGaze.x;
+      smoothGaze.y = targetGaze.y;
+      velGaze.x = 0;
+      velGaze.y = 0;
+    } else {
+      [smoothGaze.x, velGaze.x] = stepSpringScalar(smoothGaze.x, velGaze.x, targetGaze.x, 28, 9.5, safeDt);
+      [smoothGaze.y, velGaze.y] = stepSpringScalar(smoothGaze.y, velGaze.y, targetGaze.y, 28, 9.5, safeDt);
+    }
+
+    // Procedural asymmetric blinking state machine
+    let blinkWeight = 0;
+    if (!reducedMotion) {
+      if (blinkElapsedMs < 0 && ambientTime >= nextBlinkAtSec) {
+        blinkElapsedMs = 0;
+      }
+      if (blinkElapsedMs >= 0) {
+        blinkElapsedMs += safeDt * 1000;
+        blinkWeight = sampleBlinkWeight(blinkElapsedMs);
+        if (blinkElapsedMs >= 195) {
+          blinkElapsedMs = -1;
+          if (pendingDoubleBlink) {
+            pendingDoubleBlink = false;
+            nextBlinkAtSec = ambientTime + 0.18 + Math.random() * 0.12;
+          } else {
+            pendingDoubleBlink = Math.random() < 0.18;
+            nextBlinkAtSec = ambientTime + 2.8 + Math.random() * 3.4;
+          }
+        }
+      }
+    } else {
+      blinkElapsedMs = -1;
+    }
 
     const motionPulse = evaluateTransientMotion(safeDt);
 
@@ -912,6 +1143,8 @@ export function createLivePhotoDriver({
         headTilt: 0,
         leanZoom: 0,
         headNod: 0,
+        blink: 0,
+        smile: 0,
         mouthOpen: 0,
         visemes: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
         voiceEnergy: smoothMouth * 0.35,
@@ -919,14 +1152,12 @@ export function createLivePhotoDriver({
       };
     }
 
-    // Organic asymmetric breathing cycle (~0.24 Hz in idle/soft, slightly livelier in towel/proud)
     const breathFreq = currentPose === 'towel' ? 1.72 : currentPose === 'soft' ? 1.32 : 1.48;
     const breathAmp = currentPose === 'soft' ? 0.88 : 1.0;
     const phase = ambientTime * breathFreq;
     const breathChest = (Math.sin(phase) + 0.16 * Math.sin(phase * 2.0 - 0.7)) * 0.86 * breathAmp;
     const breathHead = (Math.sin(phase - 0.38) + 0.14 * Math.sin((phase - 0.38) * 2.0 - 0.7)) * 0.82 * breathAmp;
 
-    // Gentle non-repeating upper-body micro-sway
     const swayBoost = currentPose === 'towel' ? 1.18 : 0.92;
     const swayX = (Math.sin(ambientTime * 0.63) * 0.65 + Math.sin(ambientTime * 1.17 + 1.2) * 0.35) * swayBoost;
     const swayY = Math.cos(ambientTime * 0.49 + 0.4) * 0.55;
@@ -944,11 +1175,24 @@ export function createLivePhotoDriver({
       headTilt: smoothHeadTilt,
       leanZoom: smoothLeanZoom,
       headNod: smoothHeadNod,
+      blink: blinkWeight,
+      smile: smoothSmile,
       mouthOpen: smoothMouth,
       visemes: smoothVisemes,
       voiceEnergy: clamp(Math.max(smoothMouth, smoothVisemes.open, smoothVisemes.aa * 0.9), 0, 1),
       motionPulse
     };
+  }
+
+  function projectFaceRigToGrid(cover) {
+    const leftEyeG = projectImagePointToGridUv(faceRig.leftEye, cover);
+    const rightEyeG = projectImagePointToGridUv(faceRig.rightEye, cover);
+    const mouthG = projectImagePointToGridUv(faceRig.mouth, cover);
+    const neckG = projectImagePointToGridUv(faceRig.neck, cover);
+    const iodGrid = Math.hypot(rightEyeG.x - leftEyeG.x, rightEyeG.y - leftEyeG.y);
+    const faceRadius = clamp(iodGrid * 1.45, 0.08, 0.48);
+    const eyeRadius = clamp(iodGrid * 0.26, 0.015, 0.11);
+    return { leftEyeG, rightEyeG, mouthG, neckG, faceRadius, eyeRadius };
   }
 
   function renderWebGL2Frame(frame) {
@@ -957,6 +1201,7 @@ export function createLivePhotoDriver({
     const imgW = activeImage?.naturalWidth || activeImage?.width || cssWidth;
     const imgH = activeImage?.naturalHeight || activeImage?.height || cssHeight;
     const cover = computePortraitCoverTransform(canvasEl.width, canvasEl.height, imgW, imgH);
+    const rigG = projectFaceRigToGrid(cover);
 
     gl.viewport(0, 0, canvasEl.width, canvasEl.height);
     gl.clearColor(0, 0, 0, 0);
@@ -976,6 +1221,7 @@ export function createLivePhotoDriver({
     gl.uniform1f(glUniforms.uBreathHead, frame.breathHead);
     gl.uniform2f(glUniforms.uSway, frame.swayX, frame.swayY);
     gl.uniform2f(glUniforms.uGaze, frame.gazeX, frame.gazeY);
+    gl.uniform2f(glUniforms.uEyeGaze, frame.gazeX, frame.gazeY);
     gl.uniform1f(glUniforms.uHeadTilt, frame.headTilt);
     gl.uniform1f(glUniforms.uLeanZoom, frame.leanZoom);
     gl.uniform1f(glUniforms.uHeadNod, frame.headNod);
@@ -994,6 +1240,14 @@ export function createLivePhotoDriver({
       frame.motionPulse.nod,
       frame.motionPulse.tilt
     );
+    gl.uniform2f(glUniforms.uLeftEye, rigG.leftEyeG.x, rigG.leftEyeG.y);
+    gl.uniform2f(glUniforms.uRightEye, rigG.rightEyeG.x, rigG.rightEyeG.y);
+    gl.uniform2f(glUniforms.uMouthCenter, rigG.mouthG.x, rigG.mouthG.y);
+    gl.uniform2f(glUniforms.uNeckPivot, rigG.neckG.x, rigG.neckG.y);
+    gl.uniform1f(glUniforms.uFaceRadius, rigG.faceRadius);
+    gl.uniform1f(glUniforms.uEyeRadius, rigG.eyeRadius);
+    gl.uniform1f(glUniforms.uBlink, frame.blink);
+    gl.uniform1f(glUniforms.uSmile, frame.smile);
     gl.uniform1f(glUniforms.uTime, ambientTime);
     gl.uniform1f(glUniforms.uVoiceEnergy, frame.voiceEnergy);
     gl.uniform1f(glUniforms.uWarmBlush, smoothWarmBlush);
@@ -1018,45 +1272,49 @@ export function createLivePhotoDriver({
       ctx2d.fillRect(0, 0, w, h);
     }
 
+    let rigG = null;
     if (activeImage && activeImageReady) {
       const imgW = activeImage.naturalWidth || activeImage.width || w;
       const imgH = activeImage.naturalHeight || activeImage.height || h;
       const cover = computePortraitCoverTransform(w, h, imgW, imgH);
+      rigG = projectFaceRigToGrid(cover);
 
       const srcW = imgW * cover.scaleX;
       const srcH = imgH * cover.scaleY;
       const srcX = (imgW - srcW) * 0.5 + imgW * cover.offsetX;
       const srcY = Math.max(0, Math.min(imgH - srcH, (imgH - srcH) * 0.5 + imgH * cover.offsetY));
 
-      // Elastic multi-strip draw (16 horizontal bands with non-uniform breathing, parallax & jaw vitality)
       const strips = 16;
       const overscanW = w * MESH_OVERSCAN;
       const overscanH = h * MESH_OVERSCAN;
       const baseLeft = (w - overscanW) * 0.5;
       const baseTop = (h - overscanH) * 0.5;
+      const pivotX = clamp(rigG.neckG.x, 0.1, 0.9) * w;
+      const pivotY = clamp(rigG.neckG.y, 0.1, 0.9) * h;
+      const faceCenterY = (rigG.leftEyeG.y + rigG.rightEyeG.y) * 0.5;
+      const mouthY = rigG.mouthG.y;
 
       ctx2d.save();
       ctx2d.globalAlpha = clamp(photoFade, 0, 1);
 
-      // Gentle neck-pivot rotation + forward lean zoom
       const leanScale = 1 + frame.leanZoom + frame.motionPulse.lean;
       const headTiltRad = -(frame.gazeX * 0.022 + frame.headTilt + frame.motionPulse.tilt);
-      ctx2d.translate(w * 0.5, h * 0.58);
+      ctx2d.translate(pivotX, pivotY);
       ctx2d.scale(leanScale, leanScale);
       ctx2d.rotate(headTiltRad);
-      ctx2d.translate(-w * 0.5, -h * 0.58);
+      ctx2d.translate(-pivotX, -pivotY);
 
       for (let i = 0; i < strips; i += 1) {
         const v0 = i / strips;
         const v1 = (i + 1) / strips;
         const vMid = (v0 + v1) * 0.5;
 
-        const lowerAnchor = 1 - clamp((vMid - 0.74) / 0.26, 0, 1);
-        const upperBody = 1 - clamp((vMid - 0.46) / 0.52, 0, 1);
-        const headMask = 1 - clamp((vMid - 0.16) / 0.44, 0, 1);
-        const chestMask = Math.exp(-Math.pow((vMid - 0.55) / 0.23, 2)) * lowerAnchor;
-        const faceDepth = Math.exp(-Math.pow((vMid - 0.34) / 0.38, 2)) * lowerAnchor;
-        const mouthBand = Math.exp(-Math.pow((vMid - 0.44) / 0.11, 2)) * lowerAnchor;
+        const lowerAnchor = 1 - clamp((vMid - (rigG.neckG.y + 0.16)) / 0.26, 0, 1);
+        const upperBody = 1 - clamp((vMid - (rigG.neckG.y - 0.1)) / 0.52, 0, 1);
+        const headMask = 1 - clamp((vMid - (faceCenterY - 0.12)) / Math.max(0.2, rigG.neckG.y - faceCenterY + 0.16), 0, 1);
+        const chestMask = Math.exp(-Math.pow((vMid - Math.min(0.86, rigG.neckG.y + 0.1)) / 0.23, 2)) * lowerAnchor;
+        const faceDepth = Math.exp(-Math.pow((vMid - faceCenterY) / Math.max(0.18, rigG.faceRadius * 1.6), 2)) * lowerAnchor;
+        const mouthBand = Math.exp(-Math.pow((vMid - mouthY) / Math.max(0.06, rigG.faceRadius * 0.45), 2)) * lowerAnchor;
 
         const dx =
           (frame.gazeX * (faceDepth * 0.018 + upperBody * 0.006) + frame.swayX * upperBody * 0.008) * w;
@@ -1065,24 +1323,41 @@ export function createLivePhotoDriver({
             frame.gazeY * faceDepth * 0.012 -
             (frame.headNod + frame.motionPulse.nod) * headMask * 0.012 -
             frame.mouthOpen * headMask * 0.004 +
-            (vMid > 0.42 ? mouthBand * frame.mouthOpen * 0.007 : 0)) *
+            (vMid > mouthY - 0.02 ? mouthBand * frame.mouthOpen * 0.007 : 0)) *
           h;
 
         const stripScaleX = 1 + frame.breathChest * chestMask * 0.014 + mouthBand * frame.visemes.ee * 0.008;
         const destW = overscanW * stripScaleX;
         const destX = baseLeft - (destW - overscanW) * 0.5 + dx;
         const destY = baseTop + v0 * overscanH + dy;
-        const destH = (v1 - v0) * overscanH + 1.5; // +1.5px overlap prevents subpixel seams
+        const destH = (v1 - v0) * overscanH + 1.5;
 
         const sy = srcY + v0 * srcH;
         const sh = (v1 - v0) * srcH;
         ctx2d.drawImage(activeImage, srcX, sy, srcW, sh, destX, destY, destW, destH);
       }
 
+      // Subtle curved upper-eyelid blink crease in Canvas2D fallback
+      if (frame.blink > 0.05) {
+        const lidAlpha = clamp(frame.blink * 0.55, 0, 0.6);
+        const rx = Math.max(4, rigG.eyeRadius * w * 1.15);
+        const ry = Math.max(2, rigG.eyeRadius * w * 0.36 * frame.blink);
+        ctx2d.strokeStyle = `rgba(28, 22, 20, ${lidAlpha.toFixed(3)})`;
+        ctx2d.lineWidth = Math.max(1.5, w * 0.005);
+        ctx2d.lineCap = 'round';
+        for (const eyePt of [rigG.leftEyeG, rigG.rightEyeG]) {
+          const ex = eyePt.x * w;
+          const ey = eyePt.y * h;
+          ctx2d.beginPath();
+          ctx2d.moveTo(ex - rx, ey);
+          ctx2d.quadraticCurveTo(ex, ey + ry, ex + rx, ey);
+          ctx2d.stroke();
+        }
+      }
+
       ctx2d.restore();
     }
 
-    // Soft mood aura (soft / blush / gentle)
     if (smoothWarmBlush > 0.01) {
       const grad = ctx2d.createRadialGradient(w * 0.5, h * 0.46, w * 0.18, w * 0.5, h * 0.48, Math.max(w, h) * 0.68);
       grad.addColorStop(0, 'rgba(248, 205, 168, 0)');
@@ -1091,21 +1366,21 @@ export function createLivePhotoDriver({
       ctx2d.fillRect(0, 0, w, h);
     }
 
-    // Real-time warm speaking acoustic halo
     if (frame.voiceEnergy > 0.015) {
       const pulse = (ambientTime * 0.52) % 1;
       const radius = Math.min(w, h) * (0.24 + pulse * 0.2);
       const ringAlpha = Math.sin(pulse * Math.PI) * frame.voiceEnergy * 0.24;
+      const cx = rigG ? clamp(rigG.mouthG.x, 0.15, 0.85) * w : w * 0.5;
+      const cy = rigG ? clamp(rigG.mouthG.y, 0.15, 0.85) * h : h * 0.47;
       ctx2d.save();
       ctx2d.strokeStyle = `rgba(255, 232, 194, ${ringAlpha.toFixed(3)})`;
       ctx2d.lineWidth = Math.max(2, Math.min(w, h) * 0.018);
       ctx2d.beginPath();
-      ctx2d.arc(w * 0.5, h * 0.47, radius, 0, Math.PI * 2);
+      ctx2d.arc(cx, cy, radius, 0, Math.PI * 2);
       ctx2d.stroke();
       ctx2d.restore();
     }
 
-    // Night ambience: warm table-lamp glow + cozy dusk vignette
     if (smoothNight > 0.01) {
       const lamp = ctx2d.createRadialGradient(w * 0.8, h * 0.18, w * 0.04, w * 0.8, h * 0.18, Math.max(w, h) * 0.72);
       lamp.addColorStop(0, `rgba(255, 208, 142, ${(smoothNight * 0.16).toFixed(3)})`);
@@ -1252,6 +1527,7 @@ export function createLivePhotoDriver({
       }
     };
     canvasClickHandler = () => {
+      triggerTapReaction();
       try {
         onClickPortrait(currentPose, activeImageUrl);
       } catch {}
@@ -1445,6 +1721,103 @@ export function createLivePhotoDriver({
     requestRenderOrStartLoop();
   }
 
+  function setFaceRig(rig) {
+    faceRig = normalizeFaceRig(rig || DEFAULT_FACE_RIG);
+    requestRenderOrStartLoop();
+  }
+
+  function setListening(flag) {
+    isListening = Boolean(flag);
+    requestRenderOrStartLoop();
+  }
+
+  function triggerTapReaction() {
+    if (!reducedMotion) {
+      activeMotion = { id: 'tap_react', elapsed: 0, duration: 0.78 };
+      tapSmileBoost = 0.85;
+      tapBlushBoost = 0.55;
+      if (blinkElapsedMs < 0) {
+        blinkElapsedMs = 0;
+      }
+    }
+    requestRenderOrStartLoop();
+  }
+
+  function captureSnapshot({ width = 720, height = 720, mimeType = 'image/png', quality = 0.92 } = {}) {
+    if (!mounted || disposed || !canvasEl || typeof document === 'undefined') {
+      return { ok: false, reason: 'not_mounted', dataUrl: '' };
+    }
+    const outW = Math.max(64, Math.min(2048, Math.round(Number(width) || 720)));
+    const outH = Math.max(64, Math.min(2048, Math.round(Number(height) || 720)));
+    const prevFade = photoFade;
+    const forcedFullFade = Boolean(activeImageReady && photoFade < 1);
+    if (forcedFullFade) {
+      photoFade = 1;
+    }
+    try {
+      // Synchronous draw right before readback (works with preserveDrawingBuffer: false AND Canvas2D)
+      renderSingleFrame(0.001);
+      if (rendererType === 'webgl2' && gl && !gl.isContextLost?.()) {
+        try {
+          gl.finish();
+        } catch {}
+      }
+    } finally {
+      if (forcedFullFade) {
+        photoFade = prevFade;
+      }
+    }
+    try {
+      const off = document.createElement('canvas');
+      off.width = outW;
+      off.height = outH;
+      const octx = off.getContext('2d');
+      if (!octx) return { ok: false, reason: 'canvas_2d_unavailable', dataUrl: '' };
+      if (!transparentBackground) {
+        octx.fillStyle = nightAmbience ? '#17191E' : '#ECE9E2';
+        octx.fillRect(0, 0, outW, outH);
+      }
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = 'high';
+      const srcW = Math.max(1, canvasEl.width);
+      const srcH = Math.max(1, canvasEl.height);
+      const cover = computePortraitCoverTransform(outW, outH, srcW, srcH);
+      const sx = (srcW - srcW * cover.scaleX) * 0.5 + srcW * cover.offsetX;
+      const sy = Math.max(
+        0,
+        Math.min(srcH - srcH * cover.scaleY, (srcH - srcH * cover.scaleY) * 0.5 + srcH * cover.offsetY)
+      );
+      octx.drawImage(canvasEl, sx, sy, srcW * cover.scaleX, srcH * cover.scaleY, 0, 0, outW, outH);
+      const dataUrl = off.toDataURL(mimeType, quality);
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+        return { ok: true, dataUrl, width: outW, height: outH, mimeType, renderer: rendererType };
+      }
+    } catch {
+      if (activeImage && activeImageReady) {
+        try {
+          const off = document.createElement('canvas');
+          off.width = outW;
+          off.height = outH;
+          const octx = off.getContext('2d');
+          const iw = activeImage.naturalWidth || activeImage.width || outW;
+          const ih = activeImage.naturalHeight || activeImage.height || outH;
+          const cover = computePortraitCoverTransform(outW, outH, iw, ih);
+          const sx = (iw - iw * cover.scaleX) * 0.5 + iw * cover.offsetX;
+          const sy = Math.max(
+            0,
+            Math.min(ih - ih * cover.scaleY, (ih - ih * cover.scaleY) * 0.5 + ih * cover.offsetY)
+          );
+          octx.drawImage(activeImage, sx, sy, iw * cover.scaleX, ih * cover.scaleY, 0, 0, outW, outH);
+          const dataUrl = off.toDataURL(mimeType, quality);
+          if (dataUrl.startsWith('data:image/')) {
+            return { ok: true, dataUrl, width: outW, height: outH, mimeType, renderer: 'image_fallback' };
+          }
+        } catch {}
+      }
+    }
+    return { ok: false, reason: 'capture_failed', dataUrl: '' };
+  }
+
   function resize() {
     if (!mounted || disposed) return;
     syncCanvasSize();
@@ -1462,12 +1835,14 @@ export function createLivePhotoDriver({
       mounted,
       disposed,
       photoSource: customPhotoSource || ownedBlobUrl || activeImageUrl,
+      faceRig: { ...faceRig },
       pose: currentPose,
       expression: currentExpression,
       mouthOpen: targetMouth,
       visemes: { ...targetVisemes },
       gaze: { ...targetGaze },
       isWatching,
+      isListening,
       nightAmbience,
       transparentBackground,
       reducedMotion
@@ -1559,6 +1934,7 @@ export function createLivePhotoDriver({
     type: 'livephoto',
     mount,
     setPhotoSource,
+    setFaceRig,
     setPose,
     setExpression,
     setMouthOpen,
@@ -1566,8 +1942,11 @@ export function createLivePhotoDriver({
     setGaze,
     playMotion,
     setWatching,
+    setListening,
     setNightAmbience,
     setTransparentBackground,
+    triggerTapReaction,
+    captureSnapshot,
     resize,
     getRendererType,
     getState,

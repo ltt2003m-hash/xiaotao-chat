@@ -76,7 +76,8 @@ import {
 import {
   AVATAR_MODES,
   createAvatarDriverManager,
-  mapActionToPose
+  mapActionToPose,
+  mapPoseToExpression
 } from '../stage/avatarDriver.js';
 import { createLivePhotoDriver } from '../stage/livePhotoDriver.js';
 import { createChibi25dDriver } from '../stage/chibi25dDriver.js';
@@ -84,6 +85,12 @@ import { createVrmDriver } from '../stage/vrmDriver.js';
 import { createLipSyncController } from '../stage/lipSync.js';
 
 import { createAmbientAudio } from '../runtime/ambientAudio.js';
+import {
+  createBrowserTtsController,
+  getVoiceOutputEnabled,
+  setVoiceOutputEnabled,
+  splitIntoSpeechSentences
+} from '../runtime/browserTts.js';
 import { createVoiceRecorder } from '../runtime/voiceRecorder.js';
 import { createHandsFreeCallController } from '../runtime/handsFreeCall.js';
 import {
@@ -93,6 +100,12 @@ import {
   createVisionAttachment,
   VISION_SOURCES
 } from '../runtime/visionCapture.js';
+import {
+  OFFLINE_DEMO_BEATS,
+  createOfflineDemoEngine,
+  generateOfflineReply,
+  getOfflineDemoReplyChips
+} from '../core/offlineDemoEngine.js';
 
 import { StagePanel } from './components/StagePanel.jsx';
 import { TimelineChat } from './components/TimelineChat.jsx';
@@ -151,6 +164,8 @@ export function App() {
   const wsAdapterRef = useRef(null);
   const avatarMgrRef = useRef(null);
   const lipSyncRef = useRef(null);
+  const browserTtsRef = useRef(null);
+  const offlineDemoRef = useRef(null);
   const ambientRef = useRef(null);
   const voiceRecRef = useRef(null);
   const handsFreeRef = useRef(null);
@@ -167,6 +182,9 @@ export function App() {
   // Active turn cancellation controller & fresh callback/race-guard refs
   const activeAbortRef = useRef(null);
   const activeRunIdRef = useRef(null);
+  const sendPreparingRef = useRef(false);
+  const sendSeqRef = useRef(0);
+  const backendAudioActiveRunRef = useRef(null);
   const workspaceLoadSeqRef = useRef(0);
   const sendMessageRef = useRef(null);
   const stopCurrentTurnRef = useRef(null);
@@ -175,6 +193,12 @@ export function App() {
   const activeCharIdRef = useRef(DEFAULT_CHARACTER_ID);
   const sessionStartRef = useRef(Date.now());
   const lateNightDismissedRef = useRef(false);
+  const voiceOutputEnabledRef = useRef(false);
+  const voiceUserExplicitPrefRef = useRef(false);
+  const typingListenTimerRef = useRef(null);
+  const portraitTapTimerRef = useRef(null);
+  const handlePortraitTapRef = useRef(null);
+  const currentPoseRef = useRef('towel');
 
   // Watch-Together proactive whisper runtime refs
   const proactiveAbortRef = useRef(null);
@@ -198,6 +222,7 @@ export function App() {
   const [tombstones, setTombstones] = useState([]);
   const [dreamLogs, setDreamLogs] = useState([]);
   const [dreamRunning, setDreamRunning] = useState(false);
+  const [sendBusy, setSendBusy] = useState(false);
 
   const [plugins, setPlugins] = useState([]);
   const [watchTogetherState, setWatchTogetherState] = useState({
@@ -261,6 +286,15 @@ export function App() {
     }
   });
   const [rainEnabled, setRainEnabled] = useState(false);
+  const [voiceOutputEnabled, setVoiceOutputEnabledState] = useState(() =>
+    getVoiceOutputEnabled({ fallback: false })
+  );
+  const [availableVoices, setAvailableVoices] = useState([]);
+
+  // Offline demo & onboarding state
+  const [offlineDemoActive, setOfflineDemoActive] = useState(false);
+  const [offlineDemoBeat, setOfflineDemoBeat] = useState(OFFLINE_DEMO_BEATS.IDLE);
+  const [unconfiguredPrompt, setUnconfiguredPrompt] = useState(null);
 
   // Streaming & composer state
   const [isStreaming, setIsStreaming] = useState(false);
@@ -295,6 +329,11 @@ export function App() {
     [characters, activeCharId]
   );
 
+  const offlineDemoChips = useMemo(
+    () => getOfflineDemoReplyChips(activeCharacter),
+    [activeCharacter]
+  );
+
   const wsReady = Boolean(wsEnabled && wsUrl);
   const isLocalTextEndpoint = isLocalEndpoint(providerConfig.baseUrl || DEFAULT_BASE_URL);
   const textRouteReady = Boolean(wsReady || providerConfig.apiKey || isLocalTextEndpoint);
@@ -308,6 +347,24 @@ export function App() {
   wsEnabledRef.current = wsEnabled;
   wsUrlRef.current = wsUrl;
   activeCharIdRef.current = activeCharId;
+  voiceOutputEnabledRef.current = voiceOutputEnabled;
+  currentPoseRef.current = currentPose;
+
+  handlePortraitTapRef.current = () => {
+    avatarMgrRef.current?.triggerTapReaction?.();
+    if (!activeRunIdRef.current) {
+      avatarMgrRef.current?.setExpression?.('blush');
+      setCurrentExpr('blush');
+      if (portraitTapTimerRef.current) clearTimeout(portraitTapTimerRef.current);
+      portraitTapTimerRef.current = setTimeout(() => {
+        if (!activeRunIdRef.current) {
+          const rest = mapPoseToExpression(currentPoseRef.current);
+          avatarMgrRef.current?.setExpression?.(rest);
+          setCurrentExpr(rest);
+        }
+      }, 1500);
+    }
+  };
   proactiveRuntimeRef.current = {
     visionReady,
     providerConfig,
@@ -446,6 +503,7 @@ export function App() {
 
     if (avatarMgrRef.current) {
       avatarMgrRef.current.setPhotoSource(resolvedPhoto);
+      avatarMgrRef.current.setFaceRig?.(charObj.faceRig || null);
       if (vrmAsset?.data && avatarMode === AVATAR_MODES.VRM_3D) {
         avatarMgrRef.current.loadCustomVrm(vrmAsset.data).catch(() => {});
       }
@@ -503,7 +561,7 @@ export function App() {
       visionReady: Boolean(rt.visionReady),
       isStreaming: Boolean(rt.isStreaming || proactiveInFlightRef.current),
       isUserTyping: isUserCurrentlyTyping(nowTs),
-      isSpeaking: Boolean(lipSyncRef.current?.isSpeaking?.()),
+      isSpeaking: Boolean(lipSyncRef.current?.isSpeaking?.() || browserTtsRef.current?.isSpeaking?.()),
       isTabHidden: typeof document !== 'undefined' ? Boolean(document.hidden) : false,
       lastUserActivityAt: lastUserActivityAtRef.current
     });
@@ -852,9 +910,13 @@ export function App() {
 
       // Initialize AvatarDriverManager with Photo-to-Live (Tier A), Chibi 2.5D, and 3D VRM
       const livePhoto = createLivePhotoDriver({
-        initialPhoto: photoMap[activeObj.id] || './assets/xiaotao-idle.webp'
+        photoSource: photoMap[activeObj.id] || './assets/xiaotao-idle.webp',
+        faceRig: activeObj.faceRig || null,
+        onClickPortrait: () => handlePortraitTapRef.current?.()
       });
-      const chibi25d = createChibi25dDriver();
+      const chibi25d = createChibi25dDriver({
+        onClickPortrait: () => handlePortraitTapRef.current?.()
+      });
       const vrmDriver = createVrmDriver();
 
       const avatarMgr = createAvatarDriverManager({
@@ -880,20 +942,55 @@ export function App() {
       });
       avatarMgrRef.current = avatarMgr;
 
+      // Coordinated speaking state across both Web Audio LipSync (CosyVoice) & Browser TTS
+      const syncHandsFreeSpeaking = (isNowSpeaking) => {
+        if (isNowSpeaking) {
+          handsFreeRef.current?.notifyPlaybackStart?.();
+        } else if (
+          !lipSyncRef.current?.isSpeaking?.() &&
+          !browserTtsRef.current?.isSpeaking?.()
+        ) {
+          handsFreeRef.current?.notifyPlaybackEnd?.();
+        }
+      };
+
       // LipSync controller wired directly to AvatarDriverManager & hands-free echo protection
       const lipSync = createLipSyncController({
         onViseme: (visemes) => {
           avatarMgr.setVisemes(visemes);
         },
         onSpeakingChange: (speaking) => {
-          if (speaking) {
-            handsFreeRef.current?.notifyPlaybackStart?.();
-          } else {
-            handsFreeRef.current?.notifyPlaybackEnd?.();
-          }
+          syncHandsFreeSpeaking(speaking);
         }
       });
       lipSyncRef.current = lipSync;
+
+      // Browser-Direct Lightweight TTS + Synthetic Mandarin 5-Vowel Lip-Sync controller
+      const browserTts = createBrowserTtsController({
+        onViseme: (visemes) => {
+          if (!lipSyncRef.current?.isSpeaking?.()) {
+            avatarMgr.setVisemes(visemes);
+          }
+        },
+        onSpeakingChange: (speaking) => {
+          syncHandsFreeSpeaking(speaking);
+        }
+      });
+      browserTtsRef.current = browserTts;
+      setAvailableVoices(browserTts.listChineseVoices());
+      const onVoicesChanged = () => {
+        if (!cancelled) {
+          setAvailableVoices(browserTts.listChineseVoices());
+        }
+      };
+      if (typeof window !== 'undefined' && window.speechSynthesis?.addEventListener) {
+        try {
+          window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
+        } catch {}
+      }
+
+      // Offline Interactive Demo Engine
+      offlineDemoRef.current = createOfflineDemoEngine({ character: activeObj });
 
       // WebSocket local 5060 Ti backend adapter
       wsAdapterRef.current = createWsBackendAdapter({
@@ -985,6 +1082,11 @@ export function App() {
 
       return () => {
         unsubPlugins();
+        if (typeof window !== 'undefined' && window.speechSynthesis?.removeEventListener) {
+          try {
+            window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
+          } catch {}
+        }
       };
     }
 
@@ -996,12 +1098,15 @@ export function App() {
     return () => {
       cancelled = true;
       cleanupFn?.();
+      clearTimeout(typingListenTimerRef.current);
+      clearTimeout(portraitTapTimerRef.current);
       abortProactiveWhisper();
       activeAbortRef.current?.abort?.();
       screenSamplerRef.current?.dispose?.();
       pomodoroRef.current?.dispose?.();
       sleepRef.current?.dispose?.();
       voiceRecRef.current?.dispose?.();
+      browserTtsRef.current?.dispose?.();
       lipSyncRef.current?.dispose?.();
       ambientRef.current?.dispose?.();
       handsFreeRef.current?.dispose?.();
@@ -1023,6 +1128,9 @@ export function App() {
         ? characterPhotoMap[activeCharacter.id] || activeCharacter.defaultAvatarUrl
         : './assets/xiaotao-idle.webp';
       if (photo) mgr.setPhotoSource(photo);
+      if (activeCharacter?.faceRig) {
+        mgr.setFaceRig?.(activeCharacter.faceRig);
+      }
     });
 
     // Subtle pointer gaze follow across the viewport
@@ -1037,10 +1145,15 @@ export function App() {
     };
   }, [ready, isPetMode]);
 
-  // Synchronous Local Stop (Redline <= 250ms)
+  // Synchronous Local Stop (Redline <= 250ms; Browser TTS stop <5ms)
   const stopCurrentTurn = useCallback(() => {
     const prevRunId = activeRunIdRef.current;
     activeRunIdRef.current = null;
+    sendSeqRef.current += 1;
+    sendPreparingRef.current = false;
+    setSendBusy(false);
+    backendAudioActiveRunRef.current = null;
+    clearTimeout(typingListenTimerRef.current);
     abortProactiveWhisper();
     try {
       activeAbortRef.current?.abort?.();
@@ -1058,17 +1171,169 @@ export function App() {
     try {
       lipSyncRef.current?.stopAll?.();
     } catch {}
+    try {
+      browserTtsRef.current?.stop?.();
+    } catch {}
     avatarMgrRef.current?.setWatching?.(false);
+    avatarMgrRef.current?.setListening?.(false);
     setIsStreaming(false);
     setStreamingText('');
   }, [abortProactiveWhisper]);
   stopCurrentTurnRef.current = stopCurrentTurn;
+
+  const handleToggleVoiceOutput = useCallback((nextEnabled) => {
+    const next = Boolean(nextEnabled);
+    voiceUserExplicitPrefRef.current = true;
+    setVoiceOutputEnabled(next);
+    setVoiceOutputEnabledState(next);
+    voiceOutputEnabledRef.current = next;
+    if (!next) {
+      browserTtsRef.current?.stop?.();
+    }
+  }, []);
+
+  const handleStartOfflineDemo = useCallback(async () => {
+    if (!activeCharacter || !hermesRef.current) return;
+    stopCurrentTurn();
+    setUnconfiguredPrompt(null);
+    setSettingsOpen(false);
+
+    if (!offlineDemoRef.current) {
+      offlineDemoRef.current = createOfflineDemoEngine({ character: activeCharacter });
+    }
+    const started = offlineDemoRef.current.start(activeCharacter);
+    setOfflineDemoActive(true);
+    setOfflineDemoBeat(OFFLINE_DEMO_BEATS.CHOREOGRAPHY);
+
+    if (!voiceUserExplicitPrefRef.current && !voiceOutputEnabledRef.current) {
+      setVoiceOutputEnabledState(true);
+      voiceOutputEnabledRef.current = true;
+    }
+
+    const runId = createId('demo');
+    activeRunIdRef.current = runId;
+    const abortCtrl = new AbortController();
+    activeAbortRef.current = abortCtrl;
+
+    setIsStreaming(true);
+    setStreamingText('');
+
+    let acc = '';
+    let speechBuf = '';
+    let latestExpr = 'proud';
+
+    const flushSpeechSentences = (forceAll = false) => {
+      if (!voiceOutputEnabledRef.current || !browserTtsRef.current) return;
+      if (forceAll) {
+        const tail = speechBuf.trim();
+        speechBuf = '';
+        if (tail) {
+          browserTtsRef.current.enqueueSentence(tail, {
+            voiceProfile: activeCharacter.voiceProfile,
+            emotion: latestExpr
+          });
+        }
+        return;
+      }
+      const match = speechBuf.match(/^([\s\S]*?[。！？!?…\n]+)([\s\S]*)$/);
+      if (match) {
+        const readyPart = match[1].trim();
+        speechBuf = match[2] || '';
+        if (readyPart) {
+          browserTtsRef.current.enqueueSentence(readyPart, {
+            voiceProfile: activeCharacter.voiceProfile,
+            emotion: latestExpr
+          });
+        }
+      }
+    };
+
+    await offlineDemoRef.current.streamScript({
+      rawScript: started.rawScript,
+      runId,
+      sessionId: activeCharacter.id,
+      signal: abortCtrl.signal,
+      chunkDelayMs: 12,
+      onAction: (evt) => {
+        if (activeRunIdRef.current !== runId) return;
+        const mood = evt?.payload?.mood;
+        const expr = evt?.payload?.expr;
+        const action = evt?.payload?.action;
+        let nextPose = currentPoseRef.current;
+        if (action) {
+          avatarMgrRef.current?.playMotion?.(action);
+          nextPose = mapActionToPose(action);
+          setCurrentPose(nextPose);
+        } else if (mood) {
+          avatarMgrRef.current?.setPose?.(mood);
+          nextPose = mood;
+          setCurrentPose(nextPose);
+        }
+        const resolvedExpr = expr || mapPoseToExpression(nextPose);
+        latestExpr = resolvedExpr;
+        avatarMgrRef.current?.setExpression?.(resolvedExpr);
+        setCurrentExpr(resolvedExpr);
+      },
+      onChunk: (evt) => {
+        if (activeRunIdRef.current !== runId) return;
+        const delta = evt?.payload?.delta || '';
+        acc += delta;
+        speechBuf += delta;
+        setStreamingText(acc);
+        setLiveSubtitle(acc);
+        flushSpeechSentences(false);
+      },
+      onAborted: () => {
+        if (activeRunIdRef.current === runId) {
+          activeRunIdRef.current = null;
+          activeAbortRef.current = null;
+          setIsStreaming(false);
+          setStreamingText('');
+        }
+        // If user clicked Stop mid-Beat 1 while still in offline demo mode, advance cleanly to Beat 2 chips
+        if (offlineDemoRef.current?.getState?.().active) {
+          offlineDemoRef.current.advanceToMemoryCapture();
+          setOfflineDemoBeat(OFFLINE_DEMO_BEATS.MEMORY_CAPTURE);
+        }
+      },
+      onDone: async (evt) => {
+        if (activeRunIdRef.current !== runId) return;
+        if (!offlineDemoRef.current?.getState?.().active) return;
+        activeRunIdRef.current = null;
+        activeAbortRef.current = null;
+        setIsStreaming(false);
+        setStreamingText('');
+        flushSpeechSentences(true);
+
+        const cleanReply = String(evt?.payload?.text || acc).trim();
+        if (cleanReply) {
+          const msg = {
+            id: createId('demo_ast'),
+            role: 'assistant',
+            content: cleanReply,
+            ts: Date.now()
+          };
+          setMessages((prev) => [...prev, msg]);
+          setLiveSubtitle(cleanReply);
+          await hermesRef.current?.appendTurn?.(activeCharacter.id, msg).catch(() => {});
+        }
+        if (!offlineDemoRef.current?.getState?.().active) return;
+        offlineDemoRef.current?.advanceToMemoryCapture?.();
+        setOfflineDemoBeat(OFFLINE_DEMO_BEATS.MEMORY_CAPTURE);
+      }
+    });
+  }, [activeCharacter, stopCurrentTurn]);
 
   // Switch active character (never overwrites timelines!)
   const handleSelectCharacter = useCallback(async (charId) => {
     if (!charStoreRef.current || charId === activeCharId) {
       setCharDrawerOpen(false);
       return;
+    }
+    if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+      offlineDemoRef.current?.stop?.();
+      setOfflineDemoActive(false);
+      setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
     }
     abortProactiveWhisper();
     stopCurrentTurn();
@@ -1080,7 +1345,7 @@ export function App() {
     await loadCharacterWorkspace(target);
     setCharDrawerOpen(false);
     toast.success(`已切换到「${target.name}」`);
-  }, [activeCharId, characters, loadCharacterWorkspace, stopCurrentTurn, abortProactiveWhisper]);
+  }, [activeCharId, characters, loadCharacterWorkspace, stopCurrentTurn, abortProactiveWhisper, offlineDemoActive]);
 
   // Save new or edited character
   const handleSaveCharacter = useCallback(async (draft) => {
@@ -1088,6 +1353,11 @@ export function App() {
     const updatedList = await charStoreRef.current.listCharacters();
     setCharacters(updatedList);
     if (saved.id !== activeCharIdRef.current) {
+      if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+        offlineDemoRef.current?.stop?.();
+        setOfflineDemoActive(false);
+        setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
+      }
       abortProactiveWhisper();
       stopCurrentTurn();
     }
@@ -1096,7 +1366,7 @@ export function App() {
     setActiveCharId(saved.id);
     await loadCharacterWorkspace(saved);
     return saved;
-  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn, offlineDemoActive]);
 
   const handleDeleteCharacter = useCallback(async (charId) => {
     try {
@@ -1105,6 +1375,11 @@ export function App() {
       setCharacters(updatedList);
       const nextActive = updatedList.find((c) => c.id === res.activeCharacterId) || updatedList[0];
       if (charId === activeCharIdRef.current || nextActive.id !== activeCharIdRef.current) {
+        if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+          offlineDemoRef.current?.stop?.();
+          setOfflineDemoActive(false);
+          setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
+        }
         abortProactiveWhisper();
         stopCurrentTurn();
       }
@@ -1115,12 +1390,17 @@ export function App() {
     } catch (err) {
       toast.error(err?.message || '删除角色失败');
     }
-  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn, offlineDemoActive]);
 
   const handleImportCardJson = useCallback(async (rawJson) => {
     const imported = await charStoreRef.current.importCharacterCard(rawJson);
     const updatedList = await charStoreRef.current.listCharacters();
     setCharacters(updatedList);
+    if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+      offlineDemoRef.current?.stop?.();
+      setOfflineDemoActive(false);
+      setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
+    }
     abortProactiveWhisper();
     stopCurrentTurn();
     await charStoreRef.current.setActiveCharacterId(imported.id);
@@ -1128,7 +1408,7 @@ export function App() {
     setActiveCharId(imported.id);
     await loadCharacterWorkspace(imported);
     return imported;
-  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn]);
+  }, [loadCharacterWorkspace, abortProactiveWhisper, stopCurrentTurn, offlineDemoActive]);
 
   const handleUploadCharacterPhoto = useCallback(async (charId, dataUrlOrFile) => {
     let finalDataUrl = '';
@@ -1186,18 +1466,34 @@ export function App() {
     await handleUploadCharacterVrm(activeCharacter.id, file);
   }, [activeCharacter, handleUploadCharacterVrm]);
 
-  // Main message send pipeline (Safety Guardrail -> Plugin Hooks -> Dual-Channel Pre-Flight -> Hermes Recall -> Stream -> Candidates)
-  const handleSendMessage = useCallback(async (rawText, { stripImage = false } = {}) => {
-    if (!activeCharacter || !hermesRef.current) return;
+  // Main message send pipeline (Safety Guardrail -> Offline Demo / Dual-Channel Route -> Hermes Recall -> Stream -> TTS -> Candidates)
+  const handleSendMessage = useCallback(async (rawText, { stripImage = false, forceOfflineDemo = false, fromDemoChip = false } = {}) => {
+    if (!activeCharacter || !hermesRef.current) return false;
+    // Synchronous re-entrancy guard BEFORE any await to prevent rapid double-click orphan user bubbles
+    if (sendPreparingRef.current) return false;
+    if (fromDemoChip && activeRunIdRef.current) return false;
     const text = String(rawText || '').trim();
     const visionToUse = stripImage ? null : attachedVision;
-    if (!text && !visionToUse) return;
+    if (!text && !visionToUse) return false;
 
     lastUserActivityAtRef.current = Date.now();
     abortProactiveWhisper();
     stopCurrentTurn();
-    setVisionDegradePrompt(null);
 
+    const sendSeq = ++sendSeqRef.current;
+    sendPreparingRef.current = true;
+    setSendBusy(true);
+    setVisionDegradePrompt(null);
+    setUnconfiguredPrompt(null);
+
+    const releaseSendGuard = () => {
+      if (sendSeqRef.current === sendSeq) {
+        sendPreparingRef.current = false;
+        setSendBusy(false);
+      }
+    };
+
+    try {
     // Check gentle late-night care nudge (00:00-05:00 & >= 120m)
     if (!lateNightDismissedRef.current) {
       const nudge = checkLateNightRestNudge({
@@ -1211,7 +1507,7 @@ export function App() {
 
     const outgoingText = text || '帮我看看这张图。';
 
-    // 1. Independent Crisis Safety Guardrail FIRST (NEVER blocked by missing API key or vision model)
+    // 1. Independent Crisis Safety Guardrail FIRST (NEVER blocked by Offline Demo, missing API key, or vision model)
     const safety = evaluateUserInputSafety(outgoingText);
     if (safety.triggered) {
       const userMsg = {
@@ -1246,7 +1542,177 @@ export function App() {
       };
       setMessages((prev) => [...prev, crisisMsg]);
       setLiveSubtitle(safety.replyText);
-      return;
+      return true;
+    }
+
+    // 1.5 Offline Demo Mode responder when active (or explicitly triggered from unconfigured banner) & no remote route ready
+    const useOfflineDemo = (offlineDemoActive || forceOfflineDemo) && !textRouteReady;
+    if (useOfflineDemo) {
+      if (!offlineDemoRef.current) {
+        offlineDemoRef.current = createOfflineDemoEngine({ character: activeCharacter });
+      }
+      if (!offlineDemoActive) {
+        offlineDemoRef.current.start(activeCharacter);
+        setOfflineDemoActive(true);
+        setOfflineDemoBeat(OFFLINE_DEMO_BEATS.MEMORY_CAPTURE);
+        if (!voiceUserExplicitPrefRef.current && !voiceOutputEnabledRef.current) {
+          setVoiceOutputEnabledState(true);
+          voiceOutputEnabledRef.current = true;
+        }
+      }
+      if (visionToUse) {
+        toast.info('离线体验模式仅模拟文字与语音交互；配置视觉模型后可开启识图');
+      }
+
+      // Pre-allocate runId & AbortController synchronously BEFORE first await
+      const runId = createId('demo_turn');
+      activeRunIdRef.current = runId;
+      const abortCtrl = new AbortController();
+      activeAbortRef.current = abortCtrl;
+      setIsStreaming(true);
+      setStreamingText('');
+
+      const userMsg = {
+        id: createId('usr'),
+        role: 'user',
+        content: outgoingText,
+        ts: Date.now()
+      };
+      setAttachedVision(null);
+      setCheckinCard(null);
+      setMessages((prev) => [...prev, userMsg]);
+      await hermesRef.current.appendTurn(activeCharacter.id, userMsg);
+
+      if (activeRunIdRef.current !== runId || !offlineDemoRef.current?.getState?.().active) {
+        return false;
+      }
+
+      const offlineResult = generateOfflineReply({
+        text: outgoingText,
+        character: activeCharacter,
+        memoryDocs,
+        recentMessages: [...messages, userMsg],
+        beat: offlineDemoBeat || OFFLINE_DEMO_BEATS.MEMORY_CAPTURE
+      });
+
+      releaseSendGuard();
+
+      let acc = '';
+      let speechBuf = '';
+      let latestExpr = 'gentle';
+
+      const flushDemoSpeech = (forceAll = false) => {
+        if (!voiceOutputEnabledRef.current || !browserTtsRef.current) return;
+        if (forceAll) {
+          const tail = speechBuf.trim();
+          speechBuf = '';
+          if (tail) {
+            browserTtsRef.current.enqueueSentence(tail, {
+              voiceProfile: activeCharacter.voiceProfile,
+              emotion: latestExpr
+            });
+          }
+          return;
+        }
+        const m = speechBuf.match(/^([\s\S]*?[。！？!?…\n]+)([\s\S]*)$/);
+        if (m) {
+          const part = m[1].trim();
+          speechBuf = m[2] || '';
+          if (part) {
+            browserTtsRef.current.enqueueSentence(part, {
+              voiceProfile: activeCharacter.voiceProfile,
+              emotion: latestExpr
+            });
+          }
+        }
+      };
+
+      await offlineDemoRef.current.streamScript({
+        rawScript: offlineResult.scriptedText,
+        runId,
+        sessionId: activeCharacter.id,
+        signal: abortCtrl.signal,
+        chunkDelayMs: 12,
+        onAction: (evt) => {
+          if (activeRunIdRef.current !== runId) return;
+          const mood = evt?.payload?.mood;
+          const expr = evt?.payload?.expr;
+          const action = evt?.payload?.action;
+          let nextPose = currentPoseRef.current;
+          if (action) {
+            avatarMgrRef.current?.playMotion?.(action);
+            nextPose = mapActionToPose(action);
+            setCurrentPose(nextPose);
+          } else if (mood) {
+            avatarMgrRef.current?.setPose?.(mood);
+            nextPose = mood;
+            setCurrentPose(nextPose);
+          }
+          const resolvedExpr = expr || mapPoseToExpression(nextPose);
+          latestExpr = resolvedExpr;
+          avatarMgrRef.current?.setExpression?.(resolvedExpr);
+          setCurrentExpr(resolvedExpr);
+        },
+        onChunk: (evt) => {
+          if (activeRunIdRef.current !== runId) return;
+          const delta = evt?.payload?.delta || '';
+          acc += delta;
+          speechBuf += delta;
+          setStreamingText(acc);
+          setLiveSubtitle(acc);
+          flushDemoSpeech(false);
+        },
+        onAborted: () => {
+          if (activeRunIdRef.current === runId) {
+            activeRunIdRef.current = null;
+            activeAbortRef.current = null;
+            setIsStreaming(false);
+            setStreamingText('');
+          }
+        },
+        onDone: async (evt) => {
+          if (activeRunIdRef.current !== runId) return;
+          if (!offlineDemoRef.current?.getState?.().active) return;
+          activeRunIdRef.current = null;
+          activeAbortRef.current = null;
+          setIsStreaming(false);
+          setStreamingText('');
+          flushDemoSpeech(true);
+
+          const cleanReply = String(evt?.payload?.text || acc).trim();
+          if (cleanReply) {
+            const assistantMsg = {
+              id: createId('ast'),
+              role: 'assistant',
+              content: cleanReply,
+              ts: Date.now()
+            };
+            setMessages((prev) => [...prev, assistantMsg]);
+            setLiveSubtitle(cleanReply);
+            await hermesRef.current.appendTurn(activeCharacter.id, assistantMsg);
+          }
+
+          if (!offlineDemoRef.current?.getState?.().active) return;
+
+          // Run REAL heuristic candidate extraction so Beat 2 pops a genuine 1-Tap Hermes Memory Card
+          const candidates = extractHeuristicCandidates(outgoingText);
+          if (candidates.length > 0) {
+            for (const cand of candidates.slice(0, 2)) {
+              await hermesRef.current.addCandidate(activeCharacter.id, cand).catch(() => {});
+            }
+            const nextCands = await hermesRef.current.listPendingCandidates(activeCharacter.id);
+            setPendingCandidates(nextCands);
+          }
+
+          if (!offlineDemoRef.current?.getState?.().active) return;
+
+          if (offlineResult.nextBeat === OFFLINE_DEMO_BEATS.DREAMING && offlineDemoBeat <= OFFLINE_DEMO_BEATS.MEMORY_CAPTURE) {
+            offlineDemoRef.current?.advanceToDreaming?.();
+            setOfflineDemoBeat(OFFLINE_DEMO_BEATS.DREAMING);
+          }
+        }
+      });
+      return true;
     }
 
     // 2. Run plugin before-send hooks (isolated)
@@ -1299,15 +1765,18 @@ export function App() {
           code: route.code,
           canStripImage: Boolean(route.canStripImage)
         });
-        return;
+        return false;
       }
-      setSettingsFocusVision(false);
-      setSettingsOpen(true);
-      toast.info(route.message);
-      return;
+      // Calm inline prompt instead of slamming Settings modal open or stranding orphan bubbles
+      setUnconfiguredPrompt({
+        pendingText: text,
+        message: route.message
+      });
+      return false;
     }
 
     // 4. Route confirmed ready — append user turn & clear transient attachment
+    if (sendSeqRef.current !== sendSeq) return false;
     const userMsg = {
       id: createId('usr'),
       role: 'user',
@@ -1365,14 +1834,50 @@ export function App() {
       enableAnchor: true
     });
 
+    if (sendSeqRef.current !== sendSeq) return false;
     const runId = createId('run');
     activeRunIdRef.current = runId;
+    backendAudioActiveRunRef.current = null;
     const abortCtrl = new AbortController();
     activeAbortRef.current = abortCtrl;
+    releaseSendGuard();
 
     setIsStreaming(true);
     setStreamingText('');
     avatarMgrRef.current?.setWatching?.(true);
+
+    let lastExprForRun = currentExpr || 'neutral';
+    let streamSpeechBuf = '';
+    let streamedAnySpeech = false;
+
+    const flushOnlineSpeech = (forceAll = false) => {
+      if (!voiceOutputEnabledRef.current || !browserTtsRef.current) return;
+      if (backendAudioActiveRunRef.current === runId) return;
+      if (forceAll) {
+        const tail = streamSpeechBuf.trim();
+        streamSpeechBuf = '';
+        if (tail) {
+          streamedAnySpeech = true;
+          browserTtsRef.current.enqueueSentence(tail, {
+            voiceProfile: activeCharacter.voiceProfile,
+            emotion: lastExprForRun
+          });
+        }
+        return;
+      }
+      const match = streamSpeechBuf.match(/^([\s\S]*?[。！？!?…\n]+)([\s\S]*)$/);
+      if (match) {
+        const sentence = match[1].trim();
+        streamSpeechBuf = match[2] || '';
+        if (sentence) {
+          streamedAnySpeech = true;
+          browserTtsRef.current.enqueueSentence(sentence, {
+            voiceProfile: activeCharacter.voiceProfile,
+            emotion: lastExprForRun
+          });
+        }
+      }
+    };
 
     const handleActionEvent = (evt) => {
       if (evt?.runId && evt.runId !== runId) return;
@@ -1380,17 +1885,20 @@ export function App() {
       const mood = evt?.payload?.mood;
       const expr = evt?.payload?.expr;
       const action = evt?.payload?.action || evt?.actionId;
+      let nextPose = currentPoseRef.current;
       if (action) {
         avatarMgrRef.current?.playMotion?.(action);
-        setCurrentPose(mapActionToPose(action));
+        nextPose = mapActionToPose(action);
+        setCurrentPose(nextPose);
       } else if (mood) {
         avatarMgrRef.current?.setPose?.(mood);
-        setCurrentPose(mood);
+        nextPose = mood;
+        setCurrentPose(nextPose);
       }
-      if (expr) {
-        avatarMgrRef.current?.setExpression?.(expr);
-        setCurrentExpr(expr);
-      }
+      const resolvedExpr = expr || mapPoseToExpression(nextPose);
+      lastExprForRun = resolvedExpr;
+      avatarMgrRef.current?.setExpression?.(resolvedExpr);
+      setCurrentExpr(resolvedExpr);
     };
 
     const finalizeAssistantTurn = async (fullText) => {
@@ -1403,6 +1911,18 @@ export function App() {
 
       const cleanReply = String(fullText || '').trim();
       if (!cleanReply) return;
+
+      // Flush remaining Browser TTS sentence tail unless WS CosyVoice audio took over
+      if (voiceOutputEnabledRef.current && backendAudioActiveRunRef.current !== runId) {
+        if (streamedAnySpeech) {
+          flushOnlineSpeech(true);
+        } else {
+          browserTtsRef.current?.speak?.(cleanReply, {
+            voiceProfile: activeCharacter.voiceProfile,
+            emotion: lastExprForRun
+          });
+        }
+      }
 
       const assistantMsg = {
         id: createId('ast'),
@@ -1459,6 +1979,9 @@ export function App() {
             if (activeRunIdRef.current !== runId) return;
             const p = evt?.payload;
             if (p && (p.audioBase64 || p.pcm16Base64 || p.audioUrl)) {
+              // Automatically yield Browser TTS to WS backend CosyVoice audio
+              backendAudioActiveRunRef.current = runId;
+              browserTtsRef.current?.stop?.();
               lipSyncRef.current?.enqueueAudio?.(p);
             }
           },
@@ -1497,8 +2020,10 @@ export function App() {
             if (activeRunIdRef.current !== runId) return;
             const delta = evt?.payload?.delta || '';
             acc += delta;
+            streamSpeechBuf += delta;
             setStreamingText(acc);
             setLiveSubtitle(acc);
+            flushOnlineSpeech(false);
           },
           onDone: (evt) => {
             finalizeAssistantTurn(evt?.payload?.text || evt?.payload?.replyText || acc);
@@ -1522,6 +2047,10 @@ export function App() {
         }
       }
     }
+    return true;
+    } finally {
+      releaseSendGuard();
+    }
   }, [
     activeCharacter,
     attachedVision,
@@ -1529,8 +2058,12 @@ export function App() {
     stopCurrentTurn,
     providerConfig,
     wsReady,
+    textRouteReady,
+    offlineDemoActive,
+    offlineDemoBeat,
     messages,
     currentPose,
+    currentExpr,
     nightTheme,
     memoryDocs,
     episodicSummary
@@ -1547,8 +2080,12 @@ export function App() {
     ]);
     setMemoryDocs(nextDocs);
     setPendingCandidates(nextCands);
+    if (offlineDemoActive && offlineDemoBeat === OFFLINE_DEMO_BEATS.MEMORY_CAPTURE) {
+      offlineDemoRef.current?.advanceToDreaming?.();
+      setOfflineDemoBeat(OFFLINE_DEMO_BEATS.DREAMING);
+    }
     toast.success('已写入 Hermes 常驻记忆');
-  }, [activeCharacter]);
+  }, [activeCharacter, offlineDemoActive, offlineDemoBeat]);
 
   const handleIgnoreCandidate = useCallback(async (candId) => {
     if (!activeCharacter || !hermesRef.current) return;
@@ -1603,6 +2140,10 @@ export function App() {
               }
             ]);
           }
+          if (offlineDemoActive) {
+            offlineDemoRef.current?.markDreamCompleted?.();
+            setOfflineDemoBeat(OFFLINE_DEMO_BEATS.FREE_CHAT);
+          }
         }
       }
 
@@ -1628,7 +2169,7 @@ export function App() {
     } finally {
       setDreamRunning(false);
     }
-  }, [activeCharacter, dreamRunning, providerConfig, wsEnabled, wsUrl]);
+  }, [activeCharacter, dreamRunning, providerConfig, wsEnabled, wsUrl, offlineDemoActive]);
 
   useEffect(() => {
     runDreamRef.current = handleRunDream;
@@ -1762,7 +2303,7 @@ export function App() {
           const cleaned = text?.trim();
           if (!cleaned) return { ok: false };
           await sendMessageRef.current?.(cleaned);
-          if (!lipSyncRef.current?.isSpeaking?.()) {
+          if (!lipSyncRef.current?.isSpeaking?.() && !browserTtsRef.current?.isSpeaking?.()) {
             handsFreeRef.current?.notifyPlaybackEnd?.();
           }
           return { ok: true };
@@ -2110,6 +2651,14 @@ export function App() {
           lastComposerInputAtRef.current = nowTs;
           lastUserActivityAtRef.current = nowTs;
           abortProactiveWhisper();
+          const hasText = String(e.target.value || '').trim().length > 0;
+          avatarMgrRef.current?.setListening?.(hasText && !isStreaming);
+          clearTimeout(typingListenTimerRef.current);
+          if (hasText && !isStreaming) {
+            typingListenTimerRef.current = setTimeout(() => {
+              avatarMgrRef.current?.setListening?.(false);
+            }, 2200);
+          }
         }
       }}
       onKeyDownCapture={(e) => {
@@ -2121,7 +2670,11 @@ export function App() {
         }
       }}
     >
-      <Toaster position="top-center" theme={nightTheme ? 'dark' : 'light'} />
+      <Toaster
+        position="top-center"
+        theme={nightTheme ? 'dark' : 'light'}
+        toastOptions={{ style: { borderRadius: '16px' } }}
+      />
 
       {/* Minimal Top Bar */}
       <header className="shrink-0 h-14 px-4 sm:px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-3 z-20">
@@ -2142,9 +2695,23 @@ export function App() {
               <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-[var(--text-ink)]">
                 {activeCharacter?.name || '小涛'}
               </h1>
-              <span className="hidden sm:inline-block rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                {wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '待填 Key'}
-              </span>
+              {offlineDemoActive && !textRouteReady ? (
+                <button
+                  type="button"
+                  data-offline-demo-badge="true"
+                  onClick={() => {
+                    setSettingsFocusVision(false);
+                    setSettingsOpen(true);
+                  }}
+                  className="tx-surface inline-flex items-center gap-1 rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-main)] hover:opacity-85 cursor-pointer shrink-0"
+                >
+                  离线体验中 · 接入模型
+                </button>
+              ) : (
+                <span className="hidden sm:inline-block rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  {wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '待填 Key'}
+                </span>
+              )}
             </div>
             <p className="truncate text-[12px] text-[var(--text-muted)]">
               {activeCharacter?.subtitle || '具身伴侣引擎 · 本地私密陪伴'}
@@ -2156,8 +2723,10 @@ export function App() {
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            aria-label="角色工坊"
+            title="角色工坊"
             onClick={() => setCharDrawerOpen(true)}
-            className="tx-surface inline-flex items-center gap-1.5 h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface inline-flex items-center gap-1.5 h-10 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <Users className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.7} />
             <span className="hidden sm:inline">角色工坊</span>
@@ -2165,11 +2734,13 @@ export function App() {
 
           <button
             type="button"
+            aria-label="记忆与梦境"
+            title="记忆与梦境"
             onClick={() => {
               setMemoryDrawerTab('hermes');
               setMemoryDrawerOpen(true);
             }}
-            className="tx-surface inline-flex items-center gap-1.5 h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface inline-flex items-center gap-1.5 h-10 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <BookOpen className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
             <span className="hidden sm:inline">记忆与梦境</span>
@@ -2182,10 +2753,11 @@ export function App() {
               setSettingsOpen(true);
             }}
             aria-label="连接与模型设置"
-            className="tx-surface relative inline-flex h-9 w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            title="连接与模型设置"
+            className="tx-surface relative inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <Settings2 className="h-4 w-4" strokeWidth={1.7} />
-            {!textRouteReady && (
+            {!textRouteReady && !offlineDemoActive && (
               <span
                 aria-hidden="true"
                 className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent-main)]"
@@ -2209,6 +2781,7 @@ export function App() {
           isPetMode={false}
           nightTheme={nightTheme}
           rainEnabled={rainEnabled}
+          voiceOutputEnabled={voiceOutputEnabled}
           callState={callState}
           liveSubtitle={liveSubtitle}
           dreamRunning={dreamRunning}
@@ -2223,6 +2796,7 @@ export function App() {
             }
             ambientRef.current?.setEnabled?.(next);
           }}
+          onToggleVoiceOutput={handleToggleVoiceOutput}
           onToggleHandsFreeCall={handleToggleHandsFreeCall}
           onStopPlayback={stopCurrentTurn}
           onOpenCharacterStudio={() => setCharDrawerOpen(true)}
@@ -2309,6 +2883,7 @@ export function App() {
             messages={messages}
             streamingText={streamingText}
             isStreaming={isStreaming}
+            sendBusy={sendBusy}
             pendingCandidates={pendingCandidates}
             lateNightNudge={lateNightNudge}
             outboundSummary={outboundSummary}
@@ -2318,6 +2893,31 @@ export function App() {
             pluginCount={plugins.length}
             enabledPluginCount={enabledPluginCount}
             checkinCard={checkinCard}
+            showFirstRunWelcome={!textRouteReady && !offlineDemoActive}
+            offlineDemoActive={offlineDemoActive}
+            offlineDemoBeat={offlineDemoBeat}
+            offlineDemoChips={offlineDemoChips}
+            dreamRunning={dreamRunning}
+            unconfiguredPrompt={unconfiguredPrompt}
+            onStartOfflineDemo={handleStartOfflineDemo}
+            onQuickUploadPhoto={handleQuickStagePhoto}
+            onOpenSettings={() => {
+              setSettingsFocusVision(false);
+              setSettingsOpen(true);
+            }}
+            onSelectDemoChip={(chipText) => {
+              handleSendMessage(chipText, { forceOfflineDemo: true, fromDemoChip: true });
+            }}
+            onTriggerDream={() => handleRunDream({ source: 'offline_demo' })}
+            onDismissUnconfiguredPrompt={() => setUnconfiguredPrompt(null)}
+            onSendInOfflineDemo={(pendingText) => {
+              setUnconfiguredPrompt(null);
+              if (pendingText) {
+                handleSendMessage(pendingText, { forceOfflineDemo: true });
+              } else {
+                handleStartOfflineDemo();
+              }
+            }}
             onSelectCheckinReply={handleSelectCheckinReply}
             onDismissCheckinCard={() => setCheckinCard(null)}
             composerDockSlot={
@@ -2364,6 +2964,23 @@ export function App() {
         onImportCardJson={handleImportCardJson}
         onUploadCharacterPhoto={handleUploadCharacterPhoto}
         onUploadCharacterVrm={handleUploadCharacterVrm}
+        onPreviewFaceRig={(rig, opts) => {
+          avatarMgrRef.current?.setFaceRig?.(rig);
+          if (opts?.simulateMotion) {
+            avatarMgrRef.current?.triggerTapReaction?.();
+            browserTtsRef.current?.speak?.('五官锚点校准预览中，眨眼和说话口型都对齐啦。', {
+              voiceProfile: activeCharacter?.voiceProfile,
+              emotion: 'gentle'
+            });
+          }
+        }}
+        availableVoices={availableVoices}
+        onPreviewVoice={(vp, name) => {
+          browserTtsRef.current?.speak?.(`你好呀，我是${name || '小涛'}，现在听起来自然吗？`, {
+            voiceProfile: vp,
+            emotion: 'gentle'
+          });
+        }}
       />
 
       <MemoryDreamDrawer
@@ -2431,9 +3048,26 @@ export function App() {
         wsUrl={wsUrl}
         wsEnabled={wsEnabled}
         wsStatus={wsStatus}
+        voiceOutputEnabled={voiceOutputEnabled}
+        voiceSupported={Boolean(browserTtsRef.current?.isSupported?.())}
+        chineseVoiceCount={availableVoices.length}
+        onToggleVoiceOutput={handleToggleVoiceOutput}
         onSaveProviderConfig={(patch) => {
           const next = setProviderConfig(patch);
           setProviderConfigState(next);
+          const nextRouteReady = Boolean(
+            wsReady || next.apiKey || isLocalEndpoint(next.baseUrl || DEFAULT_BASE_URL)
+          );
+          if (nextRouteReady) {
+            setUnconfiguredPrompt(null);
+            if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+              offlineDemoRef.current?.stop?.();
+              stopCurrentTurn();
+              setOfflineDemoActive(false);
+              setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
+              toast.success('已切换至真实大模型对话');
+            }
+          }
           if (getVisionReadiness(next, { wsReady }).ready) {
             setVisionDegradePrompt(null);
           }
@@ -2458,6 +3092,14 @@ export function App() {
           setWsStatus(enabled ? '已启用' : '浏览器直连');
           if (enabled && url) {
             setVisionDegradePrompt(null);
+            setUnconfiguredPrompt(null);
+            if (offlineDemoActive || offlineDemoRef.current?.getState?.().active) {
+              offlineDemoRef.current?.stop?.();
+              stopCurrentTurn();
+              setOfflineDemoActive(false);
+              setOfflineDemoBeat(OFFLINE_DEMO_BEATS.IDLE);
+              toast.success('已切换至本地语音后端对话');
+            }
           }
         }}
         onTestWsConnection={async (url) => {

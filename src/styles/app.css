@@ -1,4 +1,5 @@
-@import "tailwindcss";
+@import "tailwindcss" source("../");
+@source "../../index.html";
 
 @theme {
   --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
@@ -29,11 +30,13 @@
   /* 5% Celadon Mineral Accent */
   --accent-main: #1B6359;
   --accent-hover: #145047;
+  --accent-ink: #FFFFFF;
   --accent-soft: rgba(27, 99, 89, 0.09);
   --accent-ring: rgba(27, 99, 89, 0.28);
 
   /* Semantic */
   --danger-main: #C2413B;
+  --danger-ink: #FFFFFF;
   --danger-soft: rgba(194, 65, 59, 0.09);
   --safety-bg: #F1F7F6;
   --safety-border: rgba(27, 99, 89, 0.34);
@@ -63,10 +66,12 @@
 
   --accent-main: #57B4A5;
   --accent-hover: #69C4B5;
+  --accent-ink: #0F1413;
   --accent-soft: rgba(87, 180, 165, 0.14);
   --accent-ring: rgba(87, 180, 165, 0.32);
 
   --danger-main: #F08A84;
+  --danger-ink: #1C0D0D;
   --danger-soft: rgba(240, 138, 132, 0.14);
   --safety-bg: rgba(87, 180, 165, 0.11);
   --safety-border: rgba(87, 180, 165, 0.34);
@@ -93,6 +98,17 @@
     -moz-osx-font-smoothing: grayscale;
     overflow: hidden;
     text-rendering: optimizeLegibility;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 
   button,
@@ -154,15 +170,31 @@
   justify-content: center;
 }
 
+.stage-canvas-host .livephoto-stage,
+.stage-canvas-host .livephoto-canvas,
 .stage-canvas-host .live-photo-root,
 .stage-canvas-host .live-photo-canvas,
+.stage-canvas-host .vrm-canvas-wrap,
+.stage-canvas-host .vrm-canvas,
 .stage-canvas-host canvas {
   width: 100%;
   height: 100%;
   display: block;
 }
 
+.stage-canvas-host .chibi25d-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+
+.stage-canvas-host .chibi25d-portrait,
 .stage-canvas-host .stage-portrait-btn {
+  position: relative;
   width: 100%;
   height: 100%;
   border: none;
@@ -172,18 +204,69 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  position: relative;
 }
 
-.stage-canvas-host .stage-portrait-figure {
-  width: min(78%, 320px);
+.stage-canvas-host .chibi25d-aura {
+  position: absolute;
+  z-index: 1;
+  width: min(78%, 312px);
+  max-height: 86%;
   aspect-ratio: 1 / 1;
-  border-radius: 28px;
+  border-radius: 999px;
+  background: radial-gradient(circle, var(--accent-soft) 0%, transparent 72%);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+.stage-canvas-host .chibi25d-figure,
+.stage-canvas-host .stage-portrait-figure {
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: min(72%, 280px);
+  max-height: 82%;
+  min-width: 132px;
+  min-height: 132px;
+  aspect-ratio: 1 / 1;
+  border-radius: 24px;
   overflow: hidden;
-  box-shadow: 0 22px 48px -18px rgba(24, 26, 30, 0.24);
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
+  box-shadow: var(--shadow-stage);
   will-change: transform;
+}
+
+.stage-canvas-host .chibi25d-voice-ring {
+  position: absolute;
+  z-index: 3;
+  width: min(74%, 288px);
+  max-height: 84%;
+  aspect-ratio: 1 / 1;
+  border-radius: 24px;
+  border: 2px solid var(--accent-main);
+  opacity: 0;
+  pointer-events: none;
+  transition-property: opacity, transform;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage-canvas-host .chibi25d-voice-ring.active {
+  opacity: 0.55;
+  transform: scale(calc(0.98 + var(--voice-scale, 0.2) * 0.04));
+}
+
+@keyframes chibi-pose-pop {
+  from {
+    opacity: 0.84;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.stage-canvas-host .chibi25d-portrait.pose-pop .chibi25d-figure {
+  animation: chibi-pose-pop 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .stage-canvas-host .stage-portrait-picture,

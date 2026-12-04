@@ -10,7 +10,9 @@ import {
   KeyRound,
   Radio,
   ScanEye,
-  Trash2
+  Trash2,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -46,6 +48,10 @@ export function SettingsModal({
   wsUrl,
   wsEnabled,
   wsStatus,
+  voiceOutputEnabled = false,
+  voiceSupported = true,
+  chineseVoiceCount = 0,
+  onToggleVoiceOutput,
   onSaveProviderConfig,
   onClearApiKey,
   onClearVisionApiKey,
@@ -686,7 +692,7 @@ export function SettingsModal({
                             <button
                               type="button"
                               onClick={() => handleCopyCommand(item.command)}
-                              className="tx-surface inline-flex items-center gap-1 rounded-[6px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-ink)] hover:opacity-85 cursor-pointer"
+                              className="tx-surface inline-flex items-center gap-1 rounded-[10px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-ink)] hover:opacity-85 cursor-pointer"
                             >
                               <Copy className="h-3 w-3" strokeWidth={1.7} />
                               复制命令
@@ -748,6 +754,48 @@ export function SettingsModal({
               </button>
             )}
           </div>
+        </div>
+
+        {/* Card 4: Browser-Direct Voice Output & Synthetic Mandarin Lip-Sync */}
+        <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--text-ink)]">
+              {voiceOutputEnabled ? (
+                <Volume2 className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
+              ) : (
+                <VolumeX className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.7} />
+              )}
+              语音朗读与合成口型（浏览器直连）
+            </div>
+            <span
+              className={`rounded-[6px] px-2 py-0.5 text-[11px] font-medium ${
+                voiceOutputEnabled
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
+                  : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+              }`}
+            >
+              {voiceOutputEnabled ? '已开启' : '已静音'}
+            </span>
+          </div>
+
+          <label className="flex items-start gap-2.5 text-[12.5px] leading-relaxed text-[var(--text-ink)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(voiceOutputEnabled)}
+              onChange={(e) => onToggleVoiceOutput?.(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-[var(--accent-main)] cursor-pointer"
+            />
+            <span>回复完成或流式分句时，使用浏览器轻量 TTS 朗读并驱动 5 元音口型动画</span>
+          </label>
+
+          <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
+            {voiceSupported
+              ? chineseVoiceCount > 0
+                ? `已检测到 ${chineseVoiceCount} 个系统中文声线，将自动优选自然度最高的普通话语音；当连接本地 WS 后端并推流 CosyVoice 音频时会自动让位。`
+                : '当前浏览器未检测到本地中文系统声线，开启后仍会通过纯合成中文节奏包络驱动舞台口型，绝不卡死。'
+              : '当前环境不支持 Web Speech API，开启后将使用纯合成中文节奏包络驱动舞台口型。'}
+            {' '}每个角色的语速、音调与偏好声线可在「角色工坊」中单独调节。
+          </p>
         </div>
       </div>
     </ResponsiveDrawer>

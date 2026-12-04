@@ -1072,6 +1072,53 @@ export function createVrmDriver({
     applyBackgroundTransparency();
   }
 
+  function captureSnapshot({ width = 720, height = 720, mimeType = 'image/png', quality = 0.92 } = {}) {
+    if (!mounted || disposed || !renderer || !scene || !camera || typeof document === 'undefined') {
+      return { ok: false, reason: 'not_mounted', dataUrl: '' };
+    }
+    const outW = Math.max(64, Math.min(2048, Math.round(Number(width) || 720)));
+    const outH = Math.max(64, Math.min(2048, Math.round(Number(height) || 720)));
+    try {
+      // Synchronous render right before readback (safe with preserveDrawingBuffer: false)
+      renderer.render(scene, camera);
+      const srcCanvas = renderer.domElement;
+      const srcW = Math.max(1, srcCanvas?.width || 1);
+      const srcH = Math.max(1, srcCanvas?.height || 1);
+      const off = document.createElement('canvas');
+      off.width = outW;
+      off.height = outH;
+      const octx = off.getContext('2d');
+      if (!octx) return { ok: false, reason: 'canvas_2d_unavailable', dataUrl: '' };
+      if (!transparentBackground) {
+        octx.fillStyle = nightAmbience ? '#17191E' : '#ECE9E2';
+        octx.fillRect(0, 0, outW, outH);
+      }
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = 'high';
+      const canvasAspect = outW / outH;
+      const srcAspect = srcW / srcH;
+      let sx = 0;
+      let sy = 0;
+      let sw = srcW;
+      let sh = srcH;
+      if (srcAspect > canvasAspect) {
+        sw = srcH * canvasAspect;
+        sx = (srcW - sw) * 0.5;
+      } else {
+        sh = srcW / canvasAspect;
+        sy = Math.max(0, (srcH - sh) * 0.42);
+      }
+      octx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+      const dataUrl = off.toDataURL(mimeType, quality);
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+        return { ok: true, dataUrl, width: outW, height: outH, mimeType, renderer: 'vrm' };
+      }
+    } catch {
+      return { ok: false, reason: 'capture_failed', dataUrl: '' };
+    }
+    return { ok: false, reason: 'capture_failed', dataUrl: '' };
+  }
+
   function dispose() {
     disposed = true;
     mounted = false;
@@ -1143,6 +1190,7 @@ export function createVrmDriver({
     setWatching,
     setNightAmbience,
     setTransparentBackground,
+    captureSnapshot,
     resetCamera,
     resize,
     dispose

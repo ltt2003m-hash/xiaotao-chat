@@ -69,7 +69,7 @@ export function PluginDockDrawer({
           role="tablist"
           aria-label="插件扩展工作区"
           data-slot-host="drawer_tab"
-          className="flex items-center gap-1 overflow-x-auto rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1"
+          className="flex items-center gap-1 overflow-x-auto rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1"
         >
           <button
             type="button"
@@ -77,7 +77,7 @@ export function PluginDockDrawer({
             aria-selected={activeTab === 'overview'}
             onClick={() => setActiveTab('overview')}
             className={cn(
-              'tx-surface shrink-0 h-8 px-3 rounded-[9px] text-[12.5px] font-medium cursor-pointer',
+              'tx-surface shrink-0 h-8 px-3 rounded-[10px] text-[12.5px] font-medium cursor-pointer',
               activeTab === 'overview'
                 ? 'bg-[var(--bg-surface)] text-[var(--text-ink)] shadow-[var(--shadow-card)]'
                 : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
@@ -96,7 +96,7 @@ export function PluginDockDrawer({
                 aria-selected={selected}
                 onClick={() => setActiveTab(plugin.id)}
                 className={cn(
-                  'tx-surface shrink-0 h-8 px-3 rounded-[9px] text-[12.5px] font-medium cursor-pointer',
+                  'tx-surface shrink-0 h-8 px-3 rounded-[10px] text-[12.5px] font-medium cursor-pointer',
                   selected
                     ? 'bg-[var(--bg-surface)] text-[var(--accent-main)] shadow-[var(--shadow-card)]'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
@@ -194,7 +194,7 @@ export function PluginDockDrawer({
                           className={cn(
                             'tx-surface shrink-0 h-8 px-3 rounded-[10px] text-[12.5px] font-medium cursor-pointer',
                             plugin.enabled
-                              ? 'bg-[var(--accent-main)] text-white hover:bg-[var(--accent-hover)]'
+                              ? 'bg-[var(--accent-main)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
                               : 'border border-[var(--border-hairline)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
                           )}
                         >
@@ -217,7 +217,7 @@ export function PluginDockDrawer({
                           <button
                             type="button"
                             onClick={() => setActiveTab(plugin.id)}
-                            className="tx-surface shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                            className="tx-surface shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                           >
                             <SlidersHorizontal className="h-3 w-3 text-[var(--accent-main)]" />
                             打开面板

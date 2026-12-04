@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useState } from 'react';
+import React, { Component, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
@@ -109,9 +109,9 @@ function WatchTogetherStageToolbar({ ctx }) {
       aria-label={active ? '停止陪我看屏幕共享' : '开启陪我看屏幕共感'}
       aria-pressed={active}
       className={cn(
-        'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer',
+        "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
         active
-          ? 'bg-[var(--danger-main)] text-white hover:opacity-90'
+          ? 'bg-[var(--danger-main)] text-[var(--danger-ink)] hover:opacity-90'
           : 'bg-white/14 text-white hover:bg-white/24'
       )}
     >
@@ -177,7 +177,7 @@ function WatchTogetherStageOverlay({ ctx }) {
         </div>
       </div>
 
-      <div className="flex items-center gap-1 shrink-0">
+      <div className="flex items-center gap-2 sm:gap-1 shrink-0">
         {wt.proactiveEnabled && (
           <button
             type="button"
@@ -186,7 +186,7 @@ function WatchTogetherStageOverlay({ ctx }) {
             aria-pressed={Boolean(wt.proactiveMuted)}
             title={wt.proactiveMuted ? '恢复主动轻声搭话' : '一键静音主动搭话（保留共享）'}
             className={cn(
-              'tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] border cursor-pointer',
+              "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] border cursor-pointer",
               wt.proactiveMuted
                 ? 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]'
                 : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--accent-main)] hover:bg-[var(--bg-subtle)]'
@@ -204,7 +204,7 @@ function WatchTogetherStageOverlay({ ctx }) {
           onClick={() => (wt.paused ? ctx.onResumeWatchTogether?.() : ctx.onPauseWatchTogether?.())}
           aria-label={wt.paused ? '恢复画面采样' : '暂停画面采样'}
           title={wt.paused ? '恢复采样' : '暂停并清空缓存帧'}
-          className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
         >
           {wt.paused ? (
             <Eye className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -215,7 +215,7 @@ function WatchTogetherStageOverlay({ ctx }) {
         <button
           type="button"
           onClick={() => ctx.onStopWatchTogether?.()}
-          className="tx-surface inline-flex h-7 items-center gap-1 px-2.5 rounded-[10px] bg-[var(--danger-main)] text-white text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
+          className="tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:inset-x-0 sm:after:inset-0 inline-flex h-8 sm:h-7 items-center gap-1 px-2.5 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
         >
           <Square className="h-2.5 w-2.5 fill-current" />
           停止共享
@@ -277,7 +277,7 @@ function WatchTogetherDrawerTab({ ctx }) {
               <button
                 type="button"
                 onClick={() => ctx.onStopWatchTogether?.()}
-                className="tx-surface inline-flex h-9 items-center gap-1.5 px-3.5 rounded-[10px] bg-[var(--danger-main)] text-white text-[12.5px] font-medium hover:opacity-90 cursor-pointer"
+                className="tx-surface inline-flex h-9 items-center gap-1.5 px-3.5 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[12.5px] font-medium hover:opacity-90 cursor-pointer"
               >
                 <MonitorOff className="h-3.5 w-3.5" />
                 一键停止共享
@@ -504,13 +504,43 @@ function FocusPomodoroComposerDock({ ctx }) {
   const pomo = ctx.pomodoroState;
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [taskDraft, setTaskDraft] = useState(pomo?.taskLabel || '');
+  const dockWrapRef = useRef(null);
+  const triggerRef = useRef(null);
 
   const isRunning = pomo?.phase === 'running' || pomo?.phase === 'paused';
   const isReview = pomo?.phase === 'awaiting_review';
 
+  useEffect(() => {
+    if (!popoverOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setPopoverOpen(false);
+        triggerRef.current?.focus?.();
+      }
+    };
+    const onPointerDown = (e) => {
+      if (dockWrapRef.current && !dockWrapRef.current.contains(e.target)) {
+        setPopoverOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [popoverOpen]);
+
   return (
-    <div className="relative" data-plugin-slot="composer_dock" data-plugin-id={FOCUS_POMODORO_PLUGIN_ID}>
+    <div
+      ref={dockWrapRef}
+      className="relative"
+      data-plugin-slot="composer_dock"
+      data-plugin-id={FOCUS_POMODORO_PLUGIN_ID}
+    >
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => {
           if (isRunning || isReview) {
@@ -521,12 +551,14 @@ function FocusPomodoroComposerDock({ ctx }) {
         }}
         title={isRunning ? '查看专注番茄钟进度' : '开启 25/50 分钟专注番茄钟'}
         aria-label={isRunning ? `专注番茄钟剩余 ${pomo.formattedRemaining}` : '开启专注番茄钟'}
+        aria-expanded={!isRunning && !isReview ? popoverOpen : undefined}
+        aria-haspopup={!isRunning && !isReview ? 'dialog' : undefined}
         className={cn(
           'tx-surface inline-flex h-9 items-center justify-center rounded-[10px] cursor-pointer',
           isRunning
             ? 'w-9 sm:w-auto sm:gap-1.5 sm:px-2.5 bg-[var(--accent-soft)] text-[var(--accent-main)] font-medium'
             : isReview
-              ? 'w-9 sm:w-auto sm:gap-1.5 sm:px-2.5 bg-[var(--accent-main)] text-white font-medium'
+              ? 'w-9 sm:w-auto sm:gap-1.5 sm:px-2.5 bg-[var(--accent-main)] text-[var(--accent-ink)] font-medium'
               : popoverOpen
                 ? 'w-9 bg-[var(--accent-soft)] text-[var(--accent-main)]'
                 : 'w-9 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)]'
@@ -542,6 +574,8 @@ function FocusPomodoroComposerDock({ ctx }) {
       <AnimatePresence>
         {popoverOpen && !isRunning && !isReview && (
           <motion.div
+            role="dialog"
+            aria-label="专注番茄钟快捷菜单"
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 6 }}
@@ -575,7 +609,7 @@ function FocusPomodoroComposerDock({ ctx }) {
                     ctx.onStartPomodoro?.({ minutes: min, taskLabel: taskDraft });
                     setPopoverOpen(false);
                   }}
-                  className="tx-surface h-8 rounded-[10px] bg-[var(--accent-main)] text-white text-[12px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer tabular-nums"
+                  className="tx-surface h-8 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer tabular-nums"
                 >
                   开始 {min} 分钟
                 </button>
@@ -628,7 +662,7 @@ function FocusPomodoroStageOverlay({ ctx }) {
             className={cn(
               'tx-surface flex-1 h-8 rounded-[10px] text-[12px] font-medium cursor-pointer',
               outcome === 'completed'
-                ? 'bg-[var(--accent-main)] text-white'
+                ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
                 : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)]'
             )}
           >
@@ -640,7 +674,7 @@ function FocusPomodoroStageOverlay({ ctx }) {
             className={cn(
               'tx-surface flex-1 h-8 rounded-[10px] text-[12px] font-medium cursor-pointer',
               outcome === 'partial'
-                ? 'bg-[var(--accent-main)] text-white'
+                ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
                 : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)]'
             )}
           >
@@ -672,7 +706,7 @@ function FocusPomodoroStageOverlay({ ctx }) {
     );
   }
 
-  const pct = Math.round((pomo.progress || 0) * 100);
+  const progressScale = Math.max(0, Math.min(1, pomo.progress || 0));
   const paused = pomo.phase === 'paused';
 
   return (
@@ -683,7 +717,7 @@ function FocusPomodoroStageOverlay({ ctx }) {
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -6 }}
       transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-      className="pointer-events-auto overflow-hidden rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-float)]"
+      className="pointer-events-auto overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-float)]"
     >
       <div className="flex items-center justify-between gap-2.5 px-3 py-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -696,12 +730,12 @@ function FocusPomodoroStageOverlay({ ctx }) {
           </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-1 shrink-0">
           <button
             type="button"
             onClick={() => (paused ? ctx.onResumePomodoro?.() : ctx.onPausePomodoro?.())}
             aria-label={paused ? '继续番茄钟' : '暂停番茄钟'}
-            className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
           </button>
@@ -710,7 +744,7 @@ function FocusPomodoroStageOverlay({ ctx }) {
             onClick={() => ctx.onFinishPomodoroEarly?.()}
             aria-label="提前完成并验收"
             title="提前结束并进入验收"
-            className="tx-surface inline-flex h-7 px-2 items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-main)] text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
+            className="tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:inset-x-0 sm:after:inset-0 inline-flex h-8 sm:h-7 min-w-[44px] sm:min-w-0 justify-center px-2 items-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent-main)] text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
           >
             验收
           </button>
@@ -718,18 +752,18 @@ function FocusPomodoroStageOverlay({ ctx }) {
             type="button"
             onClick={() => ctx.onCancelPomodoro?.()}
             aria-label="取消本次专注"
-            className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+            className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Subtle celadon hairline progress bar */}
-      <div className="h-[2.5px] w-full bg-[var(--bg-subtle)]">
+      {/* Subtle celadon hairline progress bar (GPU scaleX) */}
+      <div className="h-[2.5px] w-full overflow-hidden bg-[var(--bg-subtle)]">
         <div
-          className="h-full bg-[var(--accent-main)] tx-transform"
-          style={{ width: `${pct}%` }}
+          className="h-full w-full origin-left bg-[var(--accent-main)] tx-transform"
+          style={{ transform: `scaleX(${progressScale})` }}
         />
       </div>
     </motion.div>
@@ -779,7 +813,7 @@ function FocusPomodoroDrawerTab({ ctx }) {
                 'tx-surface h-9 px-4 rounded-[10px] text-[12.5px] font-medium tabular-nums cursor-pointer',
                 pomo.phase === 'running' && pomo.presetMinutes === min
                   ? 'bg-[var(--text-ink)] text-[var(--bg-surface)]'
-                  : 'bg-[var(--accent-main)] text-white hover:bg-[var(--accent-hover)]'
+                  : 'bg-[var(--accent-main)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
               )}
             >
               开启 {min} 分钟专注
@@ -823,7 +857,7 @@ function FocusPomodoroDrawerTab({ ctx }) {
         </div>
 
         {sessions.length === 0 ? (
-          <div className="rounded-[12px] border border-dashed border-[var(--border-strong)] p-4 text-center text-[12px] text-[var(--text-muted)]">
+          <div className="rounded-[16px] border border-dashed border-[var(--border-strong)] p-4 text-center text-[12px] text-[var(--text-muted)]">
             开启一轮 25 或 50 分钟专注，完成后验收即可留下今日成就。
           </div>
         ) : (
@@ -834,7 +868,7 @@ function FocusPomodoroDrawerTab({ ctx }) {
               .map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 py-2.5 flex items-start justify-between gap-2"
+                  className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 py-2.5 flex items-start justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <div className="text-[12.5px] font-medium text-[var(--text-ink)] truncate">
@@ -892,9 +926,9 @@ function LateNightSleepStageToolbar({ ctx }) {
       aria-label={active ? '退出深夜伴眠' : '开启深夜伴眠'}
       aria-pressed={active}
       className={cn(
-        'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
+        "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
         active
-          ? 'bg-[var(--accent-main)] text-white'
+          ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
           : 'bg-white/14 text-white hover:bg-white/24'
       )}
     >
@@ -916,7 +950,7 @@ function LateNightSleepStageOverlay({ ctx }) {
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: -6 }}
         transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-        className="pointer-events-auto flex items-center justify-between gap-2 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md px-3.5 py-2.5 shadow-[var(--shadow-float)]"
+        className="pointer-events-auto flex items-center justify-between gap-2 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md px-3.5 py-2.5 shadow-[var(--shadow-float)]"
       >
         <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-ink)]">
           <Sparkles className="h-4 w-4 text-[var(--accent-main)] shrink-0" strokeWidth={1.8} />
@@ -926,7 +960,7 @@ function LateNightSleepStageOverlay({ ctx }) {
           type="button"
           onClick={() => ctx.onStopSleep?.()}
           aria-label="收起伴眠提示"
-          className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -942,7 +976,7 @@ function LateNightSleepStageOverlay({ ctx }) {
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -6 }}
       transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-      className="pointer-events-auto overflow-hidden rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-float)]"
+      className="pointer-events-auto overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-float)]"
     >
       <div className="flex items-center justify-between gap-2.5 px-3 py-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -962,11 +996,11 @@ function LateNightSleepStageOverlay({ ctx }) {
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-1 shrink-0">
           <button
             type="button"
             onClick={() => ctx.onSleepNow?.()}
-            className="tx-surface inline-flex h-7 px-2.5 items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-main)] text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
+            className="tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:inset-x-0 sm:after:inset-0 inline-flex h-8 sm:h-7 px-2.5 items-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent-main)] text-[11.5px] font-medium hover:opacity-90 cursor-pointer"
           >
             入睡整理
           </button>
@@ -974,17 +1008,17 @@ function LateNightSleepStageOverlay({ ctx }) {
             type="button"
             onClick={() => ctx.onStopSleep?.()}
             aria-label="结束深夜伴眠"
-            className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      <div className="h-[2.5px] w-full bg-[var(--bg-subtle)]">
+      <div className="h-[2.5px] w-full overflow-hidden bg-[var(--bg-subtle)]">
         <div
-          className="h-full bg-[var(--accent-main)] tx-transform"
-          style={{ width: `${Math.max(2, sleep.rainVolumePercent || 0)}%` }}
+          className="h-full w-full origin-left bg-[var(--accent-main)] tx-transform"
+          style={{ transform: `scaleX(${Math.max(0.02, Math.min(1, (sleep.rainVolumePercent || 0) / 100))})` }}
         />
       </div>
     </motion.div>
@@ -1048,7 +1082,7 @@ function LateNightSleepDrawerTab({ ctx }) {
             return (
               <label
                 key={opt.key}
-                className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 cursor-pointer"
+                className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 cursor-pointer"
               >
                 <span className="text-[12.5px] text-[var(--text-ink)]">{opt.label}</span>
                 <input
@@ -1068,7 +1102,7 @@ function LateNightSleepDrawerTab({ ctx }) {
               <button
                 type="button"
                 onClick={() => ctx.onSleepNow?.()}
-                className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-white text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 现在入睡并整理记忆
@@ -1085,7 +1119,7 @@ function LateNightSleepDrawerTab({ ctx }) {
             <button
               type="button"
               onClick={() => ctx.onStartSleep?.({ durationMinutes: sleep.durationMinutes || 30 })}
-              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-white text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
             >
               <MoonStar className="h-3.5 w-3.5" />
               开启深夜伴眠
@@ -1107,8 +1141,8 @@ function LateNightSleepDrawerTab({ ctx }) {
         </div>
         <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
           <div
-            className="h-full rounded-full bg-[var(--accent-main)] tx-transform"
-            style={{ width: `${sleep.rainVolumePercent ?? 100}%` }}
+            className="h-full w-full origin-left rounded-full bg-[var(--accent-main)] tx-transform"
+            style={{ transform: `scaleX(${Math.max(0, Math.min(1, (sleep.rainVolumePercent ?? 100) / 100))})` }}
           />
         </div>
       </div>

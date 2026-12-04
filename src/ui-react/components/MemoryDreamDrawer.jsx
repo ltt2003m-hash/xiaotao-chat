@@ -196,7 +196,7 @@ export function MemoryDreamDrawer({
       widthClass="lg:w-[540px]"
     >
       {/* Clean segmented tab bar */}
-      <div className="mb-4 grid grid-cols-4 gap-1 rounded-[12px] bg-[var(--bg-subtle)] p-1">
+      <div className="mb-4 grid grid-cols-4 gap-1 rounded-[16px] bg-[var(--bg-subtle)] p-1">
         {TABS.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -206,13 +206,13 @@ export function MemoryDreamDrawer({
               type="button"
               onClick={() => setActiveTab(tab.id)}
               className={cn(
-                'tx-surface flex items-center justify-center gap-1.5 h-8 rounded-[9px] text-[12.5px] font-medium cursor-pointer',
+                'tx-surface flex items-center justify-center gap-1 sm:gap-1.5 h-9 sm:h-8 px-1.5 sm:px-2.5 rounded-[10px] text-[12px] sm:text-[12.5px] font-medium cursor-pointer',
                 active
                   ? 'bg-[var(--bg-surface)] text-[var(--text-ink)] shadow-[var(--shadow-card)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
               )}
             >
-              <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
+              <Icon className="hidden sm:block h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
               <span className="truncate">{tab.label}</span>
             </button>
           );
@@ -231,8 +231,8 @@ export function MemoryDreamDrawer({
             </div>
             <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
               <div
-                className="h-full rounded-full bg-[var(--accent-main)]"
-                style={{ width: `${userPct}%` }}
+                className="h-full w-full origin-left rounded-full bg-[var(--accent-main)] tx-transform"
+                style={{ transform: `scaleX(${Math.max(0, Math.min(1, userPct / 100))})` }}
               />
             </div>
             <textarea
@@ -240,7 +240,7 @@ export function MemoryDreamDrawer({
               value={userMdDraft}
               onChange={(e) => setUserMdDraft(e.target.value)}
               placeholder="例如：&#10;- 不吃香菜，晚饭偏爱热汤&#10;- 习惯晚上十一点后复盘工作&#10;- 喜欢直接坦诚的沟通方式"
-              className="w-full p-3 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
+              className="w-full p-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
             />
           </div>
 
@@ -253,8 +253,8 @@ export function MemoryDreamDrawer({
             </div>
             <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
               <div
-                className="h-full rounded-full bg-[var(--accent-main)]"
-                style={{ width: `${memPct}%` }}
+                className="h-full w-full origin-left rounded-full bg-[var(--accent-main)] tx-transform"
+                style={{ transform: `scaleX(${Math.max(0, Math.min(1, memPct / 100))})` }}
               />
             </div>
             <textarea
@@ -262,7 +262,7 @@ export function MemoryDreamDrawer({
               value={memoryMdDraft}
               onChange={(e) => setMemoryMdDraft(e.target.value)}
               placeholder="例如：&#10;- 下周五有重要方案汇报，最近比较辛苦&#10;- 上周雨夜聊过想去海边看日出"
-              className="w-full p-3 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
+              className="w-full p-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
             />
           </div>
 
@@ -271,7 +271,7 @@ export function MemoryDreamDrawer({
               type="button"
               onClick={handleSaveDocs}
               disabled={savingDocs}
-              className="tx-surface h-9 px-4 rounded-[10px] bg-[var(--accent-main)] text-white text-[13px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+              className="tx-surface h-9 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
             >
               {savingDocs ? '保存中...' : '保存常驻记忆'}
             </button>
@@ -340,7 +340,7 @@ export function MemoryDreamDrawer({
               type="button"
               disabled={dreamRunning}
               onClick={onRunDream}
-              className="tx-surface w-full inline-flex items-center justify-center gap-2 h-10 rounded-[10px] bg-[var(--accent-main)] text-white text-[13.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+              className="tx-surface w-full inline-flex items-center justify-center gap-2 h-10 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
             >
               <Sparkles className="h-4 w-4" strokeWidth={1.7} />
               {dreamRunning ? '正在安静梳理记忆...' : `让「${character?.name || 'TA'}」睡一觉并整理记忆`}
@@ -396,7 +396,7 @@ export function MemoryDreamDrawer({
                       <button
                         type="button"
                         onClick={() => onUndoDream(log.id)}
-                        className="tx-surface inline-flex items-center gap-1 h-7 px-2.5 rounded-[8px] border border-[var(--border-hairline)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        className="tx-surface inline-flex items-center gap-1 h-7 px-2.5 rounded-[10px] border border-[var(--border-hairline)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" strokeWidth={1.7} />
                         一键撤销
@@ -463,7 +463,7 @@ export function MemoryDreamDrawer({
               {searchResults.map((hit) => (
                 <div
                   key={hit.id}
-                  className="rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 p-3 space-y-1"
+                  className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 p-3 space-y-1"
                 >
                   <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
                     <span>{hit.role === 'user' ? '你说' : `${character?.name || 'TA'}说`}</span>
@@ -509,7 +509,7 @@ export function MemoryDreamDrawer({
                 type="button"
                 disabled={archiveBusy}
                 onClick={handleExportEncrypted}
-                className="tx-surface inline-flex items-center gap-1.5 h-9 px-3.5 rounded-[10px] bg-[var(--accent-main)] text-white text-[12.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                className="tx-surface inline-flex items-center gap-1.5 h-9 px-3.5 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.7} />
                 加密导出
@@ -537,7 +537,7 @@ export function MemoryDreamDrawer({
           <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 flex items-center gap-4">
             {qrSvg && (
               <div
-                className="shrink-0 overflow-hidden rounded-[12px] border border-[var(--border-hairline)] bg-white p-1.5"
+                className="shrink-0 overflow-hidden rounded-[10px] border border-[var(--border-hairline)] bg-white p-1.5"
                 dangerouslySetInnerHTML={{ __html: qrSvg }}
               />
             )}
@@ -546,7 +546,7 @@ export function MemoryDreamDrawer({
                 <QrCode className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
                 实体桌面 NFC / 扫码直达
               </div>
-              <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {[
                   { id: 'checkin', label: '每日打卡' },
                   { id: 'focus', label: '专注番茄' },
@@ -557,9 +557,9 @@ export function MemoryDreamDrawer({
                     type="button"
                     onClick={() => setNfcAction(act.id)}
                     className={cn(
-                      'tx-surface h-6 px-2 rounded-[6px] text-[11px] font-medium cursor-pointer',
+                      'tx-surface h-8 px-2.5 rounded-[10px] text-[11.5px] font-medium cursor-pointer',
                       nfcAction === act.id
-                        ? 'bg-[var(--accent-main)] text-white'
+                        ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
                         : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-ink)]'
                     )}
                   >
@@ -582,7 +582,7 @@ export function MemoryDreamDrawer({
                       toast.error(err?.message || 'NFC 写入失败');
                     }
                   }}
-                  className="tx-surface h-8 px-3 rounded-[9px] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="tx-surface h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                 >
                   写入实体 NFC 贴纸
                 </button>
@@ -594,7 +594,7 @@ export function MemoryDreamDrawer({
             <button
               type="button"
               onClick={onClearCharacterTimeline}
-              className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[9px] text-[12.5px] text-[var(--danger-main)] hover:bg-[var(--danger-soft)] cursor-pointer"
+              className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] text-[12.5px] text-[var(--danger-main)] hover:bg-[var(--danger-soft)] cursor-pointer"
             >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.7} />
               清空当前角色对话记录

@@ -7,7 +7,6 @@ import {
   Maximize2,
   Minimize2,
   Moon,
-  MoonStar,
   Phone,
   PhoneOff,
   RotateCcw,
@@ -15,11 +14,30 @@ import {
   Square,
   Sun,
   Upload,
-  Users
+  Users,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { AVATAR_MODES } from '../../stage/avatarDriver.js';
 import { resolveCharacterActivity } from '../../core/characterStore.js';
 import { cn } from '../lib/cn.js';
+
+function useIsDesktop(breakpointPx = 1024) {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= breakpointPx : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mql = window.matchMedia(`(min-width: ${breakpointPx}px)`);
+    const update = () => setIsDesktop(mql.matches);
+    update();
+    mql.addEventListener?.('change', update);
+    return () => mql.removeEventListener?.('change', update);
+  }, [breakpointPx]);
+
+  return isDesktop;
+}
 
 const MODE_OPTIONS = [
   { id: AVATAR_MODES.LIVE_PHOTO, label: '单图动态' },
@@ -53,6 +71,7 @@ export function StagePanel({
   isPetMode,
   nightTheme,
   rainEnabled,
+  voiceOutputEnabled = false,
   callState,
   liveSubtitle,
   dreamRunning,
@@ -60,6 +79,7 @@ export function StagePanel({
   onToggleFullscreenCall,
   onToggleNightTheme,
   onToggleRain,
+  onToggleVoiceOutput,
   onToggleHandsFreeCall,
   onStopPlayback,
   onOpenCharacterStudio,
@@ -70,9 +90,14 @@ export function StagePanel({
   stageToolbarSlot = null,
   stageOverlaySlot = null
 }) {
+  const isDesktop = useIsDesktop(1024);
   const [mobileExpanded, setMobileExpanded] = useState(true);
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef(null);
+  const sectionRef = useRef(null);
+  const fullscreenTriggerRef = useRef(null);
+  const prevFocusRef = useRef(null);
+  const wasFullscreenRef = useRef(false);
   const activity = resolveCharacterActivity(character);
 
   useEffect(() => {
@@ -85,6 +110,20 @@ export function StagePanel({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isFullscreenCall, onToggleFullscreenCall]);
+
+  useEffect(() => {
+    if (!wasFullscreenRef.current && isFullscreenCall) {
+      prevFocusRef.current = typeof document !== 'undefined' ? document.activeElement : null;
+      sectionRef.current?.focus?.();
+    } else if (wasFullscreenRef.current && !isFullscreenCall) {
+      const target =
+        prevFocusRef.current && prevFocusRef.current.isConnected
+          ? prevFocusRef.current
+          : fullscreenTriggerRef.current;
+      target?.focus?.();
+    }
+    wasFullscreenRef.current = Boolean(isFullscreenCall);
+  }, [isFullscreenCall]);
 
   const handleFileDrop = (e) => {
     e.preventDefault();
@@ -127,10 +166,10 @@ export function StagePanel({
             type="button"
             onClick={onToggleHandsFreeCall}
             className={cn(
-              'tx-surface inline-flex h-7 w-7 items-center justify-center rounded-full cursor-pointer',
+              'tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] cursor-pointer',
               isCallActive
-                ? 'bg-[var(--danger-main)] text-white'
-                : 'bg-[var(--accent-main)] text-white'
+                ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
+                : 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
             )}
             aria-label={isCallActive ? '挂断语音通话' : '开启免提语音通话'}
           >
@@ -141,9 +180,15 @@ export function StagePanel({
     );
   }
 
+  const dockOverlayBelowStage = !isDesktop && !isFullscreenCall;
+
   return (
     <section
+      ref={sectionRef}
       aria-label="角色具身舞台"
+      role={isFullscreenCall ? 'dialog' : undefined}
+      aria-modal={isFullscreenCall ? 'true' : undefined}
+      tabIndex={isFullscreenCall ? -1 : undefined}
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragOver(true);
@@ -151,10 +196,10 @@ export function StagePanel({
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleFileDrop}
       className={cn(
-        'relative flex flex-col shrink-0 overflow-hidden',
+        'relative flex flex-col shrink-0 w-full max-w-full',
         isFullscreenCall
-          ? 'fixed inset-0 z-50 bg-[var(--bg-stage)]'
-          : 'lg:h-full lg:w-[44%] lg:min-w-[390px] lg:max-w-[520px] lg:p-4 lg:pr-2'
+          ? 'fixed inset-0 z-50 overflow-hidden bg-[var(--bg-stage)] focus:outline-none'
+          : 'overflow-visible lg:overflow-hidden lg:h-full lg:w-[44%] lg:min-w-[390px] lg:max-w-[520px] lg:p-4 lg:pr-2'
       )}
     >
       <input
@@ -190,7 +235,7 @@ export function StagePanel({
           <button
             type="button"
             onClick={onOpenCharacterStudio}
-            className="pointer-events-auto tx-surface inline-flex items-center gap-2 h-9 pl-2.5 pr-3 rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer max-w-[56%]"
+            className="pointer-events-auto relative after:content-[''] after:absolute after:-inset-y-1.5 after:inset-x-0 sm:after:inset-0 tx-surface inline-flex items-center gap-2 h-9 pl-2.5 pr-3 rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer max-w-[56%]"
             title="切换或定制角色"
           >
             <span className="h-2 w-2 rounded-full bg-[var(--accent-main)] shrink-0" />
@@ -206,7 +251,7 @@ export function StagePanel({
               <div
                 role="tablist"
                 aria-label="化身呈现模式"
-                className="hidden sm:flex items-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] p-0.5 shadow-[var(--shadow-card)]"
+                className="hidden sm:flex items-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] p-0.5 shadow-[var(--shadow-card)]"
               >
                 {MODE_OPTIONS.map((opt) => {
                   const active = avatarMode === opt.id;
@@ -218,7 +263,7 @@ export function StagePanel({
                       aria-selected={active}
                       onClick={() => onSelectAvatarMode(opt.id)}
                       className={cn(
-                        'tx-surface h-7 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer',
+                        'tx-surface h-7 px-2.5 rounded-[6px] text-[11.5px] font-medium cursor-pointer',
                         active
                           ? 'bg-[var(--text-ink)] text-[var(--bg-surface)]'
                           : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
@@ -231,6 +276,30 @@ export function StagePanel({
               </div>
             )}
 
+            {/* Voice Output (Browser TTS + Synthetic Lip-Sync) toggle */}
+            {(mobileExpanded || isFullscreenCall) && onToggleVoiceOutput && (
+              <button
+                type="button"
+                data-voice-output-toggle="true"
+                aria-pressed={voiceOutputEnabled}
+                onClick={() => onToggleVoiceOutput(!voiceOutputEnabled)}
+                title={voiceOutputEnabled ? '关闭语音朗读' : '开启语音朗读与合成口型'}
+                aria-label={voiceOutputEnabled ? '关闭语音朗读' : '开启语音朗读'}
+                className={cn(
+                  "tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] backdrop-blur-md border shadow-[var(--shadow-card)] cursor-pointer",
+                  voiceOutputEnabled
+                    ? 'border-transparent bg-[var(--accent-main)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/86 text-[var(--text-ink)] hover:bg-[var(--bg-surface)]'
+                )}
+              >
+                {voiceOutputEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.85} />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.8} />
+                )}
+              </button>
+            )}
+
             {/* Quick single-photo / VRM upload */}
             {(mobileExpanded || isFullscreenCall) && (
               <button
@@ -238,7 +307,7 @@ export function StagePanel({
                 onClick={() => fileInputRef.current?.click()}
                 title="上传 1 张照片秒变动态化身，或导入 .vrm 模型"
                 aria-label="上传照片或 VRM 模型"
-                className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
@@ -250,7 +319,7 @@ export function StagePanel({
                 onClick={onResetVrmCamera}
                 title="重置 3D 视角"
                 aria-label="重置 3D 视角"
-                className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
@@ -258,11 +327,12 @@ export function StagePanel({
 
             {/* Muse-style Fullscreen Face-to-Face Call toggle */}
             <button
+              ref={fullscreenTriggerRef}
               type="button"
               onClick={() => onToggleFullscreenCall(!isFullscreenCall)}
               title={isFullscreenCall ? '退出全屏面对面' : '全屏面对面模式'}
               aria-label={isFullscreenCall ? '退出全屏面对面' : '进入全屏面对面模式'}
-              className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+              className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
             >
               {isFullscreenCall ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -277,7 +347,7 @@ export function StagePanel({
                 type="button"
                 onClick={() => setMobileExpanded((v) => !v)}
                 aria-label={mobileExpanded ? '收起舞台' : '展开舞台'}
-                className="lg:hidden tx-surface inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
+                className="lg:hidden tx-surface relative after:content-[''] after:absolute after:-inset-1.5 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
               >
                 {mobileExpanded ? (
                   <ChevronUp className="h-4 w-4" strokeWidth={1.8} />
@@ -312,7 +382,7 @@ export function StagePanel({
 
           {/* Drag-over drop hint */}
           {isDragOver && (
-            <div className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center rounded-[20px] border-2 border-dashed border-[var(--accent-main)] bg-[var(--bg-surface)]/88 backdrop-blur-sm">
+            <div className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center rounded-[24px] border-2 border-dashed border-[var(--accent-main)] bg-[var(--bg-surface)]/88 backdrop-blur-sm">
               <Box className="h-7 w-7 text-[var(--accent-main)] mb-2" strokeWidth={1.7} />
               <p className="text-[14px] font-semibold text-[var(--text-ink)]">
                 松开即刻替换角色单图动态化身或 3D .vrm 模型
@@ -327,8 +397,8 @@ export function StagePanel({
             </div>
           )}
 
-          {/* Dynamic Plugin Slot: stage_overlay */}
-          {(mobileExpanded || isFullscreenCall) && stageOverlaySlot && (
+          {/* Dynamic Plugin Slot: stage_overlay (Desktop / Fullscreen floating) */}
+          {!dockOverlayBelowStage && (mobileExpanded || isFullscreenCall) && stageOverlaySlot && (
             <div
               data-slot-host="stage_overlay"
               className="pointer-events-none absolute top-14 left-3 right-3 z-20 flex flex-col gap-2 max-w-[380px]"
@@ -347,15 +417,15 @@ export function StagePanel({
               </div>
             )}
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
                 onClick={onToggleHandsFreeCall}
                 className={cn(
-                  'tx-surface inline-flex items-center gap-2 h-12 px-6 rounded-full text-[14px] font-medium shadow-lg cursor-pointer',
+                  'tx-surface inline-flex items-center gap-2 h-12 px-6 rounded-[10px] text-[14px] font-medium shadow-lg cursor-pointer',
                   isCallActive
-                    ? 'bg-[var(--danger-main)] text-white'
-                    : 'bg-[var(--accent-main)] text-white hover:bg-[var(--accent-hover)]'
+                    ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
+                    : 'bg-[var(--accent-main)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
                 )}
               >
                 {isCallActive ? (
@@ -371,11 +441,32 @@ export function StagePanel({
                 )}
               </button>
 
+              {onToggleVoiceOutput && (
+                <button
+                  type="button"
+                  aria-pressed={voiceOutputEnabled}
+                  onClick={() => onToggleVoiceOutput(!voiceOutputEnabled)}
+                  className={cn(
+                    'tx-surface inline-flex items-center gap-1.5 h-12 px-4 rounded-[10px] text-[14px] font-medium shadow-lg cursor-pointer',
+                    voiceOutputEnabled
+                      ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
+                      : 'bg-white/18 text-white hover:bg-white/28'
+                  )}
+                >
+                  {voiceOutputEnabled ? (
+                    <Volume2 className="h-4 w-4" strokeWidth={1.8} />
+                  ) : (
+                    <VolumeX className="h-4 w-4" strokeWidth={1.8} />
+                  )}
+                  {voiceOutputEnabled ? '朗读开' : '朗读关'}
+                </button>
+              )}
+
               {isStreaming && (
                 <button
                   type="button"
                   onClick={onStopPlayback}
-                  className="tx-surface inline-flex items-center gap-1.5 h-12 px-5 rounded-full bg-white/92 text-[#181A1E] text-[14px] font-medium shadow-lg cursor-pointer"
+                  className="tx-surface inline-flex items-center gap-1.5 h-12 px-5 rounded-[10px] bg-white/92 text-[#181A1E] text-[14px] font-medium shadow-lg cursor-pointer"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   打断
@@ -387,7 +478,7 @@ export function StagePanel({
           mobileExpanded && (
             <div className="absolute inset-x-3 bottom-3 z-20 flex flex-col gap-2">
               {/* Mobile-only compact mode switcher */}
-              <div className="flex sm:hidden items-center gap-1 self-start rounded-full bg-black/42 backdrop-blur-md p-0.5">
+              <div className="flex sm:hidden items-center gap-1 self-start rounded-[10px] bg-black/42 backdrop-blur-md p-0.5">
                 {MODE_OPTIONS.map((opt) => {
                   const active = avatarMode === opt.id;
                   return (
@@ -396,7 +487,7 @@ export function StagePanel({
                       type="button"
                       onClick={() => onSelectAvatarMode(opt.id)}
                       className={cn(
-                        'tx-surface h-6 px-2.5 rounded-full text-[11px] font-medium cursor-pointer',
+                        "tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:-inset-x-0.5 h-7 px-2.5 rounded-[6px] text-[11px] font-medium cursor-pointer",
                         active ? 'bg-white text-[#181A1E]' : 'text-white/80'
                       )}
                     >
@@ -409,13 +500,14 @@ export function StagePanel({
               {/* Character living-room status + calm stage utility controls */}
               <div className="flex items-center justify-between gap-2 rounded-[16px] bg-black/42 backdrop-blur-md px-3 py-2 text-white">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1 whitespace-nowrap truncate text-[11.5px] text-white/80">
-                    <span className="font-medium text-white shrink-0">{activity.periodLabel}</span>
-                    <span className="shrink-0">/</span>
+                  <div className="flex items-center gap-1.5 whitespace-nowrap truncate text-[11.5px] text-white/85">
+                    <span className="rounded-[6px] bg-white/14 px-1.5 py-0.5 text-[10.5px] font-medium text-white shrink-0">
+                      {String(activity.periodLabel || '').split('/')[0].trim()}
+                    </span>
                     <span className="truncate">{POSE_CAPTION[currentPose] || '守候'}</span>
                     {currentExpr && currentExpr !== 'neutral' && (
-                      <span className="hidden sm:inline truncate">
-                        {' / '}{EXPR_CAPTION[currentExpr] || currentExpr}
+                      <span className="hidden sm:inline truncate text-white/75">
+                        （{EXPR_CAPTION[currentExpr] || currentExpr}）
                       </span>
                     )}
                   </div>
@@ -441,7 +533,7 @@ export function StagePanel({
                     disabled={dreamRunning}
                     title="让 TA 睡一觉，运行 Dreaming 睡眠记忆巩固"
                     aria-label="睡眠记忆巩固"
-                    className="tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
+                    className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
                   >
                     <Sparkles
                       className={cn('h-3.5 w-3.5', dreamRunning && 'animate-pulse')}
@@ -455,9 +547,9 @@ export function StagePanel({
                     title={isCallActive ? '关闭免提语音通话' : '开启免提语音通话'}
                     aria-label="免提语音通话"
                     className={cn(
-                      'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
+                      "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
                       isCallActive
-                        ? 'bg-[var(--danger-main)] text-white'
+                        ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
                         : 'bg-white/14 text-white hover:bg-white/24'
                     )}
                   >
@@ -474,9 +566,9 @@ export function StagePanel({
                     title={rainEnabled ? '关闭窗外雨声' : '开启窗外雨声氛围'}
                     aria-label="切换窗外雨声"
                     className={cn(
-                      'tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] cursor-pointer',
+                      "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
                       rainEnabled
-                        ? 'bg-[var(--accent-main)] text-white'
+                        ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
                         : 'bg-white/14 text-white hover:bg-white/24'
                     )}
                   >
@@ -488,7 +580,7 @@ export function StagePanel({
                     onClick={onToggleNightTheme}
                     title={nightTheme ? '切回日间居室画布' : '切换深色伴眠画布'}
                     aria-label="切换日夜画布"
-                    className="tx-surface inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[9px] sm:rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
+                    className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
                   >
                     {nightTheme ? (
                       <Sun className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -502,6 +594,16 @@ export function StagePanel({
           )
         )}
       </div>
+
+      {/* Dynamic Plugin Slot: stage_overlay (Mobile docked strip below stage — zero collision!) */}
+      {dockOverlayBelowStage && stageOverlaySlot && (
+        <div
+          data-slot-host="stage_overlay"
+          className="lg:hidden shrink-0 px-3 py-2 bg-[var(--bg-canvas)] border-b border-[var(--border-hairline)] flex flex-col gap-2 max-h-[38dvh] overflow-y-auto clean-scroll empty:hidden"
+        >
+          {stageOverlaySlot}
+        </div>
+      )}
     </section>
   );
 }

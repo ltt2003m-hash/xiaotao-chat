@@ -11,8 +11,11 @@ import {
   MicOff,
   Monitor,
   Moon,
+  MoonStar,
+  Settings2,
   Sparkles,
   Square,
+  Upload,
   X
 } from 'lucide-react';
 import { cn } from '../lib/cn.js';
@@ -32,6 +35,7 @@ export function TimelineChat({
   messages = [],
   streamingText = '',
   isStreaming = false,
+  sendBusy = false,
   pendingCandidates = [],
   lateNightNudge = null,
   outboundSummary = '',
@@ -42,6 +46,19 @@ export function TimelineChat({
   enabledPluginCount = 0,
   composerDockSlot = null,
   checkinCard = null,
+  showFirstRunWelcome = false,
+  offlineDemoActive = false,
+  offlineDemoBeat = 0,
+  offlineDemoChips = [],
+  dreamRunning = false,
+  unconfiguredPrompt = null,
+  onStartOfflineDemo,
+  onQuickUploadPhoto,
+  onOpenSettings,
+  onSelectDemoChip,
+  onTriggerDream,
+  onDismissUnconfiguredPrompt,
+  onSendInOfflineDemo,
   onSelectCheckinReply,
   onDismissCheckinCard,
   onSendMessage,
@@ -61,18 +78,51 @@ export function TimelineChat({
   const scrollEndRef = useRef(null);
   const textareaRef = useRef(null);
   const photoInputRef = useRef(null);
+  const welcomePhotoInputRef = useRef(null);
+  const visionPopoverRef = useRef(null);
+  const visionTriggerRef = useRef(null);
 
   useEffect(() => {
-    if (messages.length > 1 || streamingText || pendingCandidates.length > 0) {
+    if (
+      messages.length > 1 ||
+      streamingText ||
+      pendingCandidates.length > 0 ||
+      offlineDemoBeat >= 2
+    ) {
       scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [messages.length, streamingText, pendingCandidates.length]);
+  }, [messages.length, streamingText, pendingCandidates.length, offlineDemoBeat]);
 
   useEffect(() => {
     if (voiceInterimText) {
       setInputText(voiceInterimText);
     }
   }, [voiceInterimText]);
+
+  useEffect(() => {
+    if (!visionMenuOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setVisionMenuOpen(false);
+        visionTriggerRef.current?.focus?.();
+      }
+    };
+    const onPointerDown = (e) => {
+      if (
+        !visionPopoverRef.current?.contains(e.target) &&
+        !visionTriggerRef.current?.contains(e.target)
+      ) {
+        setVisionMenuOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [visionMenuOpen]);
 
   const adjustTextareaHeight = () => {
     const el = textareaRef.current;
@@ -109,6 +159,12 @@ export function TimelineChat({
     e.target.value = '';
     setVisionMenuOpen(false);
     if (file) onPickVisionPhoto?.(file);
+  };
+
+  const handleWelcomeAvatarPhoto = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) onQuickUploadPhoto?.(file);
   };
 
   return (
@@ -216,7 +272,7 @@ export function TimelineChat({
                       {msg.resources.map((res) => (
                         <div
                           key={res.phone}
-                          className="rounded-[12px] border border-[var(--safety-border)] bg-[var(--bg-surface)] px-3 py-2"
+                          className="rounded-[10px] border border-[var(--safety-border)] bg-[var(--bg-surface)] px-3 py-2"
                         >
                           <div className="text-[12px] font-medium text-[var(--text-muted)]">
                             {res.name}
@@ -279,10 +335,20 @@ export function TimelineChat({
                   )}
                   <span>{msg.content}</span>
                 </div>
-                <span className="tabular-nums mt-1 px-1 text-[11px] text-[var(--text-muted)]">
-                  {isUser ? '你' : character?.name || '小涛'}
-                  {msg.ts ? ` · ${formatMsgTime(msg.ts)}` : ''}
-                </span>
+                <div className="mt-1 flex items-center gap-1.5 px-1">
+                  {!isUser && msg.isProactiveWhisper && (
+                    <span
+                      data-proactive-whisper-badge="true"
+                      className="rounded-[6px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-main)]"
+                    >
+                      轻声搭话
+                    </span>
+                  )}
+                  <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                    {isUser ? '你' : character?.name || '小涛'}
+                    {msg.ts ? ` · ${formatMsgTime(msg.ts)}` : ''}
+                  </span>
+                </div>
               </motion.div>
             );
           })}
@@ -301,6 +367,120 @@ export function TimelineChat({
             </div>
           )}
 
+          {/* Calm Quiet Alabaster First-Run Welcome Card (unconfigured & not yet in offline demo) */}
+          {showFirstRunWelcome && (
+            <div
+              data-first-run-welcome="true"
+              className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-[var(--shadow-card)] space-y-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-ink)]">
+                  <Sparkles className="h-4 w-4 text-[var(--accent-main)] shrink-0" strokeWidth={1.8} />
+                  <span>无需配置，先和{character?.name || '小涛'}见个面</span>
+                </div>
+                <p className="text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+                  零 API Key 即可体验多情绪流式互动、浏览器朗读口型、1-Tap 记忆卡片与 Dreaming 睡眠巩固，或上传 1 张照片秒变化身。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-offline-demo-start="true"
+                  onClick={onStartOfflineDemo}
+                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
+                  一键开启离线体验
+                </button>
+                <button
+                  type="button"
+                  onClick={() => welcomePhotoInputRef.current?.click()}
+                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
+                  上传照片秒变化身
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <Settings2 className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
+                  配置 API / 本地后端
+                </button>
+              </div>
+              <input
+                ref={welcomePhotoInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleWelcomeAvatarPhoto}
+              />
+            </div>
+          )}
+
+          {/* Offline Demo Beat 2: 3 tappable chips triggering real 1-Tap Hermes Memory Candidates */}
+          {offlineDemoActive && !isStreaming && offlineDemoBeat === 2 && offlineDemoChips.length > 0 && (
+            <div
+              data-offline-demo-beat="2"
+              className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] font-semibold text-[var(--text-ink)]">
+                  试试告诉{character?.name || '小涛'}一个你的小习惯
+                </span>
+                <span className="rounded-[6px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-main)]">
+                  第 2 步 · 记忆提取
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {offlineDemoChips.map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    data-offline-demo-chip={chip.id}
+                    disabled={isStreaming || sendBusy}
+                    onClick={() => onSelectDemoChip?.(chip.text)}
+                    className="tx-surface h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-main)] hover:border-[var(--safety-border)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Offline Demo Beat 3: 1-Tap Dreaming Sleep Consolidation Showcase */}
+          {offlineDemoActive && !isStreaming && offlineDemoBeat === 3 && (
+            <div
+              data-offline-demo-beat="3"
+              className="rounded-[16px] border border-[var(--safety-border)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-ink)]">
+                  <MoonStar className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.8} />
+                  <span>体验 Dreaming 睡眠期记忆巩固</span>
+                </div>
+                <span className="rounded-[6px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-main)]">
+                  第 3 步 · 睡眠巩固
+                </span>
+              </div>
+              <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
+                将刚才的互动整理进本机常驻档案并生成一句睡醒短笺，所有变更支持一键原子撤销。
+              </p>
+              <button
+                type="button"
+                data-offline-demo-dream="true"
+                disabled={dreamRunning}
+                onClick={onTriggerDream}
+                className="tx-surface inline-flex items-center gap-1.5 h-9 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} />
+                {dreamRunning ? '正在整理记忆...' : '让 TA 睡一觉（Dreaming）'}
+              </button>
+            </div>
+          )}
+
           {/* 1-Tap Hermes Candidate Memory Cards */}
           <AnimatePresence>
             {pendingCandidates.slice(0, 2).map((cand) => (
@@ -310,7 +490,7 @@ export function TimelineChat({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-card)]"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-card)]"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--accent-main)] shrink-0" strokeWidth={1.8} />
@@ -322,7 +502,7 @@ export function TimelineChat({
                   <button
                     type="button"
                     onClick={() => onConfirmCandidate?.(cand.id)}
-                    className="tx-surface inline-flex items-center gap-1 h-7 px-2.5 rounded-[8px] bg-[var(--accent-main)] text-white text-[12px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                    className="tx-surface inline-flex items-center gap-1 h-9 sm:h-8 px-3 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
                   >
                     <Check className="h-3 w-3" strokeWidth={2.2} />
                     记住
@@ -330,7 +510,7 @@ export function TimelineChat({
                   <button
                     type="button"
                     onClick={() => onIgnoreCandidate?.(cand.id)}
-                    className="tx-surface h-7 px-2.5 rounded-[8px] border border-[var(--border-hairline)] text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    className="tx-surface h-9 sm:h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                   >
                     忽略
                   </button>
@@ -346,13 +526,60 @@ export function TimelineChat({
       {/* Floating Island Composer Dock */}
       <footer className="shrink-0 px-3 sm:px-6 pb-3 pt-1 safe-bottom bg-[var(--bg-canvas)]">
         <div className="mx-auto max-w-[680px] relative">
+          {/* Calm unconfigured prompt banner (never slams modal or strands orphan user bubble) */}
+          {unconfiguredPrompt && (
+            <div
+              role="status"
+              data-unconfigured-banner="true"
+              className="mb-2 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-3 shadow-[var(--shadow-card)] space-y-2"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
+                  尚未配置云端 API Key 或本地后端，可以先用「离线体验模式」直接体验完整交互，或前往设置接入模型。
+                </p>
+                <button
+                  type="button"
+                  onClick={onDismissUnconfiguredPrompt}
+                  aria-label="收起提示"
+                  className="tx-surface shrink-0 inline-flex h-7 w-7 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.7} />
+                </button>
+              </div>
+              {unconfiguredPrompt.pendingText && (
+                <p className="truncate text-[11.5px] text-[var(--text-muted)]">
+                  待发送内容：「{unconfiguredPrompt.pendingText}」
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSendInOfflineDemo?.(unconfiguredPrompt.pendingText || '')}
+                  className="tx-surface h-8 px-3 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                >
+                  用离线体验模式回复
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDismissUnconfiguredPrompt?.();
+                    onOpenSettings?.();
+                  }}
+                  className="tx-surface h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  配置 API / 本地后端
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Attached Vision single-turn preview */}
           {attachedVision && (
-            <div className="mb-2 flex items-center gap-3 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 shadow-[var(--shadow-card)]">
+            <div className="mb-2 flex items-center gap-3 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 shadow-[var(--shadow-card)]">
               <img
                 src={attachedVision.dataUrl}
                 alt="待发送画面"
-                className="h-11 w-11 rounded-[8px] object-cover border border-[var(--border-hairline)]"
+                className="h-11 w-11 rounded-[10px] object-cover border border-[var(--border-hairline)]"
               />
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--text-ink)]">
@@ -366,7 +593,7 @@ export function TimelineChat({
                 type="button"
                 onClick={onClearVision}
                 aria-label="移除附带画面"
-                className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="tx-surface inline-flex h-7 w-7 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
               >
                 <X className="h-4 w-4" strokeWidth={1.7} />
               </button>
@@ -377,16 +604,19 @@ export function TimelineChat({
           <AnimatePresence>
             {visionMenuOpen && (
               <motion.div
+                ref={visionPopoverRef}
+                role="dialog"
+                aria-label="图片与屏幕视觉入口"
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
                 transition={{ duration: 0.14 }}
-                className="absolute bottom-full left-0 mb-2 z-30 flex items-center gap-1 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]"
+                className="absolute bottom-full left-0 mb-2 z-30 flex items-center gap-1 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)]"
               >
                 <button
                   type="button"
                   onClick={() => photoInputRef.current?.click()}
-                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[9px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                 >
                   <ImageIcon className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.7} />
                   选照片
@@ -397,7 +627,7 @@ export function TimelineChat({
                     setVisionMenuOpen(false);
                     onCaptureVisionCamera?.();
                   }}
-                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[9px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                 >
                   <Camera className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.7} />
                   拍一张
@@ -408,7 +638,7 @@ export function TimelineChat({
                     setVisionMenuOpen(false);
                     onCaptureVisionScreen?.();
                   }}
-                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[9px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                 >
                   <Monitor className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.7} />
                   看屏幕
@@ -428,14 +658,17 @@ export function TimelineChat({
           {/* Main floating composer island */}
           <form
             onSubmit={handleSubmit}
-            className="flex items-end gap-1.5 rounded-[18px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-float)]"
+            className="flex items-end gap-1.5 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 shadow-[var(--shadow-float)]"
           >
             {/* Left dock tools: Vision + Dynamic composer_dock Slot + Plugin Dock */}
             <div className="flex items-center gap-1 pb-0.5 shrink-0">
               <button
+                ref={visionTriggerRef}
                 type="button"
                 onClick={() => setVisionMenuOpen((v) => !v)}
                 aria-label="给 TA 看画面"
+                aria-expanded={visionMenuOpen}
+                aria-haspopup="dialog"
                 title="给 TA 看照片、拍一张或截取屏幕"
                 className={cn(
                   'tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] cursor-pointer',
@@ -492,7 +725,7 @@ export function TimelineChat({
                 className={cn(
                   'tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] cursor-pointer',
                   isRecordingVoice
-                    ? 'bg-[var(--danger-main)] text-white'
+                    ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
                     : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)]'
                 )}
               >
@@ -509,7 +742,7 @@ export function TimelineChat({
                   onClick={onStopStreaming}
                   aria-label="立即停止回复"
                   title="立即停止本轮回复"
-                  className="tx-surface inline-flex h-9 px-3 items-center gap-1.5 rounded-[10px] bg-[var(--danger-main)] text-white text-[13px] font-medium hover:opacity-90 cursor-pointer"
+                  className="tx-surface inline-flex h-9 px-3 items-center gap-1.5 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[13px] font-medium hover:opacity-90 cursor-pointer"
                 >
                   <Square className="h-3 w-3 fill-current" />
                   停止

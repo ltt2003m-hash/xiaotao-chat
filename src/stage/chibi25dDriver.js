@@ -7,6 +7,7 @@ import { STAGE_POSES } from '../config/scenes.js';
 import { clamp, mapActionToPose, normalizePose } from './avatarDriver.js';
 
 const POSE_ORDER = Object.freeze(['idle', 'towel', 'soft']);
+const DEFAULT_XIAOTAO_ASSET_RE = /(?:^|\/)xiaotao-(idle|towel|soft)\.(webp|jpe?g)$/i;
 
 export function buildChibiPictureMarkup(poseKey) {
   const pose = STAGE_POSES[poseKey] || STAGE_POSES.idle;
@@ -28,15 +29,27 @@ export function createChibi25dDriver({
   let mounted = false;
 
   let currentPose = 'towel';
-  let lastRenderedPose = null;
+  let lastRenderedKey = null;
+  let customPhotoSource = null;
+  let ownedBlobUrl = null;
   let currentExpression = 'proud';
   let targetMouth = 0;
   let smoothMouth = 0;
   let targetGaze = { x: 0, y: 0 };
   let smoothGaze = { x: 0, y: 0 };
   let isWatching = false;
+  let isListening = false;
   let nightAmbience = false;
   let rafId = null;
+
+  function revokeOwnedBlobUrl() {
+    if (ownedBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(ownedBlobUrl);
+      } catch {}
+    }
+    ownedBlobUrl = null;
+  }
 
   // Preload all 3 pose portraits once in browser for zero flicker
   if (typeof Image !== 'undefined') {
@@ -49,7 +62,7 @@ export function createChibi25dDriver({
   function applyVisualVars() {
     if (!portraitBtn || !figureEl) return;
     const bounceY = -(smoothMouth * 3.8);
-    const scale = 1 + smoothMouth * 0.055;
+    const scale = 1 + smoothMouth * 0.055 + (isListening ? 0.02 : 0);
     const tiltDeg = smoothGaze.x * 3.2;
     const shiftX = smoothGaze.x * 2.4;
     const shiftY = smoothGaze.y * 1.8 + bounceY;
@@ -57,6 +70,7 @@ export function createChibi25dDriver({
     figureEl.style.transform = `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, 0) scale(${scale.toFixed(3)}) rotate(${tiltDeg.toFixed(2)}deg)`;
     portraitBtn.style.setProperty('--audio-level', smoothMouth.toFixed(3));
     portraitBtn.classList.toggle('is-speaking', smoothMouth > 0.04);
+    portraitBtn.classList.toggle('is-listening', isListening);
 
     if (voiceBarEl) {
       voiceBarEl.style.setProperty('--voice-scale', (0.15 + smoothMouth * 0.85).toFixed(3));
@@ -112,34 +126,51 @@ export function createChibi25dDriver({
     portraitBtn.dataset.pose = displayPose;
     portraitBtn.dataset.expression = currentExpression;
     portraitBtn.classList.toggle('is-watching', isWatching);
+    portraitBtn.classList.toggle('is-listening', isListening);
     portraitBtn.classList.toggle('is-night', nightAmbience);
 
-    if (lastRenderedPose !== displayPose) {
-      const prevPose = lastRenderedPose;
-      figureEl.innerHTML = buildChibiPictureMarkup(displayPose);
+    const renderKey = customPhotoSource ? `custom:${customPhotoSource}` : displayPose;
+    if (lastRenderedKey !== renderKey) {
+      const prevKey = lastRenderedKey;
+      if (customPhotoSource && typeof document !== 'undefined') {
+        figureEl.innerHTML = '';
+        const pic = document.createElement('picture');
+        pic.className = 'stage-portrait-picture';
+        pic.dataset.posePic = 'custom';
+        const img = document.createElement('img');
+        img.className = 'stage-portrait-img';
+        img.alt = '角色立绘';
+        img.decoding = 'async';
+        img.src = customPhotoSource;
+        pic.appendChild(img);
+        figureEl.appendChild(pic);
+      } else {
+        figureEl.innerHTML = buildChibiPictureMarkup(displayPose);
+      }
       portraitBtn.classList.remove('pose-pop');
       void portraitBtn.offsetWidth;
       portraitBtn.classList.add('pose-pop');
-      lastRenderedPose = displayPose;
-      if (prevPose !== null) {
+      lastRenderedKey = renderKey;
+      if (prevKey !== null) {
         try {
-          onPoseRendered(displayPose, prevPose);
+          onPoseRendered(displayPose, prevKey);
         } catch {}
       }
     }
   }
 
   function handleClick() {
-    const activePose = lastRenderedPose || currentPose || 'towel';
+    triggerTapReaction();
+    const activePose = currentPose || 'towel';
     try {
-      onClickPortrait(activePose);
+      onClickPortrait(activePose, customPhotoSource);
     } catch {}
   }
 
   function mount(container) {
     containerEl = container || null;
     mounted = true;
-    lastRenderedPose = null;
+    lastRenderedKey = null;
 
     if (!containerEl || typeof document === 'undefined') {
       return { ok: true, headless: true, statusMessage: 'Q版 2.5D 舞台就绪' };
@@ -228,8 +259,105 @@ export function createChibi25dDriver({
     }
   }
 
+  function setPhotoSource(src) {
+    const isBlobLike =
+      src && typeof src === 'object' && typeof Blob !== 'undefined' && src instanceof Blob;
+    if (isBlobLike) {
+      revokeOwnedBlobUrl();
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        ownedBlobUrl = URL.createObjectURL(src);
+        customPhotoSource = ownedBlobUrl;
+      } else {
+        customPhotoSource = null;
+      }
+    } else if (typeof src === 'string' && src.trim() && !DEFAULT_XIAOTAO_ASSET_RE.test(src.trim())) {
+      revokeOwnedBlobUrl();
+      customPhotoSource = src.trim();
+    } else {
+      revokeOwnedBlobUrl();
+      customPhotoSource = null;
+    }
+    if (mounted) {
+      renderPoseDom(currentPose);
+    }
+    return { ok: true, photoSource: customPhotoSource };
+  }
+
+  function setListening(flag) {
+    isListening = Boolean(flag);
+    applyVisualVars();
+  }
+
+  function triggerTapReaction() {
+    if (!portraitBtn) return;
+    portraitBtn.classList.remove('pose-pop');
+    void portraitBtn.offsetWidth;
+    portraitBtn.classList.add('pose-pop');
+  }
+
+  function captureSnapshot({ width = 720, height = 720, mimeType = 'image/png', quality = 0.92 } = {}) {
+    if (!mounted || typeof document === 'undefined') {
+      return { ok: false, reason: 'not_mounted', dataUrl: '' };
+    }
+    const img = figureEl?.querySelector?.('img');
+    const iw = img?.naturalWidth || img?.width || 0;
+    const ih = img?.naturalHeight || img?.height || 0;
+    if (!img || !img.complete || iw <= 0 || ih <= 0) {
+      return { ok: false, reason: 'image_not_ready', dataUrl: '' };
+    }
+    const outW = Math.max(64, Math.min(2048, Math.round(Number(width) || 720)));
+    const outH = Math.max(64, Math.min(2048, Math.round(Number(height) || 720)));
+    try {
+      const off = document.createElement('canvas');
+      off.width = outW;
+      off.height = outH;
+      const octx = off.getContext('2d');
+      if (!octx) return { ok: false, reason: 'canvas_2d_unavailable', dataUrl: '' };
+      octx.fillStyle = nightAmbience ? '#17191E' : '#ECE9E2';
+      octx.fillRect(0, 0, outW, outH);
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = 'high';
+
+      const canvasAspect = outW / outH;
+      const imgAspect = iw / ih;
+      let sx = 0;
+      let sy = 0;
+      let sw = iw;
+      let sh = ih;
+      if (imgAspect > canvasAspect) {
+        sw = ih * canvasAspect;
+        sx = (iw - sw) * 0.5;
+      } else {
+        sh = iw / canvasAspect;
+        const maxShift = Math.max(0, (ih - sh) * 0.5);
+        sy = Math.max(0, (ih - sh) * 0.5 - Math.min(maxShift, (ih - sh) * 0.16));
+      }
+      octx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+      const dataUrl = off.toDataURL(mimeType, quality);
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+        return { ok: true, dataUrl, width: outW, height: outH, mimeType, renderer: 'chibi25d' };
+      }
+    } catch {
+      return { ok: false, reason: 'capture_failed', dataUrl: '' };
+    }
+    return { ok: false, reason: 'capture_failed', dataUrl: '' };
+  }
+
   function getPortraitSlot() {
     return portraitBtn;
+  }
+
+  function getState() {
+    return {
+      type: 'chibi25d',
+      mounted,
+      pose: currentPose,
+      expression: currentExpression,
+      photoSource: customPhotoSource,
+      isListening,
+      isWatching,
+      nightAmbience
+    };
   }
 
   function dispose() {
@@ -242,11 +370,12 @@ export function createChibi25dDriver({
     if (containerEl) {
       containerEl.innerHTML = '';
     }
+    revokeOwnedBlobUrl();
     containerEl = null;
     portraitBtn = null;
     figureEl = null;
     voiceBarEl = null;
-    lastRenderedPose = null;
+    lastRenderedKey = null;
     targetMouth = 0;
     smoothMouth = 0;
   }
@@ -261,8 +390,13 @@ export function createChibi25dDriver({
     setGaze,
     playMotion,
     setWatching,
+    setListening,
     setNightAmbience,
+    setPhotoSource,
+    triggerTapReaction,
+    captureSnapshot,
     getPortraitSlot,
+    getState,
     dispose
   };
 }
