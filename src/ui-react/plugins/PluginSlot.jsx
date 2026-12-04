@@ -287,10 +287,10 @@ function WatchTogetherDrawerTab({ ctx }) {
             <button
               type="button"
               onClick={() => ctx.onStartWatchTogether?.()}
-              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[12.5px] font-medium hover:opacity-90 cursor-pointer"
+              className="tx-surface inline-flex h-9 items-center gap-1.5 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
             >
               <Monitor className="h-3.5 w-3.5" />
-              选择窗口开始陪看
+              开启陪我看屏幕共感
             </button>
           )}
         </div>

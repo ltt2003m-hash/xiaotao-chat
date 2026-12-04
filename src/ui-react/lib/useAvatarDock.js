@@ -2,6 +2,8 @@ import { useRef, useState } from 'react';
 
 const placementKey = 'companion_v4_avatar_dock';
 const defaultPlacement = { side: 'right', edge: 'bottom' };
+// Keep in sync with .avatar-dock bottom offset in app.css (clears composer + tab bar).
+const DOCK_BOTTOM_PX = 184;
 
 function getPlacement() {
   try {
@@ -30,7 +32,7 @@ export function useAvatarDock() {
 
   function getDragPosition(event) {
     const { x, y, rect } = dragRef.current;
-    const bottom = Math.max(12, window.innerHeight - 112 - rect.height);
+    const bottom = Math.max(12, window.innerHeight - DOCK_BOTTOM_PX - rect.height);
     return {
       left: clamp(rect.left + event.clientX - x, 12, window.innerWidth - 12 - rect.width),
       top: clamp(rect.top + event.clientY - y, Math.min(120, bottom), bottom)
@@ -44,7 +46,7 @@ export function useAvatarDock() {
       const { left, top } = getDragPosition(event);
       savePlacement({
         side: left + gesture.rect.width / 2 < window.innerWidth / 2 ? 'left' : 'right',
-        edge: top + gesture.rect.height / 2 < (120 + window.innerHeight - 112) / 2 ? 'top' : 'bottom'
+        edge: top + gesture.rect.height / 2 < (120 + window.innerHeight - DOCK_BOTTOM_PX) / 2 ? 'top' : 'bottom'
       });
     }
     dragRef.current = null;

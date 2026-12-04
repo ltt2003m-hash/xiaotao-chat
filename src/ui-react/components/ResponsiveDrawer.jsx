@@ -55,14 +55,14 @@ export function ResponsiveDrawer({
           )}
         >
           {!isDesktop && (
-            <div className="flex justify-center pt-3 pb-1 shrink-0">
-              <div className="h-1 w-10 rounded-full bg-[var(--border-strong)]" />
+            <div className="flex justify-center pt-2.5 pb-0.5 shrink-0">
+              <div className="h-1.5 w-11 rounded-full bg-[var(--border-strong)]" />
             </div>
           )}
 
-          <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-3.5 border-b border-[var(--border-hairline)] shrink-0">
+          <div className="flex items-start justify-between gap-3 px-5 pt-3.5 pb-2 shrink-0">
             <div className="min-w-0">
-              <Drawer.Title className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--text-ink)]">
+              <Drawer.Title className="text-[19px] font-bold tracking-[-0.01em] text-[var(--text-ink)]">
                 {title}
               </Drawer.Title>
               {subtitle && (
@@ -75,9 +75,9 @@ export function ResponsiveDrawer({
               type="button"
               onClick={() => onOpenChange(false)}
               aria-label="关闭面板"
-              className="tx-surface shrink-0 inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+              className="press shrink-0 inline-flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer"
             >
-              <X className="h-4 w-4" strokeWidth={1.75} />
+              <X className="h-4 w-4" strokeWidth={2.2} />
             </button>
           </div>
 

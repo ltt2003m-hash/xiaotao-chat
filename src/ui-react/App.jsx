@@ -1,10 +1,5 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
-import {
-  BookOpen,
-  Settings2,
-  Users
-} from 'lucide-react';
 
 import { createId } from '../core/events.js';
 import {
@@ -104,6 +99,18 @@ import {
 
 import { StagePanel } from './components/StagePanel.jsx';
 import { TimelineChat } from './components/TimelineChat.jsx';
+import { AppHeader } from './components/AppHeader.jsx';
+import { TabBar } from './components/TabBar.jsx';
+import { InteractMenu } from './components/InteractMenu.jsx';
+import { SideSheet } from './components/SideSheet.jsx';
+import { AppearanceSheet } from './components/AppearanceSheet.jsx';
+import {
+  applyPalette,
+  extractPaletteFromImage,
+  loadAppearance,
+  saveAppearance
+} from './lib/appearance.js';
+import { feedback, getFeedbackSettings, haptic, setFeedbackSettings } from './lib/feedback.js';
 import { PluginSlotRenderer } from './plugins/PluginSlot.jsx';
 import { resolveConversationActivity } from './lib/conversationActivity.js';
 
@@ -328,6 +335,19 @@ export function App() {
   const [pluginDrawerTab, setPluginDrawerTab] = useState('overview');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsFocusVision, setSettingsFocusVision] = useState(false);
+
+  // V5 shell: side sheet, appearance, interact menu, living-photo reactions
+  const [sideSheetOpen, setSideSheetOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [interactOpen, setInteractOpen] = useState(false);
+  const [appearance, setAppearance] = useState(() => loadAppearance());
+  const [autoPaletteVars, setAutoPaletteVars] = useState(null);
+  const [feedbackPrefs, setFeedbackPrefs] = useState(() => getFeedbackSettings());
+  const [stageAct, setStageAct] = useState(null);
+  const [stageCaption, setStageCaption] = useState(null);
+  const stageCaptionTimerRef = useRef(null);
+  const fullscreenTriggerRef = useRef(null);
+  const interactTriggerRef = useRef(null);
 
   const activeCharacter = useMemo(
     () => characters.find((c) => c.id === activeCharId) || characters[0] || null,
@@ -2684,6 +2704,155 @@ export function App() {
     ]
   );
 
+  // ---------- V5 shell: appearance, tabs, living-photo interactions ----------
+  const activePortraitUrl =
+    (activeCharacter && characterPhotoMap[activeCharacter.id]) ||
+    activeCharacter?.defaultAvatarUrl ||
+    './assets/xiaotao-idle.webp';
+
+  const headerStatusText =
+    conversationActivity?.label && conversationActivity.id !== 'idle'
+      ? conversationActivity.label
+      : !browserOnline && !textRouteReady
+        ? '设备离线'
+        : wsReady
+          ? '本地语音后端'
+          : isLocalTextEndpoint
+            ? '本地 Ollama'
+            : apiKey
+              ? '在线 · 随时陪你'
+              : '未连接模型';
+
+  // Colour mode shown in the sheet: "system" when following the OS, otherwise mirrors nightTheme.
+  const appearanceMode = appearance.mode === 'system' ? 'system' : nightTheme ? 'dark' : 'light';
+
+  useEffect(() => {
+    applyPalette(appearance.palette, autoPaletteVars);
+  }, [appearance.palette, autoPaletteVars]);
+
+  useEffect(() => {
+    saveAppearance(appearance);
+  }, [appearance]);
+
+  useEffect(() => {
+    if (appearance.palette !== 'auto') return undefined;
+    let alive = true;
+    extractPaletteFromImage(activePortraitUrl).then((vars) => {
+      if (alive) setAutoPaletteVars(vars);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [appearance.palette, activePortraitUrl]);
+
+  useEffect(() => {
+    if (appearance.mode !== 'system' || typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => setNightTheme(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, [appearance.mode]);
+
+  const handleAppearanceChange = (patch) => {
+    if (patch.mode === 'light') setNightTheme(false);
+    if (patch.mode === 'dark') setNightTheme(true);
+    setAppearance((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleToggleNightTheme = () => {
+    haptic('soft');
+    const next = !nightTheme;
+    setNightTheme(next);
+    if (appearance.mode === 'system') {
+      setAppearance((prev) => ({ ...prev, mode: next ? 'dark' : 'light' }));
+    }
+  };
+
+  const activeTab = memoryDrawerOpen
+    ? 'memory'
+    : pluginDrawerOpen
+      ? 'play'
+      : appearanceOpen
+        ? 'look'
+        : settingsOpen
+          ? 'settings'
+          : 'chat';
+
+  const handleSelectTab = (id) => {
+    setInteractOpen(false);
+    if (id === 'memory') {
+      setMemoryDrawerTab('hermes');
+      setMemoryDrawerOpen(true);
+    } else if (id === 'play') {
+      setPluginDrawerTab('overview');
+      setPluginDrawerOpen(true);
+    } else if (id === 'look') {
+      setAppearanceOpen(true);
+    } else if (id === 'settings') {
+      setSettingsFocusVision(false);
+      setSettingsOpen(true);
+    } else {
+      setMemoryDrawerOpen(false);
+      setPluginDrawerOpen(false);
+      setAppearanceOpen(false);
+      setSettingsOpen(false);
+      setSideSheetOpen(false);
+    }
+  };
+
+  const INTERACT_REACTIONS = {
+    pat: { expr: 'blush', motion: 'lower_voice', act: 'nod', caption: '被摸摸头啦 (〃ω〃)', particles: 'heart', count: 6, haptic: 'tap' },
+    poke: { expr: 'listen', tap: true, act: 'shake', caption: '哎呀，被戳到了！', particles: 'star', count: 6, haptic: 'tap' },
+    hug: { expr: 'gentle', act: 'squash', caption: '抱抱～', particles: 'heart', count: 10, haptic: 'success' },
+    heart: { expr: 'blush', act: 'hop', caption: '比心 ♡', particles: 'heart', count: 8, haptic: 'heart' },
+    flower: { expr: 'proud', act: 'sway', caption: '好香！谢谢你', particles: 'flower', count: 8, haptic: 'success' },
+    lift: { expr: 'proud', act: 'lift', caption: '哇，好高！', particles: 'star', count: 8, haptic: 'success' },
+    night: { expr: 'gentle', motion: 'lower_voice', act: 'sleepy', caption: '晚安，做个好梦', particles: 'sparkle', count: 6, haptic: 'soft' }
+  };
+
+  function handleAvatarInteract(kind, point) {
+    const r = INTERACT_REACTIONS[kind];
+    if (!r) return;
+    const mgr = avatarMgrRef.current;
+    lastUserActivityAtRef.current = Date.now();
+    if (r.tap) mgr?.triggerTapReaction?.();
+    if (r.motion) {
+      mgr?.playMotion?.(r.motion);
+    }
+    if (!activeRunIdRef.current) {
+      mgr?.setExpression?.(r.expr);
+      setCurrentExpr(r.expr);
+      if (portraitTapTimerRef.current) clearTimeout(portraitTapTimerRef.current);
+      portraitTapTimerRef.current = setTimeout(() => {
+        if (activeRunIdRef.current) return;
+        const rest = mapPoseToExpression(currentPoseRef.current);
+        if (r.motion) mgr?.setPose?.(currentPoseRef.current);
+        mgr?.setExpression?.(rest);
+        setCurrentExpr(rest);
+      }, 1600);
+    }
+    const key = Date.now();
+    setStageAct({ id: r.act, key });
+    setStageCaption({ text: r.caption, key });
+    clearTimeout(stageCaptionTimerRef.current);
+    stageCaptionTimerRef.current = setTimeout(() => setStageCaption(null), 1800);
+
+    let x = point?.x;
+    let y = point?.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      const host = stageMountRef.current?.getBoundingClientRect?.();
+      if (host && host.width > 0) {
+        x = host.left + host.width / 2;
+        y = host.top + host.height * 0.4;
+      } else {
+        x = window.innerWidth / 2;
+        y = window.innerHeight * 0.3;
+      }
+    }
+    feedback(r.haptic, { x, y, particles: { kind: r.particles, count: r.count, spread: 80 } });
+  }
+
   if (!ready) {
     return (
       <main className="grid min-h-dvh place-items-center px-6">
@@ -2726,7 +2895,7 @@ export function App() {
 
   return (
     <div
-      className="flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)]"
+      className="relative flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)]"
       onInputCapture={(e) => {
         if (e.target?.matches?.('textarea[aria-label="输入消息"]')) {
           const nowTs = Date.now();
@@ -2760,96 +2929,28 @@ export function App() {
         toastOptions={{ style: { borderRadius: '16px' } }}
       />
 
-      {/* Minimal Top Bar */}
-      <header inert={isFullscreenCall} className="shrink-0 h-14 px-4 sm:px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-3 z-20">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="h-8 w-8 rounded-[10px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-subtle)] shrink-0">
-            <img
-              src={
-                (activeCharacter && characterPhotoMap[activeCharacter.id]) ||
-                activeCharacter?.defaultAvatarUrl ||
-                './assets/xiaotao-idle.webp'
-              }
-              alt={activeCharacter?.name || '小涛'}
-              className="h-full w-full object-cover"
-            />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-[var(--text-ink)]">
-                {activeCharacter?.name || '小涛'}
-              </h1>
-              {offlineDemoActive && !textRouteReady ? (
-                <button
-                  type="button"
-                  data-offline-demo-badge="true"
-                  onClick={() => {
-                    setSettingsFocusVision(false);
-                    setSettingsOpen(true);
-                  }}
-                  className="tx-surface inline-flex items-center gap-1 rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-main)] hover:opacity-85 cursor-pointer shrink-0"
-                >
-                  离线体验中 · 接入模型
-                </button>
-              ) : (
-                <span className="hidden sm:inline-block rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                  {!browserOnline && !textRouteReady ? '设备离线' : wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '未连接模型'}
-                </span>
-              )}
-            </div>
-            <p className="truncate text-[12px] text-[var(--text-muted)]">
-              {activeCharacter?.subtitle || '具身伴侣引擎 · 本地私密陪伴'}
-            </p>
-          </div>
-        </div>
-
-        {/* Clean 3-button header utility group (zero toolbar bloat) */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            aria-label="角色工坊"
-            title="角色工坊"
-            onClick={() => setCharDrawerOpen(true)}
-            className="tx-surface inline-flex items-center justify-center gap-1.5 h-11 min-w-11 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            <Users className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.7} />
-            <span className="hidden sm:inline">角色工坊</span>
-          </button>
-
-          <button
-            type="button"
-            aria-label="记忆与梦境"
-            title="记忆与梦境"
-            onClick={() => {
-              setMemoryDrawerTab('hermes');
-              setMemoryDrawerOpen(true);
-            }}
-            className="tx-surface inline-flex items-center justify-center gap-1.5 h-11 min-w-11 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            <BookOpen className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
-            <span className="hidden sm:inline">记忆与梦境</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsFocusVision(false);
-              setSettingsOpen(true);
-            }}
-            aria-label="连接与模型设置"
-            title="连接与模型设置"
-            className="tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            <Settings2 className="h-4 w-4" strokeWidth={1.7} />
-            {!textRouteReady && !offlineDemoActive && (
-              <span
-                aria-hidden="true"
-                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent-main)]"
-              />
-            )}
-          </button>
-        </div>
-      </header>
+      {/* Muse-style floating header */}
+      <AppHeader
+        character={activeCharacter}
+        portraitUrl={activePortraitUrl}
+        statusText={headerStatusText}
+        showOfflineBadge={offlineDemoActive && !textRouteReady}
+        onOfflineBadgeClick={() => {
+          setSettingsFocusVision(false);
+          setSettingsOpen(true);
+        }}
+        inert={isFullscreenCall}
+        interactOpen={interactOpen}
+        fullscreenTriggerRef={fullscreenTriggerRef}
+        interactTriggerRef={interactTriggerRef}
+        onOpenSideSheet={() => setSideSheetOpen(true)}
+        onOpenCharacterStudio={() => setCharDrawerOpen(true)}
+        onEnterFullscreen={() => {
+          setInteractOpen(false);
+          setIsFullscreenCall(true);
+        }}
+        onToggleInteract={() => setInteractOpen((v) => !v)}
+      />
 
       {/* Main Responsive Workspace: Desktop Left Gallery Stage + Right Timeline / Mobile Vertical Stack */}
       <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
@@ -2871,7 +2972,7 @@ export function App() {
           dreamRunning={dreamRunning}
           onSelectAvatarMode={(mode) => avatarMgrRef.current?.setMode(mode)}
           onToggleFullscreenCall={setIsFullscreenCall}
-          onToggleNightTheme={() => setNightTheme((v) => !v)}
+          onToggleNightTheme={handleToggleNightTheme}
           onToggleRain={() => {
             const next = !rainEnabled;
             setRainEnabled(next);
@@ -2884,7 +2985,11 @@ export function App() {
           onToggleHandsFreeCall={handleToggleHandsFreeCall}
           onStopPlayback={stopCurrentTurn}
           onStageVisibilityChange={setStageVisibility}
-          onOpenCharacterStudio={() => setCharDrawerOpen(true)}
+          avatarSize={appearance.avatarSize}
+          stageAct={stageAct}
+          stageCaption={stageCaption}
+          fullscreenReturnFocusRef={fullscreenTriggerRef}
+          onAvatarInteract={handleAvatarInteract}
           onTriggerDream={() => handleRunDream({ source: 'stage_button' })}
           onQuickUploadPhoto={handleQuickStagePhoto}
           onQuickUploadVrm={handleQuickStageVrm}
@@ -2910,7 +3015,7 @@ export function App() {
             <div
               role="alert"
               data-vision-degrade-banner="true"
-              className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-[16px] border border-[var(--safety-border)] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)] space-y-2.5"
+              className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-[24px] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)] space-y-2.5"
             >
               <div className="flex items-start justify-between gap-2">
                 <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
@@ -2920,7 +3025,7 @@ export function App() {
                   type="button"
                   onClick={() => setVisionDegradePrompt(null)}
                   aria-label="关闭提示"
-                  className="tx-surface shrink-0 rounded-[10px] px-1.5 py-0.5 text-[14px] leading-none text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  className="press shrink-0 inline-flex size-8 items-center justify-center rounded-full text-[16px] leading-none text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                 >
                   ×
                 </button>
@@ -2937,7 +3042,7 @@ export function App() {
                     setSettingsFocusVision(true);
                     setSettingsOpen(true);
                   }}
-                  className="tx-surface h-8 px-3 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[12px] font-medium hover:opacity-90 cursor-pointer"
+                  className="press h-9 px-4 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
                 >
                   打开设置配置视觉模型
                 </button>
@@ -2954,7 +3059,7 @@ export function App() {
                         toast.info('已移除图片，可直接输入文字发送');
                       }
                     }}
-                    className="tx-surface h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    className="press h-9 px-4 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                   >
                     移除图片仅发文字
                   </button>
@@ -3029,13 +3134,30 @@ export function App() {
               setVisionDegradePrompt(null);
             }}
             onToggleVoiceRecord={handleToggleVoiceRecord}
-            onOpenPluginDock={() => {
-              setPluginDrawerTab('overview');
-              setPluginDrawerOpen(true);
-            }}
+            petEnabled={appearance.pet}
+            portraitUrl={activePortraitUrl}
+            faceRig={activeCharacter?.faceRig || null}
+            nightTheme={nightTheme}
+          />
+
+          <TabBar
+            active={activeTab}
+            onSelect={handleSelectTab}
+            inert={isFullscreenCall}
+            badges={{ settings: !textRouteReady && !offlineDemoActive }}
           />
         </div>
       </div>
+
+      <InteractMenu
+        open={interactOpen}
+        onClose={() => setInteractOpen(false)}
+        triggerRef={interactTriggerRef}
+        onAction={(id) => {
+          setInteractOpen(false);
+          handleAvatarInteract(id);
+        }}
+      />
 
       {/* Drawers & Modals */}
       <Suspense fallback={<p role="status" className="fixed bottom-4 left-4 right-4 z-40 mx-auto w-fit rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-sm">正在打开面板…</p>}>
@@ -3209,6 +3331,31 @@ export function App() {
         }}
       />}
       </Suspense>
+
+      <SideSheet
+        open={sideSheetOpen}
+        onOpenChange={setSideSheetOpen}
+        characters={characters}
+        activeCharacterId={activeCharId}
+        characterPhotoMap={characterPhotoMap}
+        onSelectCharacter={handleSelectCharacter}
+        onOpenCharacterStudio={() => {
+          setSideSheetOpen(false);
+          setCharDrawerOpen(true);
+        }}
+      />
+
+      <AppearanceSheet
+        open={appearanceOpen}
+        onOpenChange={setAppearanceOpen}
+        appearance={{ ...appearance, mode: appearanceMode }}
+        onChange={handleAppearanceChange}
+        feedbackSettings={feedbackPrefs}
+        onFeedbackChange={(patch) => setFeedbackPrefs(setFeedbackSettings(patch))}
+        portraitUrl={activePortraitUrl}
+        characterName={activeCharacter?.name || '小涛'}
+        autoPaletteReady={Boolean(autoPaletteVars)}
+      />
     </div>
   );
 }
