@@ -6,12 +6,32 @@ import { getSavedWsUrl, normalizeWsUrl } from './wsBackend.js';
 
 export const DEFAULT_LOCAL_VIDEO_HTTP_BASE = 'http://127.0.0.1:8000';
 
+export function isHostedSameOriginServer() {
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  const proto = String(window.location.protocol || '').toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  const host = String(window.location.hostname || '').toLowerCase();
+  const port = String(window.location.port || '');
+  if (!host || host.endsWith('.github.io')) return false;
+  // Local Vite dev (5173) and Vite preview (4173) are frontend-only static servers.
+  if ((host === '127.0.0.1' || host === 'localhost') && (port === '4173' || port === '5173')) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Derive HTTP(S) backend origin from the saved WS backend URL (e.g. ws://127.0.0.1:8000/ws/chat -> http://127.0.0.1:8000).
+ * When served directly by `server/app.py` (LAN IP or Cloudflare Tunnel), automatically uses `window.location.origin`.
  */
 export function resolveVideoHttpBase(rawWsOrHttpUrl = '') {
   const input = String(rawWsOrHttpUrl || '').trim() || getSavedWsUrl() || '';
-  if (!input) return DEFAULT_LOCAL_VIDEO_HTTP_BASE;
+  if (!input) {
+    if (isHostedSameOriginServer()) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return DEFAULT_LOCAL_VIDEO_HTTP_BASE;
+  }
 
   if (/^https?:\/\//i.test(input)) {
     try {

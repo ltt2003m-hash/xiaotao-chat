@@ -24,11 +24,13 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .asr_provider import BaseASRProvider, create_asr_provider_from_env
@@ -64,7 +66,9 @@ from .video_provider import (
 logger = logging.getLogger("xiaotao.gateway")
 
 GATEWAY_VERSION = "4.0.0"
-DEFAULT_CORS_ORIGIN_REGEX = r"^(https://[a-zA-Z0-9-]+\.github\.io|https?://(localhost|127\.0\.0\.1)(:\d+)?)$"
+DEFAULT_CORS_ORIGIN_REGEX = (
+    r"^(https://[a-zA-Z0-9-]+\.(github\.io|trycloudflare\.com)|https?://(localhost|127\.0\.0\.1)(:\d+)?)$"
+)
 _SECRET_KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 
 
@@ -239,6 +243,7 @@ def create_app(
     tts_provider: BaseTTSProvider | None = None,
     asr_provider: BaseASRProvider | None = None,
     video_provider: BaseVideoProvider | None = None,
+    static_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create and configure the Xiaotao V3/V4 FastAPI gateway application."""
     load_env_file()
@@ -247,6 +252,10 @@ def create_app(
     tts = tts_provider or create_tts_provider_from_env()
     asr = asr_provider or create_asr_provider_from_env()
     video = video_provider or create_video_provider_from_env()
+
+    serve_static_flag = (os.getenv("XIAOTAO_SERVE_STATIC", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}
+    resolved_dist_dir = static_dist_dir if static_dist_dir is not None else (Path(__file__).resolve().parent.parent / "dist")
+    static_ui_mounted = bool(serve_static_flag and resolved_dist_dir.is_dir() and (resolved_dist_dir / "index.html").is_file())
 
     application = FastAPI(
         title="Xiaotao V4 Full-Duplex Voice & Agent Gateway",
@@ -289,6 +298,7 @@ def create_app(
             "videoModel": video.model,
             "videoSlots": list(VIDEO_SLOTS),
             "videoGenerateEndpoint": "/api/video/generate",
+            "staticUiMounted": static_ui_mounted,
             "bargeInSupported": True,
             "inlineMultiMood": True,
             "safetyGuardrail": True,
@@ -306,6 +316,7 @@ def create_app(
             "ttsProvider": tts.name,
             "videoProvider": video.name,
             "videoEnabled": bool(video.enabled),
+            "staticUiMounted": static_ui_mounted,
             "supportsEmotionAsr": bool(asr.supports_emotion_asr),
             "onlineClients": sum(1 for c in active_connections if not c.closed),
             "providers": {
@@ -1187,6 +1198,23 @@ def create_app(
             state.closed = True
             active_connections.discard(state)
             await state.cancel_active_run(reason="disconnect", emit_aborted=False)
+
+    if static_ui_mounted:
+        index_html_path = resolved_dist_dir / "index.html"
+
+        @application.get("/", include_in_schema=False)
+        async def serve_frontend_index() -> Response:
+            return Response(
+                content=index_html_path.read_bytes(),
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        application.mount(
+            "/",
+            StaticFiles(directory=str(resolved_dist_dir), html=True),
+            name="xiaotao_frontend_dist",
+        )
 
     return application
 

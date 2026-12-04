@@ -1080,11 +1080,11 @@ export function App() {
       // Offline Interactive Demo Engine
       offlineDemoRef.current = createOfflineDemoEngine({ character: activeObj });
 
-      // WebSocket local 5060 Ti backend adapter
+      // WebSocket local / same-origin backend adapter
       wsAdapterRef.current = createWsBackendAdapter({
         wsUrl: getSavedWsUrl(),
         onConnectionChange: (st) => {
-          if (st?.state === 'connected') setWsStatus('已连接 5060 Ti 后端');
+          if (st?.state === 'connected') setWsStatus('已连接后端网关');
           else if (st?.state === 'connecting') setWsStatus('连接中...');
           else if (st?.state === 'error') setWsStatus('后端离线 · 可切直连');
           else setWsStatus(getWsBackendEnabled() ? '已配置' : '浏览器直连');
@@ -1096,6 +1096,37 @@ export function App() {
           }
         }
       });
+
+      // Zero-config same-origin backend auto-discovery (for LAN http://<ip>:8000 & Cloudflare Tunnel https://*.trycloudflare.com)
+      if (!getSavedWsUrl() && typeof window !== 'undefined' && window.location?.origin) {
+        const host = String(window.location.hostname || '').toLowerCase();
+        const port = String(window.location.port || '');
+        const proto = String(window.location.protocol || '').toLowerCase();
+        const isSameOriginHosted =
+          (proto === 'http:' || proto === 'https:') &&
+          Boolean(host) &&
+          !host.endsWith('.github.io') &&
+          !((host === '127.0.0.1' || host === 'localhost') && (port === '4173' || port === '5173'));
+
+        if (isSameOriginHosted) {
+          fetch(`${window.location.origin}/api/capabilities`, { method: 'GET' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((caps) => {
+              if (cancelled || !caps || caps.openAiCompatEndpoint !== '/v1/chat/completions') return;
+              const wsProto = proto === 'https:' ? 'wss:' : 'ws:';
+              const sameOriginWs = `${wsProto}//${window.location.host}/ws/chat`;
+              wsAdapterRef.current?.setUrl?.(sameOriginWs);
+              setWsUrlState(sameOriginWs);
+              if (caps.managedLlm) {
+                setWsEnabledState(true);
+                setWsStatus(`同源后端就绪（${caps.defaultModel || caps.llmProvider || 'LLM'}）`);
+              } else if (caps.videoEnabled) {
+                setWsStatus(`同源视频代理就绪（${caps.videoModel || caps.videoProvider}）`);
+              }
+            })
+            .catch(() => {});
+        }
+      }
 
       // Voice recorder with unified start/stop + auto-complete/auto-stop callbacks
       voiceRecRef.current = createVoiceRecorder({

@@ -1604,6 +1604,26 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret_key, redacted)
         self.assertIn("[REDACTED]", redacted)
 
+        # 4. Verify optional static dist/ hosting serves / while preserving /api/* routes
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dist_path = Path(tmpdir)
+            (dist_path / "index.html").write_text("<!doctype html><title>Xiaotao Same-Origin</title>", encoding="utf-8")
+            app_static = create_app(
+                llm_provider=MockLLMProvider(),
+                tts_provider=MockTTSProvider(),
+                video_provider=MockVideoProvider(polls_until_done=1),
+                static_dist_dir=dist_path,
+            )
+            st_root, _, root_bytes = await asgi_http_get(app_static, "/")
+            self.assertEqual(st_root, 200)
+            self.assertIn("Xiaotao Same-Origin", root_bytes.decode("utf-8"))
+            st_cap, _, cap_bytes = await asgi_http_get(app_static, "/api/capabilities")
+            self.assertEqual(st_cap, 200)
+            self.assertTrue(json.loads(cap_bytes.decode("utf-8"))["staticUiMounted"])
+
 
 if __name__ == "__main__":
     unittest.main()
