@@ -1577,6 +1577,13 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
             extract_video_url({"url": "/v1/media/clip.mp4"}, base_url="http://192.168.0.104:18611/v1"),
             "http://192.168.0.104:18611/v1/media/clip.mp4",
         )
+        self.assertEqual(
+            extract_video_url(
+                {"status": "completed", "data": [{"url": "/v1/media/list_clip.mp4"}]},
+                base_url="http://192.168.0.104:18611/v1",
+            ),
+            "http://192.168.0.104:18611/v1/media/list_clip.mp4",
+        )
 
         self.assertEqual(extract_task_id({"data": [{"task_id": "task_art_1"}]}), "task_art_1")
         self.assertEqual(extract_task_id({"id": "vid_mod_2", "status": "queued"}), "vid_mod_2")

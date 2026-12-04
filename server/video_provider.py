@@ -277,26 +277,39 @@ def extract_video_url(payload: Any, *, base_url: str = "") -> str:
     """Extract finished MP4/WebM URL from muse2api, APIMart, APIMODELS, APIPod, or generic task JSON."""
     if not isinstance(payload, dict):
         return ""
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    result = data.get("result") if isinstance(data.get("result"), dict) else (
-        payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    raw_data = payload.get("data")
+    data = raw_data if isinstance(raw_data, dict) else (
+        raw_data[0] if isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict) else {}
     )
-    output = data.get("output") if isinstance(data.get("output"), dict) else (
-        payload.get("output") if isinstance(payload.get("output"), dict) else {}
+    raw_result = data.get("result") if "result" in data else payload.get("result")
+    result = raw_result if isinstance(raw_result, dict) else (
+        raw_result[0] if isinstance(raw_result, list) and raw_result and isinstance(raw_result[0], dict) else {}
+    )
+    raw_output = data.get("output") if "output" in data else payload.get("output")
+    output = raw_output if isinstance(raw_output, dict) else (
+        raw_output[0] if isinstance(raw_output, list) and raw_output and isinstance(raw_output[0], dict) else {}
     )
     video_obj = data.get("video") if isinstance(data.get("video"), dict) else (
         payload.get("video") if isinstance(payload.get("video"), dict) else {}
     )
 
     videos_candidates: list[Any] = []
+    if isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], str):
+        videos_candidates.append(raw_data[0])
+    if isinstance(raw_output, str):
+        videos_candidates.append(raw_output)
+
     for container in (result, data, output, video_obj, payload):
-        vids = container.get("videos")
-        if isinstance(vids, list) and vids:
-            first = vids[0]
-            if isinstance(first, dict):
-                videos_candidates.extend([first.get("url"), first.get("video_url"), first.get("download_url")])
-            elif isinstance(first, str):
-                videos_candidates.append(first)
+        for list_key in ("videos", "data", "files", "assets", "media"):
+            items = container.get(list_key)
+            if isinstance(items, list) and items:
+                first = items[0]
+                if isinstance(first, dict):
+                    videos_candidates.extend(
+                        [first.get("url"), first.get("video_url"), first.get("download_url"), first.get("media_url")]
+                    )
+                elif isinstance(first, str):
+                    videos_candidates.append(first)
         videos_candidates.extend(
             [
                 container.get("video_url"),
