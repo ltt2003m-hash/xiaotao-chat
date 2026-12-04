@@ -1,5 +1,7 @@
 # HANDOFF.md — `xiaotao-chat` 前端嵌入与工程交接报告
 
+移动 Web App 发布候选的实现、测试结果和接手步骤见 [移动前端交接报告](./FRONTEND_HANDOFF.md)。下文记录 `main` 的 M1/M2 基线及原始引擎接口。
+
 > **仓库**：`https://github.com/ltt2003m-hash/xiaotao-chat`（分支：`main`）
 > **在线预览**：`https://ltt2003m-hash.github.io/xiaotao-chat/`
 > **当前里程碑**：已完成 **V4 Sprint 1 + Sprint 2 + M1 + M2**，配套 **45 条 4 层黑盒 E2E 测试套件**已 5/5 验签就绪。
