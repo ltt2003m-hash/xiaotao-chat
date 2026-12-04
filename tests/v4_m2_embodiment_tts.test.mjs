@@ -28,6 +28,7 @@ import {
 } from '../src/core/offlineDemoEngine.js';
 
 import { evaluateUserInputSafety } from '../src/core/safetyGuardrail.js';
+import { resolveConversationActivity } from '../src/ui-react/lib/conversationActivity.js';
 
 import {
   DEFAULT_FACE_RIG,
@@ -896,6 +897,21 @@ test('T14 | browserTts strips adversarial repeated unclosed [mood: tags in linea
 });
 
 // ---------------------------------------------------------------------------
+// Conversation status continues to reflect voice after the text stream ends.
+test('T15 | conversation status follows text, playback, and voice barge-in', () => {
+  const state = (overrides) => resolveConversationActivity(overrides).id;
+
+  assert.equal(state({ sendBusy: true }), 'preparing');
+  assert.equal(state({ isStreaming: true }), 'preparing');
+  assert.equal(state({ isStreaming: true, hasReplyText: true }), 'replying');
+  assert.equal(state({ isStreaming: false, isPlayingVoice: true }), 'speaking');
+  assert.equal(state({ isPlayingVoice: true, callState: 'recording' }), 'recording');
+  assert.equal(state({ callState: 'recognizing' }), 'recognizing');
+  assert.equal(state({ callState: 'listening', dreamRunning: true }), 'listening');
+  assert.equal(state({ dreamRunning: true }), 'dreaming');
+  assert.equal(state({}), 'idle');
+});
+
 // Runner
 // ---------------------------------------------------------------------------
 let passed = 0;

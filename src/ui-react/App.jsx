@@ -114,6 +114,7 @@ import { MemoryDreamDrawer } from './components/MemoryDreamDrawer.jsx';
 import { PluginDockDrawer } from './components/PluginDockDrawer.jsx';
 import { SettingsModal } from './components/SettingsModal.jsx';
 import { PluginSlotRenderer } from './plugins/PluginSlot.jsx';
+import { resolveConversationActivity } from './lib/conversationActivity.js';
 
 const THEME_STORAGE_KEY = 'companion_v4_theme';
 const AVATAR_MODE_STORAGE_KEY = 'companion_v4_avatar_mode';
@@ -298,6 +299,7 @@ export function App() {
 
   // Streaming & composer state
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isPlayingVoice, setIsPlayingVoice] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [liveSubtitle, setLiveSubtitle] = useState('');
   const [attachedVision, setAttachedVision] = useState(null);
@@ -944,12 +946,16 @@ export function App() {
 
       // Coordinated speaking state across both Web Audio LipSync (CosyVoice) & Browser TTS
       const syncHandsFreeSpeaking = (isNowSpeaking) => {
-        if (isNowSpeaking) {
+        if (cancelled) return;
+        const playing = Boolean(
+          isNowSpeaking ||
+            lipSyncRef.current?.isSpeaking?.() ||
+            browserTtsRef.current?.isSpeaking?.()
+        );
+        setIsPlayingVoice(playing);
+        if (playing) {
           handsFreeRef.current?.notifyPlaybackStart?.();
-        } else if (
-          !lipSyncRef.current?.isSpeaking?.() &&
-          !browserTtsRef.current?.isSpeaking?.()
-        ) {
+        } else {
           handsFreeRef.current?.notifyPlaybackEnd?.();
         }
       };
@@ -1510,6 +1516,7 @@ export function App() {
     // 1. Independent Crisis Safety Guardrail FIRST (NEVER blocked by Offline Demo, missing API key, or vision model)
     const safety = evaluateUserInputSafety(outgoingText);
     if (safety.triggered) {
+      setIsFullscreenCall(false);
       const userMsg = {
         id: createId('usr'),
         role: 'user',
@@ -2411,6 +2418,16 @@ export function App() {
     return `本轮上下文：${activeCharacter?.name || '角色'}人设 + 画像 ${userLen}字 + 记忆 ${memLen}字 + 最近 ${turnCount} 轮`;
   }, [activeCharacter?.name, memoryDocs, messages.length]);
 
+  const conversationActivity = resolveConversationActivity({
+    callState,
+    isRecordingVoice,
+    isPlayingVoice,
+    isStreaming,
+    hasReplyText: Boolean(streamingText),
+    sendBusy,
+    dreamRunning
+  });
+
   const enabledPluginCount = useMemo(
     () => plugins.filter((p) => p.enabled && p.status !== 'planned').length,
     [plugins]
@@ -2626,9 +2643,6 @@ export function App() {
           character={activeCharacter}
           avatarMode={avatarMode}
           avatarStatus={avatarStatus}
-          currentPose={currentPose}
-          currentExpr={currentExpr}
-          isStreaming={isStreaming}
           isFullscreenCall={false}
           isPetMode={true}
           nightTheme={nightTheme}
@@ -2672,12 +2686,14 @@ export function App() {
     >
       <Toaster
         position="top-center"
+        offset={isFullscreenCall ? { top: 64 } : undefined}
+        mobileOffset={isFullscreenCall ? { top: 64 } : undefined}
         theme={nightTheme ? 'dark' : 'light'}
         toastOptions={{ style: { borderRadius: '16px' } }}
       />
 
       {/* Minimal Top Bar */}
-      <header className="shrink-0 h-14 px-4 sm:px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-3 z-20">
+      <header inert={isFullscreenCall} className="shrink-0 h-14 px-4 sm:px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md flex items-center justify-between gap-3 z-20">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="h-8 w-8 rounded-[10px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-subtle)] shrink-0">
             <img
@@ -2726,7 +2742,7 @@ export function App() {
             aria-label="角色工坊"
             title="角色工坊"
             onClick={() => setCharDrawerOpen(true)}
-            className="tx-surface inline-flex items-center gap-1.5 h-10 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface inline-flex items-center justify-center gap-1.5 h-11 min-w-11 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <Users className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.7} />
             <span className="hidden sm:inline">角色工坊</span>
@@ -2740,7 +2756,7 @@ export function App() {
               setMemoryDrawerTab('hermes');
               setMemoryDrawerOpen(true);
             }}
-            className="tx-surface inline-flex items-center gap-1.5 h-10 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface inline-flex items-center justify-center gap-1.5 h-11 min-w-11 sm:h-9 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <BookOpen className="h-4 w-4 text-[var(--accent-main)]" strokeWidth={1.7} />
             <span className="hidden sm:inline">记忆与梦境</span>
@@ -2754,7 +2770,7 @@ export function App() {
             }}
             aria-label="连接与模型设置"
             title="连接与模型设置"
-            className="tx-surface relative inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+            className="tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
           >
             <Settings2 className="h-4 w-4" strokeWidth={1.7} />
             {!textRouteReady && !offlineDemoActive && (
@@ -2774,19 +2790,18 @@ export function App() {
           character={activeCharacter}
           avatarMode={avatarMode}
           avatarStatus={avatarStatus}
-          currentPose={currentPose}
-          currentExpr={currentExpr}
-          isStreaming={isStreaming}
+          conversationActivity={conversationActivity}
+          canInterrupt={sendBusy || isStreaming || isPlayingVoice}
           isFullscreenCall={isFullscreenCall}
           isPetMode={false}
           nightTheme={nightTheme}
           rainEnabled={rainEnabled}
           voiceOutputEnabled={voiceOutputEnabled}
           callState={callState}
-          liveSubtitle={liveSubtitle}
+          liveSubtitle={isStreaming || sendBusy ? streamingText : liveSubtitle}
           dreamRunning={dreamRunning}
           onSelectAvatarMode={(mode) => avatarMgrRef.current?.setMode(mode)}
-          onToggleFullscreenCall={(next) => setIsFullscreenCall(next)}
+          onToggleFullscreenCall={setIsFullscreenCall}
           onToggleNightTheme={() => setNightTheme((v) => !v)}
           onToggleRain={() => {
             const next = !rainEnabled;
@@ -2820,7 +2835,7 @@ export function App() {
           }
         />
 
-        <div className="flex flex-1 min-h-0 min-w-0 flex-col">
+        <div inert={isFullscreenCall} className="flex flex-1 min-h-0 min-w-0 flex-col">
           {visionDegradePrompt && (
             <div
               role="alert"
@@ -2883,6 +2898,7 @@ export function App() {
             messages={messages}
             streamingText={streamingText}
             isStreaming={isStreaming}
+            isPlayingVoice={isPlayingVoice}
             sendBusy={sendBusy}
             pendingCandidates={pendingCandidates}
             lateNightNudge={lateNightNudge}

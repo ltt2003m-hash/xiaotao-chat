@@ -35,6 +35,7 @@ export function TimelineChat({
   messages = [],
   streamingText = '',
   isStreaming = false,
+  isPlayingVoice = false,
   sendBusy = false,
   pendingCandidates = [],
   lateNightNudge = null,
@@ -74,6 +75,7 @@ export function TimelineChat({
   onOpenPluginDock
 }) {
   const [inputText, setInputText] = useState('');
+  const canStopPlayback = isStreaming || (isPlayingVoice && !inputText.trim() && !attachedVision);
   const [visionMenuOpen, setVisionMenuOpen] = useState(false);
   const scrollEndRef = useRef(null);
   const textareaRef = useRef(null);
@@ -671,7 +673,7 @@ export function TimelineChat({
                 aria-haspopup="dialog"
                 title="给 TA 看照片、拍一张或截取屏幕"
                 className={cn(
-                  'tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] cursor-pointer',
+                  'tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] cursor-pointer',
                   visionMenuOpen || attachedVision
                     ? 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
                     : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)]'
@@ -691,7 +693,7 @@ export function TimelineChat({
                 onClick={onOpenPluginDock}
                 aria-label="打开玩法与插件扩展坞"
                 title={`玩法与插件扩展坞（已启用 ${enabledPluginCount} / 共 ${pluginCount} 项）`}
-                className="tx-surface relative inline-flex h-9 w-9 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+                className="tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
               >
                 <Blocks className="h-4 w-4" strokeWidth={1.75} />
                 {enabledPluginCount > 0 && (
@@ -711,7 +713,7 @@ export function TimelineChat({
               onKeyDown={handleKeyDown}
               placeholder={`跟${character?.name || 'TA'}说点什么...`}
               aria-label="输入消息"
-              className="flex-1 max-h-[132px] resize-none bg-transparent py-2 px-1.5 text-[14.5px] leading-relaxed text-[var(--text-ink)] placeholder:text-[var(--text-muted)]/75 focus:outline-none"
+              className="flex-1 min-w-0 max-h-[132px] resize-none bg-transparent py-2 px-1.5 text-[14.5px] leading-relaxed text-[var(--text-ink)] placeholder:text-[var(--text-muted)]/75 focus:outline-none"
             />
 
             {/* Right controls: Voice + Send / Local Stop */}
@@ -723,7 +725,7 @@ export function TimelineChat({
                 aria-label={isRecordingVoice ? '结束录音并发送' : '语音输入'}
                 title={isRecordingVoice ? '再次点击结束并发送' : '语音输入'}
                 className={cn(
-                  'tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] cursor-pointer',
+                  'tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] cursor-pointer',
                   isRecordingVoice
                     ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
                     : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)]'
@@ -736,13 +738,13 @@ export function TimelineChat({
                 )}
               </button>
 
-              {isStreaming ? (
+              {canStopPlayback ? (
                 <button
                   type="button"
                   onClick={onStopStreaming}
-                  aria-label="立即停止回复"
-                  title="立即停止本轮回复"
-                  className="tx-surface inline-flex h-9 px-3 items-center gap-1.5 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[13px] font-medium hover:opacity-90 cursor-pointer"
+                  aria-label={isStreaming ? '立即停止回复' : '立即停止朗读'}
+                  title={isStreaming ? '立即停止本轮回复' : '立即停止朗读'}
+                  className="tx-surface inline-flex h-11 min-w-11 sm:h-9 px-3 items-center gap-1.5 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[13px] font-medium hover:opacity-90 cursor-pointer"
                 >
                   <Square className="h-3 w-3 fill-current" />
                   停止
@@ -752,7 +754,7 @@ export function TimelineChat({
                   type="submit"
                   disabled={!inputText.trim() && !attachedVision}
                   aria-label="发送消息"
-                  className="tx-surface inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-35 cursor-pointer"
+                  className="tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-35 cursor-pointer"
                 >
                   <ArrowUp className="h-4 w-4" strokeWidth={2} />
                 </button>

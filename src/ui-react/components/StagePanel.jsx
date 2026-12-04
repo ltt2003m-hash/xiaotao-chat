@@ -45,28 +45,33 @@ const MODE_OPTIONS = [
   { id: AVATAR_MODES.VRM_3D, label: '3D VRM' }
 ];
 
-const POSE_CAPTION = {
-  idle: '自然守候',
-  towel: '关切照料',
-  soft: '轻声柔哄'
-};
-
-const EXPR_CAPTION = {
-  neutral: '平静',
-  proud: '小得意',
-  blush: '微红耳根',
-  gentle: '温柔',
-  listen: '专注倾听'
-};
+function ConversationStatus({ activity }) {
+  return (
+    <span
+      role="status"
+      aria-atomic="true"
+      data-conversation-state={activity.id}
+      className="inline-flex min-w-0 items-center gap-1.5"
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          'h-1.5 w-1.5 shrink-0 rounded-full',
+          activity.id === 'idle' ? 'bg-current' : 'bg-[#57B4A5]'
+        )}
+      />
+      <span className="truncate">{activity.label}</span>
+    </span>
+  );
+}
 
 export function StagePanel({
   stageMountRef,
   character,
   avatarMode,
   avatarStatus,
-  currentPose,
-  currentExpr,
-  isStreaming,
+  conversationActivity,
+  canInterrupt,
   isFullscreenCall,
   isPetMode,
   nightTheme,
@@ -96,7 +101,6 @@ export function StagePanel({
   const fileInputRef = useRef(null);
   const sectionRef = useRef(null);
   const fullscreenTriggerRef = useRef(null);
-  const prevFocusRef = useRef(null);
   const wasFullscreenRef = useRef(false);
   const activity = resolveCharacterActivity(character);
 
@@ -104,7 +108,23 @@ export function StagePanel({
     if (!isFullscreenCall) return undefined;
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         onToggleFullscreenCall(false);
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const dialog = sectionRef.current;
+      if (!dialog) return;
+      const controls = Array.from(
+        dialog.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')
+      ).filter((control) => control.tabIndex >= 0 && control.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      const active = document.activeElement;
+      if (!first || active === dialog || !dialog.contains(active) ||
+          (e.shiftKey ? active === first : active === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -113,14 +133,9 @@ export function StagePanel({
 
   useEffect(() => {
     if (!wasFullscreenRef.current && isFullscreenCall) {
-      prevFocusRef.current = typeof document !== 'undefined' ? document.activeElement : null;
       sectionRef.current?.focus?.();
     } else if (wasFullscreenRef.current && !isFullscreenCall) {
-      const target =
-        prevFocusRef.current && prevFocusRef.current.isConnected
-          ? prevFocusRef.current
-          : fullscreenTriggerRef.current;
-      target?.focus?.();
+      fullscreenTriggerRef.current?.focus();
     }
     wasFullscreenRef.current = Boolean(isFullscreenCall);
   }, [isFullscreenCall]);
@@ -181,6 +196,7 @@ export function StagePanel({
   }
 
   const dockOverlayBelowStage = !isDesktop && !isFullscreenCall;
+  const showsStage = isDesktop || mobileExpanded || isFullscreenCall;
 
   return (
     <section
@@ -199,7 +215,7 @@ export function StagePanel({
         'relative flex flex-col shrink-0 w-full max-w-full',
         isFullscreenCall
           ? 'fixed inset-0 z-50 overflow-hidden bg-[var(--bg-stage)] focus:outline-none'
-          : 'overflow-visible lg:overflow-hidden lg:h-full lg:w-[44%] lg:min-w-[390px] lg:max-w-[520px] lg:p-4 lg:pr-2'
+          : 'overflow-visible lg:overflow-hidden lg:h-full lg:w-[44%] lg:min-w-[400px] lg:max-w-[520px] lg:p-4 lg:pr-2'
       )}
     >
       <input
@@ -231,23 +247,35 @@ export function StagePanel({
             !mobileExpanded && !isFullscreenCall && 'top-2.5'
           )}
         >
-          {/* Left: Character pill switcher */}
-          <button
-            type="button"
-            onClick={onOpenCharacterStudio}
-            className="pointer-events-auto relative after:content-[''] after:absolute after:-inset-y-1.5 after:inset-x-0 sm:after:inset-0 tx-surface inline-flex items-center gap-2 h-9 pl-2.5 pr-3 rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer max-w-[56%]"
-            title="切换或定制角色"
-          >
-            <span className="h-2 w-2 rounded-full bg-[var(--accent-main)] shrink-0" />
-            <span className="truncate text-[13px] font-semibold text-[var(--text-ink)]">
+          {isFullscreenCall ? (
+            <span className="min-w-0 truncate rounded-[10px] bg-black/65 px-3 py-2 text-[13px] font-semibold text-white">
               {character?.name || '小涛'}
             </span>
-            <Users className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
-          </button>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenCharacterStudio}
+                className="pointer-events-auto tx-surface inline-flex min-w-0 items-center gap-2 h-11 sm:h-9 pl-2.5 pr-3 rounded-full bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                title="切换或定制角色"
+              >
+                <span className="h-2 w-2 rounded-full bg-[var(--accent-main)] shrink-0" />
+                <span className="truncate text-[13px] font-semibold text-[var(--text-ink)]">
+                  {character?.name || '小涛'}
+                </span>
+                <Users className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.7} />
+              </button>
+              {!showsStage && (
+                <div className="min-w-0 rounded-[6px] bg-[var(--bg-surface)] px-2 py-1 text-[12px] text-[var(--text-ink)]">
+                  <ConversationStatus activity={conversationActivity} />
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Right: Mode switcher + compact actions */}
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            {(mobileExpanded || isFullscreenCall) && (
+          <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+            {showsStage && !isFullscreenCall && (
               <div
                 role="tablist"
                 aria-label="化身呈现模式"
@@ -277,7 +305,7 @@ export function StagePanel({
             )}
 
             {/* Voice Output (Browser TTS + Synthetic Lip-Sync) toggle */}
-            {(mobileExpanded || isFullscreenCall) && onToggleVoiceOutput && (
+            {showsStage && !isFullscreenCall && onToggleVoiceOutput && (
               <button
                 type="button"
                 data-voice-output-toggle="true"
@@ -286,7 +314,7 @@ export function StagePanel({
                 title={voiceOutputEnabled ? '关闭语音朗读' : '开启语音朗读与合成口型'}
                 aria-label={voiceOutputEnabled ? '关闭语音朗读' : '开启语音朗读'}
                 className={cn(
-                  "tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] backdrop-blur-md border shadow-[var(--shadow-card)] cursor-pointer",
+                  'tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] backdrop-blur-md border shadow-[var(--shadow-card)] cursor-pointer',
                   voiceOutputEnabled
                     ? 'border-transparent bg-[var(--accent-main)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]'
                     : 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/86 text-[var(--text-ink)] hover:bg-[var(--bg-surface)]'
@@ -301,38 +329,38 @@ export function StagePanel({
             )}
 
             {/* Quick single-photo / VRM upload */}
-            {(mobileExpanded || isFullscreenCall) && (
+            {showsStage && !isFullscreenCall && (
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title="上传 1 张照片秒变动态化身，或导入 .vrm 模型"
                 aria-label="上传照片或 VRM 模型"
-                className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                className="tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
             )}
 
-            {avatarMode === AVATAR_MODES.VRM_3D && (mobileExpanded || isFullscreenCall) && (
+            {avatarMode === AVATAR_MODES.VRM_3D && showsStage && !isFullscreenCall && (
               <button
                 type="button"
                 onClick={onResetVrmCamera}
                 title="重置 3D 视角"
                 aria-label="重置 3D 视角"
-                className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                className="tx-surface inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
             )}
 
-            {/* Muse-style Fullscreen Face-to-Face Call toggle */}
+            {/* The same button opens and closes the existing stage. */}
             <button
               ref={fullscreenTriggerRef}
               type="button"
               onClick={() => onToggleFullscreenCall(!isFullscreenCall)}
               title={isFullscreenCall ? '退出全屏面对面' : '全屏面对面模式'}
               aria-label={isFullscreenCall ? '退出全屏面对面' : '进入全屏面对面模式'}
-              className="tx-surface relative after:content-[''] after:absolute after:-inset-1.5 sm:after:inset-0 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
+              className="tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] hover:bg-[var(--bg-surface)] cursor-pointer"
             >
               {isFullscreenCall ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -347,7 +375,8 @@ export function StagePanel({
                 type="button"
                 onClick={() => setMobileExpanded((v) => !v)}
                 aria-label={mobileExpanded ? '收起舞台' : '展开舞台'}
-                className="lg:hidden tx-surface relative after:content-[''] after:absolute after:-inset-1.5 inline-flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
+                aria-expanded={mobileExpanded}
+                className="lg:hidden tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
               >
                 {mobileExpanded ? (
                   <ChevronUp className="h-4 w-4" strokeWidth={1.8} />
@@ -398,7 +427,7 @@ export function StagePanel({
           )}
 
           {/* Dynamic Plugin Slot: stage_overlay (Desktop / Fullscreen floating) */}
-          {!dockOverlayBelowStage && (mobileExpanded || isFullscreenCall) && stageOverlaySlot && (
+          {!dockOverlayBelowStage && showsStage && stageOverlaySlot && (
             <div
               data-slot-host="stage_overlay"
               className="pointer-events-none absolute top-14 left-3 right-3 z-20 flex flex-col gap-2 max-w-[380px]"
@@ -410,14 +439,21 @@ export function StagePanel({
 
         {/* Bottom overlay: Fullscreen Call controls OR Everyday Living Room status bar */}
         {isFullscreenCall ? (
-          <div className="absolute inset-x-0 bottom-0 z-20 px-6 pb-8 pt-6 flex flex-col items-center gap-4 safe-bottom">
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-6 flex flex-col items-center gap-3">
+            <div className="rounded-[6px] bg-black/65 px-2.5 py-1 text-[12px] text-white">
+              <ConversationStatus activity={conversationActivity} />
+            </div>
             {liveSubtitle && (
-              <div className="max-w-xl rounded-[16px] bg-black/52 backdrop-blur-md px-5 py-3 text-center text-[15px] leading-relaxed text-white/95 shadow-lg">
+              <div
+                data-call-subtitle
+                tabIndex={0}
+                className="pointer-events-auto clean-scroll max-h-[22dvh] max-w-xl overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-black/65 backdrop-blur-md px-5 py-3 text-center text-[15px] leading-relaxed text-white shadow-lg"
+              >
                 {liveSubtitle}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-center gap-3">
+            <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 sm:gap-3">
               <button
                 type="button"
                 onClick={onToggleHandsFreeCall}
@@ -462,11 +498,11 @@ export function StagePanel({
                 </button>
               )}
 
-              {isStreaming && (
+              {canInterrupt && (
                 <button
                   type="button"
                   onClick={onStopPlayback}
-                  className="tx-surface inline-flex items-center gap-1.5 h-12 px-5 rounded-[10px] bg-white/92 text-[#181A1E] text-[14px] font-medium shadow-lg cursor-pointer"
+                  className="tx-surface inline-flex items-center gap-1.5 h-12 px-4 rounded-[10px] bg-[var(--danger-main)] text-[var(--danger-ink)] text-[14px] font-medium shadow-lg cursor-pointer"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />
                   打断
@@ -475,41 +511,40 @@ export function StagePanel({
             </div>
           </div>
         ) : (
-          mobileExpanded && (
+          showsStage && (
             <div className="absolute inset-x-3 bottom-3 z-20 flex flex-col gap-2">
-              {/* Mobile-only compact mode switcher */}
-              <div className="flex sm:hidden items-center gap-1 self-start rounded-[10px] bg-black/42 backdrop-blur-md p-0.5">
-                {MODE_OPTIONS.map((opt) => {
-                  const active = avatarMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onSelectAvatarMode(opt.id)}
-                      className={cn(
-                        "tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:-inset-x-0.5 h-7 px-2.5 rounded-[6px] text-[11px] font-medium cursor-pointer",
-                        active ? 'bg-white text-[#181A1E]' : 'text-white/80'
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+              <div className="flex min-w-0 items-center justify-between gap-2 sm:hidden">
+                <div className="flex shrink-0 items-center gap-1 rounded-[10px] bg-black/60 backdrop-blur-md p-0.5">
+                  {MODE_OPTIONS.map((opt) => {
+                    const active = avatarMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onSelectAvatarMode(opt.id)}
+                        className={cn(
+                          "tx-surface relative after:content-[''] after:absolute after:-inset-y-2 after:inset-x-0 h-7 min-w-11 px-2.5 rounded-[6px] text-[11px] font-medium cursor-pointer",
+                          active ? 'bg-white text-[#181A1E]' : 'text-white'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex min-w-0 rounded-[6px] bg-black/65 px-2.5 py-1 text-[12px] text-white">
+                  <ConversationStatus activity={conversationActivity} />
+                </div>
               </div>
 
               {/* Character living-room status + calm stage utility controls */}
-              <div className="flex items-center justify-between gap-2 rounded-[16px] bg-black/42 backdrop-blur-md px-3 py-2 text-white">
-                <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-center gap-2 rounded-[16px] bg-black/65 backdrop-blur-md px-2 py-2 text-white sm:justify-between sm:px-3">
+                <div className="hidden min-w-0 flex-1 sm:block">
                   <div className="flex items-center gap-1.5 whitespace-nowrap truncate text-[11.5px] text-white/85">
                     <span className="rounded-[6px] bg-white/14 px-1.5 py-0.5 text-[10.5px] font-medium text-white shrink-0">
                       {String(activity.periodLabel || '').split('/')[0].trim()}
                     </span>
-                    <span className="truncate">{POSE_CAPTION[currentPose] || '守候'}</span>
-                    {currentExpr && currentExpr !== 'neutral' && (
-                      <span className="hidden sm:inline truncate text-white/75">
-                        （{EXPR_CAPTION[currentExpr] || currentExpr}）
-                      </span>
-                    )}
+                    <ConversationStatus activity={conversationActivity} />
                   </div>
                   <p className="mt-0.5 truncate text-[12px] sm:text-[12.5px] text-white/92">
                     {activity.activity}
@@ -533,7 +568,7 @@ export function StagePanel({
                     disabled={dreamRunning}
                     title="让 TA 睡一觉，运行 Dreaming 睡眠记忆巩固"
                     aria-label="睡眠记忆巩固"
-                    className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
+                    className="tx-surface inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 disabled:opacity-50 cursor-pointer"
                   >
                     <Sparkles
                       className={cn('h-3.5 w-3.5', dreamRunning && 'animate-pulse')}
@@ -547,7 +582,7 @@ export function StagePanel({
                     title={isCallActive ? '关闭免提语音通话' : '开启免提语音通话'}
                     aria-label="免提语音通话"
                     className={cn(
-                      "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
+                      'tx-surface inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer',
                       isCallActive
                         ? 'bg-[var(--danger-main)] text-[var(--danger-ink)]'
                         : 'bg-white/14 text-white hover:bg-white/24'
@@ -566,7 +601,7 @@ export function StagePanel({
                     title={rainEnabled ? '关闭窗外雨声' : '开启窗外雨声氛围'}
                     aria-label="切换窗外雨声"
                     className={cn(
-                      "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
+                      'tx-surface inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer',
                       rainEnabled
                         ? 'bg-[var(--accent-main)] text-[var(--accent-ink)]'
                         : 'bg-white/14 text-white hover:bg-white/24'
@@ -580,7 +615,7 @@ export function StagePanel({
                     onClick={onToggleNightTheme}
                     title={nightTheme ? '切回日间居室画布' : '切换深色伴眠画布'}
                     aria-label="切换日夜画布"
-                    className="tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
+                    className="tx-surface inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] bg-white/14 text-white hover:bg-white/24 cursor-pointer"
                   >
                     {nightTheme ? (
                       <Sun className="h-3.5 w-3.5" strokeWidth={1.8} />

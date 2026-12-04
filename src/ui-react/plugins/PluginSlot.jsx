@@ -109,7 +109,7 @@ function WatchTogetherStageToolbar({ ctx }) {
       aria-label={active ? '停止陪我看屏幕共享' : '开启陪我看屏幕共感'}
       aria-pressed={active}
       className={cn(
-        "tx-surface relative after:content-[''] after:absolute after:-inset-2 sm:after:inset-0 inline-flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer",
+        'tx-surface inline-flex h-11 w-11 sm:h-8 sm:w-8 items-center justify-center rounded-[10px] cursor-pointer',
         active
           ? 'bg-[var(--danger-main)] text-[var(--danger-ink)] hover:opacity-90'
           : 'bg-white/14 text-white hover:bg-white/24'
