@@ -75,12 +75,27 @@ DEFAULT_SLOT_PROMPTS: dict[str, str] = {
 }
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "muse2api": {
+        "base_url": "http://127.0.0.1:18610",
+        "submit_path": "/v1/videos",
+        "status_path": "/v1/videos/{task_id}",
+        "model": "muse-video",
+        "image_field": "image_url",
+        "size_field": "size",
+        "duration_default": 5,
+        "duration_min": 5,
+        "duration_max": 10,
+        "aspect_ratio_default": "9:16",
+        "allowed_aspect_ratios": ("9:16", "16:9"),
+        "include_resolution": False,
+    },
     "apimart": {
         "base_url": "https://api.apimart.ai",
         "submit_path": "/v1/videos/generations",
         "status_path": "/v1/tasks/{task_id}",
         "model": "muse-video-ext",
         "image_field": "image_urls",
+        "size_field": "aspect_ratio",
         "duration_default": 4,
         "duration_min": 2,
         "duration_max": 10,
@@ -94,6 +109,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "status_path": "/v1/video/generations/{task_id}",
         "model": "muse-video",
         "image_field": "image_url",  # First-frame mode: clip starts directly from uploaded portrait
+        "size_field": "aspect_ratio",
         "duration_default": 4,       # 4s request outputs a 5s 720p clip at $0.148
         "duration_min": 4,
         "duration_max": 20,
@@ -107,6 +123,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "status_path": "/v1/tasks/{task_id}",
         "model": "muse-video-i2v",
         "image_field": "image_url",
+        "size_field": "aspect_ratio",
         "duration_default": 5,
         "duration_min": 5,
         "duration_max": 10,
@@ -116,16 +133,17 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
     "custom": {
         "base_url": "",
-        "submit_path": "/v1/videos/generations",
-        "status_path": "/v1/tasks/{task_id}",
+        "submit_path": "/v1/videos",
+        "status_path": "/v1/videos/{task_id}",
         "model": "muse-video",
         "image_field": "image_url",
+        "size_field": "size",
         "duration_default": 5,
         "duration_min": 2,
         "duration_max": 20,
         "aspect_ratio_default": "9:16",
         "allowed_aspect_ratios": ("9:16", "16:9", "1:1", "4:3", "3:4", "3:2", "2:3"),
-        "include_resolution": True,
+        "include_resolution": False,
     },
 }
 
@@ -229,8 +247,34 @@ def normalize_task_status(raw_status: Any) -> str:
     return "queued"
 
 
-def extract_video_url(payload: Any) -> str:
-    """Extract finished MP4/WebM URL from APIMart, APIMODELS, APIPod, or generic task JSON."""
+def _is_local_or_lan_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "::1"} or host.endswith(".local") or host.endswith(".lan"):
+        return True
+    if host.startswith(("127.", "10.", "192.168.")):
+        return True
+    if host.startswith("172."):
+        parts = host.split(".")
+        if len(parts) == 4 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    return False
+
+
+def _join_api_url(base_url: str, path: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    rel = path if path.startswith("/") else f"/{path}"
+    if base.lower().endswith("/v1") and rel.lower().startswith("/v1/"):
+        base = base[:-3]
+    return f"{base}{rel}"
+
+
+def extract_video_url(payload: Any, *, base_url: str = "") -> str:
+    """Extract finished MP4/WebM URL from muse2api, APIMart, APIMODELS, APIPod, or generic task JSON."""
     if not isinstance(payload, dict):
         return ""
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -240,9 +284,12 @@ def extract_video_url(payload: Any) -> str:
     output = data.get("output") if isinstance(data.get("output"), dict) else (
         payload.get("output") if isinstance(payload.get("output"), dict) else {}
     )
+    video_obj = data.get("video") if isinstance(data.get("video"), dict) else (
+        payload.get("video") if isinstance(payload.get("video"), dict) else {}
+    )
 
     videos_candidates: list[Any] = []
-    for container in (result, data, output, payload):
+    for container in (result, data, output, video_obj, payload):
         vids = container.get("videos")
         if isinstance(vids, list) and vids:
             first = vids[0]
@@ -255,6 +302,8 @@ def extract_video_url(payload: Any) -> str:
                 container.get("video_url"),
                 container.get("videoUrl"),
                 container.get("download_url"),
+                container.get("media_url"),
+                container.get("file_url"),
                 container.get("url"),
             ]
         )
@@ -262,6 +311,10 @@ def extract_video_url(payload: Any) -> str:
     url = _first_nonempty_str(*videos_candidates)
     if url.startswith(("http://", "https://")):
         return url
+    if url.startswith("/") and base_url:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return urllib.parse.urljoin(f"{parsed.scheme}://{parsed.netloc}", url)
     return ""
 
 
@@ -430,7 +483,7 @@ class MockVideoProvider(BaseVideoProvider):
 
 
 class MuseVideoHttpProvider(BaseVideoProvider):
-    """HTTP async proxy for APIMart / APIMODELS / APIPod / Custom Muse Video endpoints."""
+    """HTTP async proxy for muse2api / APIMart / APIMODELS / APIPod / Custom Muse Video endpoints."""
 
     def __init__(
         self,
@@ -442,6 +495,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
         status_path: str,
         model: str,
         image_field: str = "image_url",
+        size_field: str = "aspect_ratio",
         duration_default: int = 4,
         duration_min: int = 2,
         duration_max: int = 20,
@@ -452,12 +506,13 @@ class MuseVideoHttpProvider(BaseVideoProvider):
     ) -> None:
         super().__init__()
         self.name = provider_name
-        self._api_key = api_key.strip()
+        self._api_key = (api_key or "").strip()
         self.base_url = _validate_http_url(base_url).rstrip("/")
         self.submit_path = submit_path if submit_path.startswith("/") else f"/{submit_path}"
         self.status_path = status_path if status_path.startswith("/") else f"/{status_path}"
         self.model = model.strip()
         self.image_field = image_field.strip() or "image_url"
+        self.size_field = size_field.strip() or "aspect_ratio"
         self.duration_default = int(duration_default)
         self.duration_min = int(duration_min)
         self.duration_max = int(duration_max)
@@ -465,7 +520,14 @@ class MuseVideoHttpProvider(BaseVideoProvider):
         self.allowed_aspect_ratios = allowed_aspect_ratios
         self.include_resolution = bool(include_resolution)
         self.timeout_sec = float(timeout_sec)
-        self.enabled = bool(self._api_key and self.base_url and self.model)
+        self.enabled = bool(self.base_url and self.model and (self._api_key or _is_local_or_lan_url(self.base_url)))
+
+    def resolve_submit_url(self) -> str:
+        return _join_api_url(self.base_url, self.submit_path)
+
+    def resolve_status_url(self, task_id: str) -> str:
+        safe_id = urllib.parse.quote(task_id, safe="")
+        return _join_api_url(self.base_url, self.status_path.format(task_id=safe_id))
 
     def build_submit_payload(
         self,
@@ -500,7 +562,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
             if self.allowed_aspect_ratios and req_ratio not in self.allowed_aspect_ratios:
                 req_ratio = self.aspect_ratio_default or self.allowed_aspect_ratios[0]
             if req_ratio:
-                body["aspect_ratio"] = req_ratio
+                body[self.size_field] = req_ratio
 
         return body
 
@@ -513,9 +575,10 @@ class MuseVideoHttpProvider(BaseVideoProvider):
         extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, Any]:
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
             "Accept": "application/json",
         }
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         if json_body is not None:
             headers["Content-Type"] = "application/json"
         if extra_headers:
@@ -567,11 +630,18 @@ class MuseVideoHttpProvider(BaseVideoProvider):
 
     async def _http_bytes(self, url: str) -> tuple[bytes, str]:
         safe_url = _validate_http_url(url)
+        dl_headers: dict[str, str] = {}
+        try:
+            if self._api_key and urllib.parse.urlparse(safe_url).netloc == urllib.parse.urlparse(self.base_url).netloc:
+                dl_headers["Authorization"] = f"Bearer {self._api_key}"
+        except Exception:
+            pass
+
         try:
             import httpx  # type: ignore
 
             async with httpx.AsyncClient(timeout=max(60.0, self.timeout_sec), follow_redirects=True) as client:
-                resp = await client.get(safe_url)
+                resp = await client.get(safe_url, headers=dl_headers)
                 if resp.status_code >= 400:
                     raise VideoProviderError(
                         sanitize_video_error(f"下载生成视频失败（HTTP {resp.status_code}）", self._api_key),
@@ -595,7 +665,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
             ) from exc
 
         def _sync_download() -> tuple[bytes, str]:
-            req = urllib.request.Request(safe_url, method="GET")
+            req = urllib.request.Request(safe_url, headers=dl_headers, method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=max(60.0, self.timeout_sec)) as resp:
                     data = resp.read(MAX_VIDEO_DOWNLOAD_BYTES + 1)
@@ -640,7 +710,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
             duration=duration,
             aspect_ratio=aspect_ratio,
         )
-        submit_url = f"{self.base_url}{self.submit_path}"
+        submit_url = self.resolve_submit_url()
         status_code, data = await self._http_json(
             "POST",
             submit_url,
@@ -672,7 +742,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
             or data.get("status")
             or "queued"
         )
-        video_url = extract_video_url(data)
+        video_url = extract_video_url(data, base_url=self.base_url)
         task = TrackedVideoTask(
             task_id=task_id,
             slot=slot,
@@ -695,12 +765,12 @@ class MuseVideoHttpProvider(BaseVideoProvider):
             return tracked
 
         safe_id = urllib.parse.quote(clean_id, safe="")
-        status_url = f"{self.base_url}{self.status_path.format(task_id=safe_id)}"
+        status_url = self.resolve_status_url(clean_id)
         status_code, data = await self._http_json("GET", status_url)
 
-        # APIMODELS compatibility fallback: if /v1/video/generations/{id} returns 404, try /v1/tasks/{id}
+        # Compatibility fallback if /v1/video/generations/{id} returns 404
         if status_code == 404 and "/tasks/" not in self.status_path:
-            fallback_url = f"{self.base_url}/v1/tasks/{safe_id}"
+            fallback_url = _join_api_url(self.base_url, f"/v1/tasks/{safe_id}")
             status_code, data = await self._http_json("GET", fallback_url)
 
         if status_code >= 400:
@@ -717,7 +787,7 @@ class MuseVideoHttpProvider(BaseVideoProvider):
         data_dict = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
         raw_status = data_dict.get("status") or (data.get("status") if isinstance(data, dict) else "")
         norm_status = normalize_task_status(raw_status)
-        video_url = extract_video_url(data)
+        video_url = extract_video_url(data, base_url=self.base_url)
         err_msg = ""
         if norm_status == "failed":
             err_msg = sanitize_video_error(extract_error_message(data) or "上游视频生成失败（不扣费，可重试）", self._api_key)
@@ -755,34 +825,37 @@ def create_video_provider_from_env() -> BaseVideoProvider:
     """Instantiate configured server-side Muse Video I2V provider from environment / server/.env."""
     provider_name = (os.getenv("XIAOTAO_VIDEO_PROVIDER", "") or "").strip().lower()
     api_key = (os.getenv("XIAOTAO_VIDEO_API_KEY", "") or "").strip()
+    raw_base_env = (os.getenv("XIAOTAO_VIDEO_BASE_URL", "") or "").strip()
 
     if provider_name == "mock":
         return MockVideoProvider()
 
     if not provider_name or provider_name == "none":
-        if not api_key:
+        if not api_key and not (raw_base_env and _is_local_or_lan_url(raw_base_env)):
             return DisabledVideoProvider()
-        # Infer default preset when user only sets XIAOTAO_VIDEO_API_KEY (+ optional BASE_URL)
-        raw_base = (os.getenv("XIAOTAO_VIDEO_BASE_URL", "") or "").lower()
-        if "apimodels" in raw_base:
+        raw_base_low = raw_base_env.lower()
+        if "apimodels" in raw_base_low:
             provider_name = "apimodels"
-        elif "apipod" in raw_base:
+        elif "apipod" in raw_base_low:
             provider_name = "apipod"
+        elif raw_base_env and _is_local_or_lan_url(raw_base_env):
+            provider_name = "muse2api"
         else:
             provider_name = "apimart"
 
-    if not api_key:
+    preset = PROVIDER_PRESETS.get(provider_name, PROVIDER_PRESETS["custom"])
+    base_url = raw_base_env or str(preset["base_url"]).strip()
+    if not base_url:
         return DisabledVideoProvider()
 
-    preset = PROVIDER_PRESETS.get(provider_name, PROVIDER_PRESETS["custom"])
-    base_url = (os.getenv("XIAOTAO_VIDEO_BASE_URL", "") or preset["base_url"]).strip()
-    if not base_url:
+    if not api_key and not _is_local_or_lan_url(base_url):
         return DisabledVideoProvider()
 
     submit_path = (os.getenv("XIAOTAO_VIDEO_SUBMIT_PATH", "") or preset["submit_path"]).strip()
     status_path = (os.getenv("XIAOTAO_VIDEO_STATUS_PATH", "") or preset["status_path"]).strip()
     model = (os.getenv("XIAOTAO_VIDEO_MODEL", "") or preset["model"]).strip()
     image_field = (os.getenv("XIAOTAO_VIDEO_IMAGE_FIELD", "") or preset["image_field"]).strip()
+    size_field = (os.getenv("XIAOTAO_VIDEO_SIZE_FIELD", "") or preset.get("size_field") or "aspect_ratio").strip()
 
     raw_dur = (os.getenv("XIAOTAO_VIDEO_DURATION", "") or "").strip()
     try:
@@ -804,6 +877,7 @@ def create_video_provider_from_env() -> BaseVideoProvider:
         status_path=status_path,
         model=model,
         image_field=image_field,
+        size_field=size_field,
         duration_default=dur_default,
         duration_min=int(preset["duration_min"]),
         duration_max=int(preset["duration_max"]),

@@ -121,7 +121,7 @@ export async function generateAvatarVideoSlot({
   duration = null,
   aspectRatio = '',
   pollIntervalMs = 4500,
-  maxWaitMs = 240000,
+  maxWaitMs = 480000,
   signal = null,
   onStatus = null
 } = {}) {

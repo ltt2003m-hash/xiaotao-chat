@@ -1559,6 +1559,25 @@ class GatewayTestSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p_mod["resolution"], "720p")
         self.assertNotIn("generate_audio", p_mod)
 
+        # Verify muse2api LAN gateway with trailing /v1 and empty key
+        m2a = MuseVideoHttpProvider(
+            provider_name="muse2api",
+            api_key="",
+            **{**PROVIDER_PRESETS["muse2api"], "base_url": "http://192.168.0.104:18611/v1"},
+        )
+        self.assertTrue(m2a.enabled)
+        self.assertEqual(m2a.resolve_submit_url(), "http://192.168.0.104:18611/v1/videos")
+        self.assertEqual(m2a.resolve_status_url("vid_1"), "http://192.168.0.104:18611/v1/videos/vid_1")
+        p_m2a = m2a.build_submit_payload(slot="idle", image_data_url="data:image/jpeg;base64,CCC")
+        self.assertEqual(p_m2a["model"], "muse-video")
+        self.assertEqual(p_m2a["image_url"], "data:image/jpeg;base64,CCC")
+        self.assertEqual(p_m2a["size"], "9:16")
+        self.assertEqual(p_m2a["duration"], 5)
+        self.assertEqual(
+            extract_video_url({"url": "/v1/media/clip.mp4"}, base_url="http://192.168.0.104:18611/v1"),
+            "http://192.168.0.104:18611/v1/media/clip.mp4",
+        )
+
         self.assertEqual(extract_task_id({"data": [{"task_id": "task_art_1"}]}), "task_art_1")
         self.assertEqual(extract_task_id({"id": "vid_mod_2", "status": "queued"}), "vid_mod_2")
         self.assertEqual(
