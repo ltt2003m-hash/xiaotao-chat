@@ -6,8 +6,9 @@ venv/
 .env
 server/.env
 
-# Local private planning docs
+# Local private planning & agent scratch dirs
 docs/
+.agents/
 .DS_Store
 
 # Build & Desktop Electron dependencies
