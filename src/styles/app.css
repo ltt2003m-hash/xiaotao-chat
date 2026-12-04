@@ -121,6 +121,17 @@
   --bg-stage: #FFF0C7;
 }
 
+[data-palette="oat"] {
+  --accent-fill: #C6B6A6;
+  --accent-fill-hi: #D5C7B9;
+  --accent-fill-ink: #2A1F1A;
+  --accent-main: #6E5D4F;
+  --accent-hover: #5A4B3F;
+  --accent-rgb: 198 182 166;
+  --pop: #FF7A59;
+  --bg-stage: #F2EAE2;
+}
+
 /* data-palette="auto" values are written inline on <html> from the portrait colour. */
 
 [data-theme="night"] {
@@ -532,13 +543,41 @@
   50% { transform: rotate(-12deg) translateY(3px) scale(1.01, 0.96); }
 }
 
-@keyframes pet-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95% { transform: scaleY(0.88); }
-}
 .pet-face {
-  animation: pet-blink 5.4s ease-in-out infinite;
-  transform-origin: 50% 40%;
+  transform-origin: 50% 42%;
+}
+
+@keyframes pet-lid-blink {
+  0%, 91%, 100% { opacity: 0; transform: scaleY(0.15); }
+  94.5%, 96% { opacity: 0.94; transform: scaleY(1); }
+}
+.pet-eyelid {
+  animation: pet-lid-blink 4.8s ease-in-out infinite;
+  transform-origin: 50% 0%;
+}
+.pet[data-state="sleep"] .pet-eyelid {
+  animation: none;
+  opacity: 0.82;
+  transform: scaleY(0.75);
+}
+
+.muse-header-fade {
+  background: linear-gradient(
+    to bottom,
+    var(--bg-canvas) 0%,
+    color-mix(in srgb, var(--bg-canvas) 78%, transparent) 62%,
+    transparent 100%
+  );
+}
+
+.shell-push {
+  transition-property: transform, border-radius, box-shadow;
+  transition-duration: 280ms;
+  transition-timing-function: var(--ease-out);
+}
+
+[data-vaul-drawer] {
+  animation-duration: 220ms !important;
 }
 
 @keyframes pet-dots {

@@ -1,14 +1,17 @@
 import React from 'react';
-import { Check, Sparkles } from 'lucide-react';
+import { Check } from 'lucide-react';
 import { ResponsiveDrawer } from './ResponsiveDrawer.jsx';
 import { AVATAR_SIZES, COLOR_MODES, PALETTES } from '../lib/appearance.js';
 import { cn } from '../lib/cn.js';
 import { haptic } from '../lib/feedback.js';
 
-function Section({ title, children }) {
+function Section({ title, right, children }) {
   return (
     <section className="space-y-2.5">
-      <h3 className="px-1 text-[12.5px] font-semibold text-[var(--text-muted)]">{title}</h3>
+      <div className="flex items-center justify-between px-1">
+        <h3 className="text-[12.5px] font-semibold text-[var(--text-muted)]">{title}</h3>
+        {right && <span className="text-[12px] font-semibold text-[var(--accent-main)]">{right}</span>}
+      </div>
       {children}
     </section>
   );
@@ -47,20 +50,55 @@ function Toggle({ label, hint, checked, onChange }) {
   );
 }
 
-/** Live mini preview of the chat skin in the current palette. */
-function SkinPreview({ portraitUrl, name }) {
+const PREVIEW_STAGE_HEIGHT = {
+  sm: 'h-[48px]',
+  md: 'h-[82px]',
+  lg: 'h-[116px]'
+};
+
+/** Vertical iPhone silhouette live preview reflecting palette, avatarSize, and Day/Night. */
+function IphoneSilhouettePreview({ portraitUrl, name, avatarSize }) {
   return (
-    <div className="stage-wallpaper overflow-hidden rounded-[24px] border border-[var(--border-hairline)] p-4">
-      <div className="flex items-center gap-2">
-        <img src={portraitUrl || './assets/xiaotao-idle.webp'} alt="" className="size-8 rounded-full border-2 border-[var(--accent-fill)] object-cover" />
-        <span className="text-[13px] font-bold text-[var(--text-ink)]">{name}</span>
-      </div>
-      <div className="mt-3 space-y-2">
-        <div className="w-fit max-w-[80%] rounded-[24px] rounded-bl-[6px] bg-[var(--bg-surface)] px-3.5 py-2 text-[13px] text-[var(--text-ink)] shadow-[var(--shadow-card)]">
-          今天也想见你～
+    <div className="flex justify-center py-1">
+      <div
+        data-appearance-preview="true"
+        aria-label="外观实时预览"
+        className="relative flex h-[256px] w-[164px] flex-col overflow-hidden rounded-[24px] border-[3px] border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 shadow-[var(--shadow-float)]"
+      >
+        {/* Dynamic Island pill */}
+        <div className="mx-auto mb-1.5 h-[10px] w-[42px] shrink-0 rounded-full bg-[var(--text-ink)]/85" />
+
+        {/* Live stage preview scaling with 小 / 中 / 大 */}
+        <div
+          className={cn(
+            'tx-surface stage-wallpaper relative w-full shrink-0 overflow-hidden rounded-[16px] border border-[var(--border-hairline)]',
+            PREVIEW_STAGE_HEIGHT[avatarSize] || PREVIEW_STAGE_HEIGHT.md
+          )}
+        >
+          <img
+            src={portraitUrl || './assets/xiaotao-idle.webp'}
+            alt={name}
+            className="h-full w-full object-cover object-top"
+          />
+          <span className="absolute bottom-1 left-1.5 rounded-full bg-[var(--bg-surface)]/85 px-1.5 py-0.5 text-[8.5px] font-bold text-[var(--text-ink)]">
+            {name}
+          </span>
         </div>
-        <div className="ml-auto w-fit max-w-[80%] rounded-[24px] rounded-br-[6px] bg-[var(--accent-fill)] px-3.5 py-2 text-[13px] font-medium text-[var(--accent-fill-ink)]">
-          我也是！
+
+        {/* Mini live bubbles */}
+        <div className="mt-2 flex flex-1 flex-col justify-end gap-1.5 overflow-hidden">
+          <div className="w-fit max-w-[85%] rounded-[10px] rounded-bl-[6px] bg-[var(--bg-surface)] px-2 py-1 text-[9.5px] text-[var(--text-ink)] shadow-[var(--shadow-card)]">
+            今天也想见你～
+          </div>
+          <div className="ml-auto w-fit max-w-[85%] rounded-[10px] rounded-br-[6px] bg-[var(--accent-fill)] px-2 py-1 text-[9.5px] font-semibold text-[var(--accent-fill-ink)]">
+            我也是！
+          </div>
+        </div>
+
+        {/* Mini pill composer */}
+        <div className="mt-2 flex h-5 shrink-0 items-center justify-between rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5">
+          <span className="h-1.5 w-12 rounded-full bg-[var(--border-strong)]" />
+          <span className="size-3 rounded-full bg-[var(--accent-fill)]" />
         </div>
       </div>
     </div>
@@ -78,6 +116,8 @@ export function AppearanceSheet({
   characterName = '小涛',
   autoPaletteReady = true
 }) {
+  const activePaletteMeta = PALETTES.find((p) => p.id === appearance.palette) || PALETTES[1];
+
   return (
     <ResponsiveDrawer
       open={open}
@@ -86,11 +126,18 @@ export function AppearanceSheet({
       subtitle="挑一个让你心情变好的颜色"
       widthClass="lg:w-[420px]"
     >
-      <div className="space-y-6 pb-2">
-        <SkinPreview portraitUrl={portraitUrl} name={characterName} />
+      <div className="space-y-5 pb-2">
+        <IphoneSilhouettePreview
+          portraitUrl={portraitUrl}
+          name={characterName}
+          avatarSize={appearance.avatarSize}
+        />
 
-        <Section title="主题色">
-          <div className="grid grid-cols-4 gap-y-3 sm:grid-cols-7">
+        <Section title="主题色" right={activePaletteMeta?.name}>
+          <div
+            data-swatch-bar="true"
+            className="flex items-center justify-between gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-2"
+          >
             {PALETTES.map((p) => {
               const selected = appearance.palette === p.id;
               const isAuto = p.id === 'auto';
@@ -100,37 +147,54 @@ export function AppearanceSheet({
                   type="button"
                   aria-pressed={selected}
                   aria-label={`主题色：${p.name}`}
+                  title={p.name}
                   disabled={isAuto && !autoPaletteReady}
                   onClick={() => {
                     haptic('tap');
                     onChange({ palette: p.id });
                   }}
-                  className="press flex flex-col items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] disabled:opacity-40 cursor-pointer"
+                  style={isAuto ? undefined : { backgroundColor: p.fill }}
+                  className={cn(
+                    'press relative inline-flex size-8 sm:size-9 shrink-0 items-center justify-center rounded-full disabled:opacity-40 cursor-pointer',
+                    selected
+                      ? 'border-2 border-[var(--text-ink)] ring-2 ring-[var(--accent-ring)] ring-offset-2 ring-offset-[var(--bg-canvas)]'
+                      : 'border border-[var(--border-hairline)]'
+                  )}
                 >
-                  <span
-                    className={cn(
-                      'relative inline-flex size-11 items-center justify-center rounded-full',
-                      selected && 'ring-[3px] ring-[var(--accent-ring)] ring-offset-2 ring-offset-[var(--bg-surface)]'
-                    )}
-                    style={isAuto ? undefined : { backgroundColor: p.fill }}
-                  >
-                    {isAuto && (
-                      <img src={portraitUrl || './assets/xiaotao-idle.webp'} alt="" className="size-11 rounded-full object-cover" />
-                    )}
-                    {isAuto && !selected && (
-                      <span className="absolute -bottom-0.5 -right-0.5 inline-flex size-5 items-center justify-center rounded-full border-2 border-[var(--bg-surface)] bg-[var(--text-ink)] text-[var(--bg-surface)]">
-                        <Sparkles className="size-2.5" strokeWidth={2.4} />
-                      </span>
-                    )}
-                    {selected && (
-                      <span className="absolute inset-0 inline-flex items-center justify-center rounded-full text-[var(--accent-fill-ink)]">
-                        <span className="inline-flex size-6 items-center justify-center rounded-full bg-[var(--bg-surface)] text-[var(--text-ink)] shadow-[0_2px_6px_rgba(0,0,0,0.15)]">
-                          <Check className="size-3.5" strokeWidth={3} />
-                        </span>
-                      </span>
-                    )}
-                  </span>
-                  <span className={cn(selected && 'font-semibold text-[var(--text-ink)]')}>{p.name}</span>
+                  {isAuto && (
+                    <img
+                      src={portraitUrl || './assets/xiaotao-idle.webp'}
+                      alt=""
+                      className="h-full w-full rounded-full object-cover object-top"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </Section>
+
+        <Section title="虚拟形象大小">
+          <div className="grid grid-cols-3 gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
+            {AVATAR_SIZES.map((s) => {
+              const selected = appearance.avatarSize === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => {
+                    haptic('tap');
+                    onChange({ avatarSize: s.id });
+                  }}
+                  className={cn(
+                    'press h-10 rounded-full text-[14px] font-semibold cursor-pointer',
+                    selected
+                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)] shadow-[0_6px_14px_-8px_rgb(var(--accent-rgb)/0.9)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                  )}
+                >
+                  {s.label}
                 </button>
               );
             })}
@@ -163,34 +227,7 @@ export function AppearanceSheet({
           </div>
         </Section>
 
-        <Section title="头像大小">
-          <div className="grid grid-cols-3 gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
-            {AVATAR_SIZES.map((s) => {
-              const selected = appearance.avatarSize === s.id;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => {
-                    haptic('tap');
-                    onChange({ avatarSize: s.id });
-                  }}
-                  className={cn(
-                    'press h-10 rounded-full text-[14px] font-semibold cursor-pointer',
-                    selected
-                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)] shadow-[0_6px_14px_-8px_rgb(var(--accent-rgb)/0.9)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
-                  )}
-                >
-                  {s.label}
-                </button>
-              );
-            })}
-          </div>
-        </Section>
-
-        <Section title="陪伴小反馈">
+        <Section title="陪伴触感与小宠">
           <div className="divide-y divide-[var(--border-hairline)] overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
             <Toggle
               label="输入框小分身"

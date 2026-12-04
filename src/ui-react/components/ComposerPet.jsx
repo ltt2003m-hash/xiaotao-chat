@@ -29,7 +29,6 @@ function useFaceCrop(faceRig, aspect) {
     const iod = Math.max(0.05, Math.hypot(re.x - le.x, (re.y - le.y) * aspect));
     const cx = (le.x + re.x) / 2;
     const cy = ((le.y + re.y) / 2) * 0.55 + mouth.y * 0.45;
-    // Face roughly spans 2.7× the inter-ocular distance; fill the circle with it.
     const scale = Math.min(6, Math.max(1.15, 1 / (iod * 2.7)));
     const imgH = scale * aspect;
     const px = scale > 1 ? (cx * scale - 0.5) / (scale - 1) : 0.5;
@@ -44,9 +43,18 @@ function useFaceCrop(faceRig, aspect) {
 
 /**
  * Q-mini version of the current character perched on the composer edge.
- * mood: idle | typing | thinking | sleep ; hopSignal increments on each send.
+ * Uses expressive SVG eyelid/squint overlays (never whole-circle scaleY squash)
+ * and tilts gently toward typing caret progress.
  */
-export function ComposerPet({ name = '小涛', portraitUrl, faceRig, mood = 'idle', hopSignal = 0 }) {
+export function ComposerPet({
+  name = '小涛',
+  portraitUrl,
+  faceRig,
+  mood = 'idle',
+  caretProgress = 0,
+  telemetry = null,
+  hopSignal = 0
+}) {
   const btnRef = useRef(null);
   const aspect = useImageAspect(portraitUrl);
   const crop = useFaceCrop(faceRig, aspect);
@@ -72,6 +80,8 @@ export function ComposerPet({ name = '小涛', portraitUrl, faceRig, mood = 'idl
 
   const state = transient || mood;
   const bubble = line || (mood === 'thinking' ? 'dots' : mood === 'sleep' ? 'zzz' : '');
+  const isHappy = state === 'hop' || state === 'squish' || Number(telemetry?.happySquint) >= 0.35;
+  const typingTiltDeg = state === 'typing' ? -5 + Math.min(1, Math.max(0, caretProgress)) * 10 : 0;
 
   return (
     <button
@@ -91,33 +101,57 @@ export function ComposerPet({ name = '小涛', portraitUrl, faceRig, mood = 'idl
         lineTimerRef.current = setTimeout(() => setLine(''), 1500);
         burstFromElement(btnRef.current, { kind: 'heart', count: 6, spread: 52 });
       }}
-      className="pet absolute -top-[32px] left-5 z-10 block size-[44px] cursor-pointer select-none"
+      className="pet absolute -top-[36px] left-5 z-10 block size-[42px] cursor-pointer select-none"
     >
-      <span className="pet-body relative block size-full">
+      <span
+        className="pet-body relative block size-full"
+        style={typingTiltDeg ? { transform: `rotate(${typingTiltDeg.toFixed(1)}deg)` } : undefined}
+      >
         <span
           aria-hidden="true"
-          className="pet-face block size-full overflow-hidden rounded-full border-[3px] border-[var(--bg-surface)] bg-[var(--bg-stage)] bg-no-repeat shadow-[0_8px_16px_-8px_rgb(var(--accent-rgb)/0.8)]"
+          className="pet-face relative block size-full overflow-hidden rounded-full border-[3px] border-[var(--bg-surface)] bg-[var(--bg-stage)] bg-no-repeat shadow-[0_8px_16px_-8px_rgb(var(--accent-rgb)/0.8)]"
           style={portraitUrl ? { backgroundImage: `url("${portraitUrl}")`, ...crop } : undefined}
-        />
-        {/* blush */}
-        <span aria-hidden="true" className="absolute left-[6px] top-[25px] h-[4.5px] w-[8px] rounded-full bg-[#FF7A9A] opacity-55" />
-        <span aria-hidden="true" className="absolute right-[6px] top-[25px] h-[4.5px] w-[8px] rounded-full bg-[#FF7A9A] opacity-55" />
+        >
+          {/* Expressive eyelid / happy squint micro-overlay (replaces scaleY circle squash) */}
+          <svg
+            data-pet-eyelid="true"
+            viewBox="0 0 100 100"
+            aria-hidden="true"
+            className="pet-eyelid pointer-events-none absolute inset-0 h-full w-full"
+          >
+            {isHappy ? (
+              <>
+                <path d="M 24 46 Q 34 36 44 46" fill="none" stroke="rgba(42,31,26,0.75)" strokeWidth="4.5" strokeLinecap="round" />
+                <path d="M 56 46 Q 66 36 76 46" fill="none" stroke="rgba(42,31,26,0.75)" strokeWidth="4.5" strokeLinecap="round" />
+              </>
+            ) : (
+              <>
+                <path d="M 25 44 Q 34 50 43 44" fill="none" stroke="rgba(42,31,26,0.68)" strokeWidth="4" strokeLinecap="round" />
+                <path d="M 57 44 Q 66 50 75 44" fill="none" stroke="rgba(42,31,26,0.68)" strokeWidth="4" strokeLinecap="round" />
+              </>
+            )}
+          </svg>
+        </span>
+
+        {/* rosy blush */}
+        <span aria-hidden="true" className="absolute left-[5px] top-[24px] h-[4.5px] w-[7.5px] rounded-full bg-[#FF7A9A] opacity-55" />
+        <span aria-hidden="true" className="absolute right-[5px] top-[24px] h-[4.5px] w-[7.5px] rounded-full bg-[#FF7A9A] opacity-55" />
         {/* paws gripping the composer edge */}
-        <span aria-hidden="true" className="absolute -bottom-[3px] left-[7px] h-[9px] w-[12px] rounded-full border-2 border-[var(--bg-surface)] bg-[var(--accent-fill)]" />
-        <span aria-hidden="true" className="absolute -bottom-[3px] right-[7px] h-[9px] w-[12px] rounded-full border-2 border-[var(--bg-surface)] bg-[var(--accent-fill)]" />
+        <span aria-hidden="true" className="absolute -bottom-[3px] left-[7px] h-[9px] w-[11px] rounded-full border-2 border-[var(--bg-surface)] bg-[var(--accent-fill)]" />
+        <span aria-hidden="true" className="absolute -bottom-[3px] right-[7px] h-[9px] w-[11px] rounded-full border-2 border-[var(--bg-surface)] bg-[var(--accent-fill)]" />
       </span>
 
       {bubble === 'zzz' ? (
         <span
           aria-hidden="true"
-          className="pet-zzz pointer-events-none absolute bottom-[30px] left-[38px] whitespace-nowrap text-[11px] font-bold tracking-wider text-[var(--accent-main)]"
+          className="pet-zzz pointer-events-none absolute bottom-[30px] left-[36px] whitespace-nowrap text-[11px] font-bold tracking-wider text-[var(--accent-main)]"
         >
           Zzz
         </span>
       ) : bubble ? (
         <span
           aria-hidden="true"
-          className="absolute bottom-[28px] left-[36px] inline-flex h-6 items-center whitespace-nowrap rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-semibold text-[var(--text-ink)] shadow-[var(--shadow-card)]"
+          className="absolute bottom-[28px] left-[34px] inline-flex h-6 items-center whitespace-nowrap rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-semibold text-[var(--text-ink)] shadow-[var(--shadow-card)]"
         >
           {bubble === 'dots' ? (
             <span className="inline-flex gap-[3px]">

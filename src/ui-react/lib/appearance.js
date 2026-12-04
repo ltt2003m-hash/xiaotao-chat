@@ -4,13 +4,14 @@
 const APPEARANCE_KEY = 'companion_v5_appearance';
 
 export const PALETTES = [
+  { id: 'auto', name: '角色取色', fill: null, main: null },
   { id: 'peach', name: '蜜桃汽水', fill: '#FF7A59', main: '#D73730' },
   { id: 'berry', name: '莓果奶昔', fill: '#FF5C93', main: '#D92D69' },
   { id: 'sky', name: '晴空汽水', fill: '#4D9BFF', main: '#1D63F0' },
   { id: 'taro', name: '香芋波波', fill: '#A78BFA', main: '#7647F0' },
   { id: 'mint', name: '薄荷苏打', fill: '#2ED3B7', main: '#0E7A69' },
   { id: 'lemon', name: '柠檬气泡', fill: '#FFC83D', main: '#9A5800' },
-  { id: 'auto', name: '角色取色', fill: null, main: null }
+  { id: 'oat', name: '燕麦奶昔', fill: '#C6B6A6', main: '#6E5D4F' }
 ];
 
 export const AVATAR_SIZES = [
@@ -144,18 +145,23 @@ function rgbToHsl(r, g, b) {
   return [h * 60, s, l];
 }
 
-/** Build a full palette from a single hue; deep "main" is darkened until white text >= 4.6:1. */
+/** Build a full palette from a single hue; both Day main (white ink) & Night fill (#0F1413 ink) >= 4.75:1. */
 export function paletteFromHue(hue) {
-  const fill = hslToRgb(hue, 0.86, 0.64);
-  const hi = hslToRgb(hue, 0.88, 0.72);
-  const ink = hslToRgb(hue, 0.7, 0.12);
-  let lightness = 0.46;
+  let fillL = 0.65;
+  let fill = hslToRgb(hue, 0.84, fillL);
+  while (contrast(fill, [15, 20, 19]) < 5.0 && fillL < 0.84) {
+    fillL += 0.02;
+    fill = hslToRgb(hue, 0.84, fillL);
+  }
+  const hi = hslToRgb(hue, 0.86, Math.min(0.88, fillL + 0.07));
+  const ink = hslToRgb(hue, 0.72, 0.11);
+  let lightness = 0.45;
   let main = hslToRgb(hue, 0.72, lightness);
-  while (contrast(main, [255, 255, 255]) < 4.6 && lightness > 0.18) {
+  while (contrast(main, [255, 255, 255]) < 4.75 && lightness > 0.16) {
     lightness -= 0.02;
     main = hslToRgb(hue, 0.72, lightness);
   }
-  const hover = hslToRgb(hue, 0.72, Math.max(0.14, lightness - 0.06));
+  const hover = hslToRgb(hue, 0.72, Math.max(0.12, lightness - 0.06));
   return {
     '--accent-fill': rgbToHex(fill),
     '--accent-fill-hi': rgbToHex(hi),
@@ -164,15 +170,15 @@ export function paletteFromHue(hue) {
     '--accent-hover': rgbToHex(hover),
     '--accent-rgb': fill.join(' '),
     '--pop': rgbToHex(hslToRgb(hue + 48, 0.9, 0.66)),
-    '--bg-stage': rgbToHex(hslToRgb(hue, 0.9, 0.93))
+    '--bg-stage': rgbToHex(hslToRgb(hue, 0.88, 0.93))
   };
 }
 
-/** Sample the most vivid hue from a portrait URL. Resolves null when it cannot be read. */
+/** Sample the most vivid hue from a portrait URL (works even on pastel portraits). */
 export function extractPaletteFromImage(url) {
   return new Promise((resolve) => {
     if (!url || typeof Image === 'undefined') {
-      resolve(null);
+      resolve(paletteFromHue(14));
       return;
     }
     const img = new Image();
@@ -190,8 +196,8 @@ export function extractPaletteFromImage(url) {
         for (let i = 0; i < data.length; i += 4) {
           if (data[i + 3] < 200) continue;
           const [h, s, l] = rgbToHsl(data[i], data[i + 1], data[i + 2]);
-          const weight = s * s * (1 - Math.abs(l - 0.55) * 1.6);
-          if (weight <= 0.02) continue;
+          const weight = (s * s + s * 0.12) * Math.max(0.18, 1 - Math.abs(l - 0.54) * 1.15);
+          if (weight <= 0.01) continue;
           const bin = bins[Math.floor(h / 20) % 18];
           const rad = (h * Math.PI) / 180;
           bin.w += weight;
@@ -199,17 +205,17 @@ export function extractPaletteFromImage(url) {
           bin.y += Math.sin(rad) * weight;
         }
         const best = bins.reduce((a, b) => (b.w > a.w ? b : a));
-        if (best.w < 0.4) {
-          resolve(null);
+        if (best.w < 0.05) {
+          resolve(paletteFromHue(14));
           return;
         }
         const hue = (Math.atan2(best.y, best.x) * 180) / Math.PI;
         resolve(paletteFromHue((hue + 360) % 360));
       } catch {
-        resolve(null);
+        resolve(paletteFromHue(14));
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => resolve(paletteFromHue(14));
     img.src = url;
   });
 }

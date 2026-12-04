@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Camera,
   Check,
+  CornerUpLeft,
   HeartHandshake,
   Image as ImageIcon,
   ImagePlus,
@@ -18,6 +19,7 @@ import {
   Upload,
   X
 } from 'lucide-react';
+import { evaluateUserInputSafety } from '../../core/safetyGuardrail.js';
 import { cn } from '../lib/cn.js';
 import { feedback, haptic } from '../lib/feedback.js';
 import { ComposerPet } from './ComposerPet.jsx';
@@ -51,6 +53,9 @@ const SEPARATOR_GAP_MS = 5 * 60 * 1000;
 const chipClass =
   'press inline-flex items-center h-9 px-3.5 rounded-full border border-dashed border-[var(--accent-ring)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] hover:border-solid disabled:opacity-50 cursor-pointer';
 
+const inBubbleQuickReplyClass =
+  'press flex w-full items-center justify-between gap-2 rounded-[16px] border border-dashed border-[var(--accent-ring)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-left text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] hover:border-solid disabled:opacity-50 cursor-pointer';
+
 const ghostPillClass =
   'press inline-flex items-center gap-1.5 h-10 px-4 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer';
 
@@ -73,8 +78,6 @@ export function TimelineChat({
   attachedVision = null,
   isRecordingVoice = false,
   voiceInterimText = '',
-  pluginCount = 0,
-  enabledPluginCount = 0,
   composerDockSlot = null,
   checkinCard = null,
   showFirstRunWelcome = false,
@@ -86,6 +89,7 @@ export function TimelineChat({
   petEnabled = true,
   portraitUrl = '',
   faceRig = null,
+  avatarTelemetry = null,
   nightTheme = false,
   onStartOfflineDemo,
   onQuickUploadPhoto,
@@ -105,12 +109,15 @@ export function TimelineChat({
   onCaptureVisionCamera,
   onCaptureVisionScreen,
   onClearVision,
-  onToggleVoiceRecord
+  onToggleVoiceRecord,
+  onTypingChange
 }) {
   const [inputText, setInputText] = useState('');
   const canStopPlayback = isStreaming || (isPlayingVoice && !inputText.trim() && !attachedVision);
   const [visionMenuOpen, setVisionMenuOpen] = useState(false);
   const [hopSignal, setHopSignal] = useState(0);
+  const [quotedMsg, setQuotedMsg] = useState(null);
+  const [tappedMsgId, setTappedMsgId] = useState(null);
   const scrollEndRef = useRef(null);
   const textareaRef = useRef(null);
   const photoInputRef = useRef(null);
@@ -136,6 +143,17 @@ export function TimelineChat({
       setInputText(voiceInterimText);
     }
   }, [voiceInterimText]);
+
+  useEffect(() => {
+    if (!quotedMsg) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setQuotedMsg(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [quotedMsg]);
 
   useEffect(() => {
     if (!visionMenuOpen) return undefined;
@@ -177,11 +195,19 @@ export function TimelineChat({
     e?.preventDefault?.();
     const cleaned = inputText.trim();
     if (!cleaned && !attachedVision) return;
-    onSendMessage(cleaned);
+    const safety = evaluateUserInputSafety(cleaned);
+    const payload = quotedMsg && !safety.triggered
+      ? `（回复「${quotedMsg.snippet}」）\n${cleaned}`
+      : cleaned;
+    onSendMessage(payload);
     setInputText('');
+    setQuotedMsg(null);
     setVisionMenuOpen(false);
-    haptic('success');
-    setHopSignal((n) => n + 1);
+    onTypingChange?.(false, 0);
+    if (!safety.triggered) {
+      haptic('success');
+      setHopSignal((n) => n + 1);
+    }
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
@@ -207,6 +233,20 @@ export function TimelineChat({
     if (file) onQuickUploadPhoto?.(file);
   };
 
+  const handleStartQuote = (msg) => {
+    const raw = String(msg?.content || '').replace(/\s+/g, ' ').trim();
+    const snippet = raw.length > 36 ? `${raw.slice(0, 36)}…` : raw;
+    setQuotedMsg({
+      id: msg.id,
+      sender: msg.role === 'user' ? '自己' : charName,
+      snippet: snippet || '上一条消息'
+    });
+    setTappedMsgId(null);
+    haptic('soft');
+    textareaRef.current?.focus?.();
+  };
+
+  const caretProgress = Math.min(1, inputText.length / 40);
   const petMood =
     (isStreaming && !streamingText) || sendBusy
       ? 'thinking'
@@ -216,23 +256,22 @@ export function TimelineChat({
           ? 'sleep'
           : 'idle';
 
-  const hasComposerCard = Boolean(unconfiguredPrompt || attachedVision);
-
   let lastTs = 0;
+  let lastRole = null;
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col bg-[var(--bg-canvas)]">
+    <div className="flex flex-1 min-h-0 min-w-0 flex-col bg-[var(--bg-canvas)]">
       {/* Scrollable Continuous Living Timeline */}
       <main
         aria-live="polite"
-        className="clean-scroll flex-1 overflow-y-auto px-4 sm:px-6 pt-3 pb-3"
+        className="clean-scroll flex-1 overflow-y-auto overflow-x-hidden px-4 sm:px-6 pt-3 pb-3"
       >
-        <div className="mx-auto max-w-[680px] space-y-3">
+        <div className="mx-auto max-w-[680px] min-w-0">
           {/* First-run welcome card (unconfigured & not yet in offline demo) */}
           {showFirstRunWelcome && (
             <div
               data-first-run-welcome="true"
-              className="relative overflow-hidden rounded-[24px] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-[var(--shadow-card)]"
+              className="relative mb-3 overflow-hidden rounded-[24px] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-[var(--shadow-card)]"
             >
               <span
                 aria-hidden="true"
@@ -303,7 +342,7 @@ export function TimelineChat({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-                className="flex items-center justify-between gap-3 rounded-[16px] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)]"
+                className="mb-3 flex items-center justify-between gap-3 rounded-[16px] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)]"
               >
                 <div className="flex items-center gap-2.5">
                   <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent-main)]">
@@ -325,7 +364,7 @@ export function TimelineChat({
             )}
           </AnimatePresence>
 
-          {/* Direct-entry Daily Check-in Card (?action=checkin) */}
+          {/* Direct-entry Daily Check-in Bubble (?action=checkin) with Muse full-width dashed quick-reply rows */}
           <AnimatePresence>
             {checkinCard && (
               <motion.div
@@ -334,58 +373,68 @@ export function TimelineChat({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -6 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-                className="rounded-[24px] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
+                className="mb-3 flex flex-col items-start"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--text-ink)]">
-                    <span className="inline-flex size-7 items-center justify-center rounded-full bg-[var(--accent-fill)] text-[var(--accent-fill-ink)]">
-                      <Sparkles className="h-3.5 w-3.5" strokeWidth={2.2} />
-                    </span>
-                    <span>{checkinCard.title || '每日打卡'}</span>
+                <div className="w-full max-w-[92%] sm:max-w-[82%] rounded-[24px] rounded-bl-[6px] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--text-ink)]">
+                      <span className="inline-flex size-7 items-center justify-center rounded-full bg-[var(--accent-fill)] text-[var(--accent-fill-ink)]">
+                        <Sparkles className="h-3.5 w-3.5" strokeWidth={2.2} />
+                      </span>
+                      <span>{checkinCard.title || '每日打卡'}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onDismissCheckinCard}
+                      aria-label="收起打卡卡片"
+                      className="press inline-flex size-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" strokeWidth={2} />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={onDismissCheckinCard}
-                    aria-label="收起打卡卡片"
-                    className="press inline-flex size-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
-                  >
-                    <X className="h-4 w-4" strokeWidth={2} />
-                  </button>
+                  <p className="text-[14px] leading-relaxed text-[var(--text-ink)]">
+                    {checkinCard.message}
+                  </p>
+                  {Array.isArray(checkinCard.quickReplies) && checkinCard.quickReplies.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="px-1 text-[11px] font-medium text-[var(--text-muted)]">
+                        点一下就可以
+                      </div>
+                      {checkinCard.quickReplies.map((reply) => (
+                        <button
+                          key={reply}
+                          type="button"
+                          data-in-bubble-quick-reply="true"
+                          onClick={() => {
+                            haptic('tap');
+                            onSelectCheckinReply?.(reply);
+                          }}
+                          className={inBubbleQuickReplyClass}
+                        >
+                          <span className="truncate">{reply}</span>
+                          <ArrowUp className="h-3.5 w-3.5 shrink-0 rotate-45 text-[var(--accent-main)]" strokeWidth={2.2} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <p className="text-[14px] leading-relaxed text-[var(--text-ink)]">
-                  {checkinCard.message}
-                </p>
-                {Array.isArray(checkinCard.quickReplies) && checkinCard.quickReplies.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-0.5">
-                    {checkinCard.quickReplies.map((reply) => (
-                      <button
-                        key={reply}
-                        type="button"
-                        onClick={() => {
-                          haptic('tap');
-                          onSelectCheckinReply?.(reply);
-                        }}
-                        className={chipClass}
-                      >
-                        {reply}
-                      </button>
-                    ))}
-                  </div>
-                )}
               </motion.div>
             )}
           </AnimatePresence>
 
-          {/* Timeline Messages */}
+          {/* Timeline Messages with 6px intra-group rhythm */}
           {messages.map((msg) => {
             const ts = Number(msg.ts) || 0;
             const showSeparator = ts > 0 && (lastTs === 0 || ts - lastTs > SEPARATOR_GAP_MS);
             if (ts > 0) lastTs = ts;
+            const sameRoleTight = !showSeparator && lastRole === msg.role && msg.kind !== 'safety_crisis' && msg.kind !== 'dream_note';
+            lastRole = msg.kind === 'safety_crisis' || msg.kind === 'dream_note' ? null : msg.role;
+
             const separator = showSeparator ? (
               <div
                 key={`sep-${msg.id}`}
                 aria-hidden="true"
-                className="flex justify-center pt-1"
+                className="flex justify-center pt-2 pb-1.5"
               >
                 <span className="tabular-nums text-[11px] font-medium text-[var(--text-muted)]">
                   {formatSeparator(ts)}
@@ -401,7 +450,7 @@ export function TimelineChat({
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-                    className="rounded-[16px] border border-[var(--safety-border)] bg-[var(--safety-bg)] p-4 space-y-3"
+                    className="mt-3 rounded-[16px] border border-[var(--safety-border)] bg-[var(--safety-bg)] p-4 space-y-3"
                   >
                     <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--text-ink)]">
                       <HeartHandshake className="h-4 w-4 shrink-0 text-[var(--accent-main)]" strokeWidth={1.8} />
@@ -439,12 +488,20 @@ export function TimelineChat({
               return (
                 <React.Fragment key={msg.id}>
                   {separator}
-                  <div className="mx-auto max-w-md rounded-[24px] bg-[var(--bg-surface)] px-5 py-3.5 text-center shadow-[var(--shadow-card)]">
-                    <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--accent-main)]">
-                      <MoonStar className="h-3.5 w-3.5" strokeWidth={2} />
-                      睡醒短笺 · 记忆已巩固
+                  <div
+                    data-action-status-card="true"
+                    className="mt-3 mx-auto max-w-md rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--accent-main)]">
+                        <MoonStar className="h-3.5 w-3.5" strokeWidth={2} />
+                        <span>睡醒短笺 · 记忆已巩固</span>
+                      </div>
+                      <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-main)]">
+                        已完成
+                      </span>
                     </div>
-                    <p className="mt-2 text-[14px] leading-relaxed text-[var(--text-ink)]">
+                    <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--text-ink)]">
                       “{msg.content}”
                     </p>
                   </div>
@@ -453,6 +510,7 @@ export function TimelineChat({
             }
 
             const isUser = msg.role === 'user';
+            const showActionBar = tappedMsgId === msg.id;
 
             return (
               <React.Fragment key={msg.id}>
@@ -461,11 +519,16 @@ export function TimelineChat({
                   initial={{ opacity: 0, y: 8, scale: 0.98 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   transition={{ type: 'spring', stiffness: 380, damping: 28 }}
-                  className={cn('flex flex-col', isUser ? 'items-end' : 'items-start')}
+                  className={cn(
+                    'group flex flex-col min-w-0',
+                    sameRoleTight ? 'mt-1.5' : 'mt-3',
+                    isUser ? 'items-end' : 'items-start'
+                  )}
                 >
                   <div
+                    onClick={() => setTappedMsgId((cur) => (cur === msg.id ? null : msg.id))}
                     className={cn(
-                      'max-w-[84%] sm:max-w-[78%] rounded-[24px] px-4 py-2.5 text-[15px] leading-[1.62] whitespace-pre-wrap break-words',
+                      'max-w-[84%] sm:max-w-[78%] min-w-0 rounded-[24px] px-4 py-2.5 text-[15px] leading-[1.62] whitespace-pre-wrap break-words [overflow-wrap:anywhere]',
                       isUser
                         ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)] rounded-br-[6px] font-medium'
                         : 'bg-[var(--bg-surface)] text-[var(--text-ink)] shadow-[var(--shadow-card)] rounded-bl-[6px]'
@@ -480,20 +543,41 @@ export function TimelineChat({
                     )}
                     <span>{msg.content}</span>
                   </div>
-                  {!isUser && msg.isProactiveWhisper && (
-                    <div className="mt-1 flex items-center gap-1.5 px-1">
+
+                  <div
+                    className={cn(
+                      'mt-1 flex items-center gap-1.5 px-1',
+                      isUser ? 'flex-row-reverse' : 'flex-row'
+                    )}
+                  >
+                    {!isUser && msg.isProactiveWhisper && (
                       <span
                         data-proactive-whisper-badge="true"
                         className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-main)]"
                       >
                         轻声搭话
                       </span>
-                      <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
-                        {charName}
-                        {msg.ts ? ` · ${formatMsgTime(msg.ts)}` : ''}
-                      </span>
-                    </div>
-                  )}
+                    )}
+                    <button
+                      type="button"
+                      data-quote-reply-trigger="true"
+                      aria-label="引用回复"
+                      title="引用这条消息回复"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleStartQuote(msg);
+                      }}
+                      className={cn(
+                        'press inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer',
+                        showActionBar
+                          ? 'opacity-100'
+                          : 'opacity-65 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100'
+                      )}
+                    >
+                      <CornerUpLeft className="size-3" strokeWidth={2} />
+                      回复
+                    </button>
+                  </div>
                 </motion.div>
               </React.Fragment>
             );
@@ -501,8 +585,8 @@ export function TimelineChat({
 
           {/* Streaming live assistant bubble */}
           {isStreaming && (
-            <div className="flex flex-col items-start">
-              <div className="max-w-[84%] sm:max-w-[78%] rounded-[24px] rounded-bl-[6px] bg-[var(--bg-surface)] px-4 py-2.5 text-[15px] leading-[1.62] text-[var(--text-ink)] shadow-[var(--shadow-card)] whitespace-pre-wrap break-words">
+            <div className="mt-3 flex flex-col items-start min-w-0">
+              <div className="max-w-[84%] sm:max-w-[78%] min-w-0 rounded-[24px] rounded-bl-[6px] bg-[var(--bg-surface)] px-4 py-2.5 text-[15px] leading-[1.62] text-[var(--text-ink)] shadow-[var(--shadow-card)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                 {streamingText || (
                   <span className="inline-flex items-center gap-1 py-1.5" aria-label="正在回应...">
                     <span className="pet-dot size-[7px] rounded-full bg-[var(--accent-fill)]" />
@@ -516,7 +600,7 @@ export function TimelineChat({
 
           {/* Offline Demo Beat 2: tappable chips triggering real 1-Tap Hermes Memory Candidates */}
           {offlineDemoActive && !isStreaming && offlineDemoBeat === 2 && offlineDemoChips.length > 0 && (
-            <div data-offline-demo-beat="2" className="space-y-2 pt-1">
+            <div data-offline-demo-beat="2" className="mt-3 space-y-2 pt-1">
               <div className="flex items-center gap-2 px-1">
                 <span className="rounded-full bg-[var(--accent-fill)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--accent-fill-ink)]">
                   第 2 步 · 记忆提取
@@ -549,7 +633,7 @@ export function TimelineChat({
           {offlineDemoActive && !isStreaming && offlineDemoBeat === 3 && (
             <div
               data-offline-demo-beat="3"
-              className="rounded-[24px] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
+              className="mt-3 rounded-[24px] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] space-y-2.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--text-ink)]">
@@ -590,7 +674,7 @@ export function TimelineChat({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4, scale: 0.97 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 30 }}
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-[24px] bg-[var(--bg-surface)] py-2 pl-2 pr-2 shadow-[var(--shadow-card)]"
+                className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-[24px] bg-[var(--bg-surface)] py-2 pl-2 pr-2 shadow-[var(--shadow-card)]"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent-main)]">
@@ -631,7 +715,7 @@ export function TimelineChat({
       {/* Floating pill composer */}
       <footer className="shrink-0 px-3 sm:px-6 pb-2 pt-1 bg-[var(--bg-canvas)]">
         <div className="mx-auto max-w-[680px] relative">
-          {/* Calm unconfigured prompt banner (never slams modal or strands orphan user bubble) */}
+          {/* Calm unconfigured prompt banner */}
           {unconfiguredPrompt && (
             <div
               role="status"
@@ -705,6 +789,30 @@ export function TimelineChat({
             </div>
           )}
 
+          {/* Muse quote-reply context strip (strictly cleared above ComposerPet perch) */}
+          {quotedMsg && (
+            <div
+              data-quote-banner="true"
+              className="mb-2 flex items-center justify-between gap-2 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2 shadow-[var(--shadow-card)]"
+            >
+              <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
+                <CornerUpLeft className="size-3.5 shrink-0 text-[var(--accent-main)]" strokeWidth={2.2} />
+                <span className="shrink-0 font-semibold text-[var(--accent-main)]">
+                  正在回复 {quotedMsg.sender}
+                </span>
+                <span className="truncate text-[var(--text-muted)]">{quotedMsg.snippet}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuotedMsg(null)}
+                aria-label="取消引用"
+                className="press inline-flex size-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+              >
+                <X className="size-3.5" strokeWidth={2.2} />
+              </button>
+            </div>
+          )}
+
           <input
             ref={photoInputRef}
             type="file"
@@ -713,8 +821,8 @@ export function TimelineChat({
             onChange={handlePhotoFile}
           />
 
-          {/* Q-mini pet perched on the composer edge */}
-          <div className={cn('relative', petEnabled && 'mt-8')}>
+          {/* Q-mini pet perched on the composer edge (40px reserved clearance above composer) */}
+          <div className={cn('relative', petEnabled && 'mt-10')}>
             {/* Vision source popover */}
             <AnimatePresence>
               {visionMenuOpen && (
@@ -771,6 +879,8 @@ export function TimelineChat({
                 portraitUrl={portraitUrl}
                 faceRig={faceRig}
                 mood={petMood}
+                caretProgress={caretProgress}
+                telemetry={avatarTelemetry}
                 hopSignal={hopSignal}
               />
             )}
@@ -810,7 +920,11 @@ export function TimelineChat({
                 ref={textareaRef}
                 rows={1}
                 value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setInputText(val);
+                  onTypingChange?.(Boolean(val.trim()), Math.min(1, val.length / 40));
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder={`和${charName}说点什么…`}
                 aria-label="输入消息"

@@ -53,6 +53,35 @@ function copyCompanionStaticAssets() {
   };
 }
 
+const CORE_DOMAIN_MODULES = new Set([
+  '/src/config/persona.js',
+  '/src/config/scenes.js',
+  '/src/core/events.js',
+  '/src/core/sensitivePatterns.js',
+  '/src/core/safetyGuardrail.js',
+  '/src/core/pluginRegistry.js',
+  '/src/core/characterStore.js',
+  '/src/core/hermesMemory.js',
+  '/src/core/deepLinkRouter.js',
+  '/src/core/dreamConsolidator.js',
+  '/src/core/offlineDemoEngine.js',
+  '/src/adapters/modelAdapter.js',
+  '/src/adapters/deepseekText.js',
+  '/src/adapters/wsBackend.js',
+  '/src/adapters/realtimeVoice.js',
+  '/src/adapters/mockAdapter.js'
+]);
+
+const STAGE_ENGINE_MODULES = new Set([
+  '/src/stage/avatarDriver.js',
+  '/src/stage/livePhotoDriver.js',
+  '/src/stage/chibi25dDriver.js',
+  '/src/stage/vrmDriver.js',
+  '/src/stage/lipSync.js',
+  '/src/stage/avatarBehaviorFSM.js',
+  '/src/stage/textCadenceLipSync.js'
+]);
+
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss(), copyCompanionStaticAssets()],
@@ -63,13 +92,19 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          const normalizedId = id.replaceAll('\\', '/');
-          if (!normalizedId.includes('/node_modules/')) return;
-          const vendor = normalizedId.split('/node_modules/').at(-1);
-          if (/^(react|react-dom|scheduler)\//.test(vendor)) return 'vendor-react';
-          if (/^(motion|motion-dom|motion-utils|framer-motion)\//.test(vendor)) return 'vendor-motion';
-          if (vendor.startsWith('lucide-react/')) return 'vendor-icons';
-          return 'vendor-ui';
+          const cleanId = id.split('?')[0].replaceAll('\\', '/');
+          if (cleanId.includes('/node_modules/')) {
+            const vendor = cleanId.split('/node_modules/').at(-1);
+            if (/^(react|react-dom|scheduler)\//.test(vendor)) return 'vendor-react';
+            if (/^(motion|motion-dom|motion-utils|framer-motion)\//.test(vendor)) return 'vendor-motion';
+            if (vendor.startsWith('lucide-react/')) return 'vendor-icons';
+            return 'vendor-ui';
+          }
+          const srcIdx = cleanId.lastIndexOf('/src/');
+          if (srcIdx === -1) return;
+          const relSrc = cleanId.slice(srcIdx);
+          if (CORE_DOMAIN_MODULES.has(relSrc)) return 'core-domain';
+          if (STAGE_ENGINE_MODULES.has(relSrc)) return 'stage-engine';
         }
       }
     }

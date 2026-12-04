@@ -1,17 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Box,
   Check,
   Crosshair,
   Download,
+  Film,
   Image as ImageIcon,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
-  Volume2,
-  Box
+  Volume2
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -25,7 +28,24 @@ import {
 } from '../../core/characterStore.js';
 import { compressImageBlobToDataUrl } from '../../runtime/visionCapture.js';
 import { ResponsiveDrawer } from './ResponsiveDrawer.jsx';
+import { LiveMiniAvatar } from './LiveMiniAvatar.jsx';
 import { cn } from '../lib/cn.js';
+import { haptic } from '../lib/feedback.js';
+
+const PROFILE_TABS = [
+  { id: 'activity', label: '动态' },
+  { id: 'safety', label: '安全' },
+  { id: 'avatar', label: '化身与互动' },
+  { id: 'persona', label: '人设与声音' },
+  { id: 'memory', label: '记忆与卡片' }
+];
+
+const VIDEO_SLOT_META = [
+  { id: 'idle', label: '待机循环 (idle)', hint: '平时安静呼吸与眨眼' },
+  { id: 'thinking', label: '思考动态 (thinking)', hint: '收到消息正在构思时播放' },
+  { id: 'speaking', label: '说话动态 (speaking)', hint: '流式回复或语音朗读时播放' },
+  { id: 'happy', label: '开心互动 (happy)', hint: '摸头、比心、送花等互动时播放' }
+];
 
 const VOICE_STYLE_OPTIONS = [
   { id: 'warm', label: '温润自然' },
@@ -64,22 +84,225 @@ function downloadJson(filename, data) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function FaceRigCalibrationBox({
+  photoUrl,
+  rig,
+  calibOpen,
+  setCalibOpen,
+  previewingRig,
+  draggingKey,
+  setDraggingKey,
+  calibBoxRef,
+  onUpdateFromPointer,
+  onLandmarkKeyDown,
+  onPreviewMotion,
+  onResetFaceRig,
+  onAutoDetect
+}) {
+  const iod = Math.hypot(rig.rightEye.x - rig.leftEye.x, rig.rightEye.y - rig.leftEye.y);
+  const faceCx = ((rig.leftEye.x + rig.rightEye.x) * 0.5) * 100;
+  const faceCy = ((rig.leftEye.y + rig.rightEye.y) * 0.5 + iod * 0.25) * 100;
+  const ovalRx = Math.max(8, iod * 1.15 * 100);
+  const ovalRy = Math.max(10, iod * 1.45 * 100);
+
+  return (
+    <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-expanded={calibOpen}
+            onClick={() => setCalibOpen((v) => !v)}
+            className="press inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          >
+            <Crosshair className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.8} />
+            校准五官锚点
+          </button>
+          {onAutoDetect && photoUrl && (
+            <button
+              type="button"
+              onClick={onAutoDetect}
+              className="press inline-flex items-center gap-1 h-8 px-2.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11.5px] font-medium text-[var(--accent-main)] hover:bg-[var(--accent-soft)] cursor-pointer"
+            >
+              <Sparkles className="h-3 w-3" strokeWidth={2} />
+              自动识别
+            </button>
+          )}
+        </div>
+        <span
+          className={cn(
+            'rounded-[6px] px-2 py-0.5 text-[11px] font-medium',
+            rig.calibrated
+              ? 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
+              : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+          )}
+        >
+          {rig.calibrated ? '已校准' : '默认居中'}
+        </span>
+      </div>
+
+      {calibOpen && (
+        <div className="space-y-2.5">
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+            拖拽「左眼」「右眼」「嘴部」圆点对齐原图五官，也可用键盘方向键微调（按住 Shift 步长更大）。
+          </p>
+
+          <div className="flex justify-center">
+            <div
+              ref={calibBoxRef}
+              data-vaul-no-drag=""
+              style={{ touchAction: 'none' }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              className="relative inline-block max-w-[260px] overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] select-none"
+            >
+              <img
+                src={photoUrl || './assets/xiaotao-idle.webp'}
+                alt="锚点校准预览"
+                draggable={false}
+                className="block w-auto h-auto max-w-full max-h-[280px] pointer-events-none select-none"
+              />
+
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+              >
+                <ellipse
+                  cx={faceCx}
+                  cy={faceCy}
+                  rx={ovalRx}
+                  ry={ovalRy}
+                  fill="none"
+                  stroke="var(--accent-main)"
+                  strokeWidth="0.6"
+                  strokeDasharray="2 1.8"
+                  opacity="0.7"
+                />
+                <line x1={rig.neck.x * 100 - 3} y1={rig.neck.y * 100} x2={rig.neck.x * 100 + 3} y2={rig.neck.y * 100} stroke="var(--accent-main)" strokeWidth="0.7" opacity="0.75" />
+                <line x1={rig.neck.x * 100} y1={rig.neck.y * 100 - 3} x2={rig.neck.x * 100} y2={rig.neck.y * 100 + 3} stroke="var(--accent-main)" strokeWidth="0.7" opacity="0.75" />
+                {previewingRig && (
+                  <>
+                    <line x1={rig.leftEye.x * 100 - 3.2} y1={rig.leftEye.y * 100} x2={rig.leftEye.x * 100 + 3.2} y2={rig.leftEye.y * 100} stroke="var(--accent-main)" strokeWidth="1.2" strokeLinecap="round" />
+                    <line x1={rig.rightEye.x * 100 - 3.2} y1={rig.rightEye.y * 100} x2={rig.rightEye.x * 100 + 3.2} y2={rig.rightEye.y * 100} stroke="var(--accent-main)" strokeWidth="1.2" strokeLinecap="round" />
+                    <ellipse cx={rig.mouth.x * 100} cy={rig.mouth.y * 100} rx="3.4" ry="2.2" fill="var(--accent-soft)" stroke="var(--accent-main)" strokeWidth="0.9" />
+                  </>
+                )}
+              </svg>
+
+              {LANDMARK_HANDLES.map((item) => {
+                const pt = rig[item.key];
+                const active = draggingKey === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    data-landmark={item.key}
+                    data-vaul-no-drag=""
+                    aria-label={item.ariaLabel}
+                    aria-valuetext={`${pt.x.toFixed(3)}, ${pt.y.toFixed(3)}`}
+                    style={{
+                      left: `${(pt.x * 100).toFixed(2)}%`,
+                      top: `${(pt.y * 100).toFixed(2)}%`,
+                      touchAction: 'none'
+                    }}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      setDraggingKey(item.key);
+                      onUpdateFromPointer(item.key, e.clientX, e.clientY);
+                    }}
+                    onPointerMove={(e) => {
+                      e.stopPropagation();
+                      if (draggingKey !== item.key) return;
+                      onUpdateFromPointer(item.key, e.clientX, e.clientY);
+                    }}
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      if (draggingKey === item.key) {
+                        e.currentTarget.releasePointerCapture?.(e.pointerId);
+                        setDraggingKey(null);
+                      }
+                    }}
+                    onPointerCancel={(e) => {
+                      e.stopPropagation();
+                      setDraggingKey(null);
+                    }}
+                    onKeyDown={(e) => onLandmarkKeyDown(item.key, e)}
+                    className={cn(
+                      'tx-transform absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-semibold shadow-[var(--shadow-card)] cursor-grab active:cursor-grabbing',
+                      active
+                        ? 'z-20 scale-110 border-[var(--bg-surface)] bg-[var(--accent-main)] text-[var(--accent-ink)]'
+                        : 'z-10 border-[var(--accent-main)] bg-[var(--bg-surface)]/92 text-[var(--text-ink)] hover:bg-[var(--accent-main)] hover:text-[var(--accent-ink)]'
+                    )}
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-current shrink-0" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            data-facerig-readout="true"
+            className="tabular-nums flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--text-muted)]"
+          >
+            <span>左眼 ({rig.leftEye.x.toFixed(2)}, {rig.leftEye.y.toFixed(2)})</span>
+            <span>右眼 ({rig.rightEye.x.toFixed(2)}, {rig.rightEye.y.toFixed(2)})</span>
+            <span>嘴部 ({rig.mouth.x.toFixed(2)}, {rig.mouth.y.toFixed(2)})</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onPreviewMotion}
+              className="press inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[var(--accent-soft)] text-[12px] font-medium text-[var(--accent-main)] hover:opacity-90 cursor-pointer"
+            >
+              <Play className="h-3 w-3" strokeWidth={2.2} />
+              预览眨眼与说话
+            </button>
+            <button
+              type="button"
+              onClick={onResetFaceRig}
+              className="press inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" strokeWidth={2} />
+              恢复默认居中
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function CharacterStudioDrawer({
   open,
   onOpenChange,
   characters,
   activeCharacterId,
   characterPhotoMap,
+  avatarTelemetry = null,
+  videoLoopSlots = {},
   onSelectCharacter,
   onSaveCharacter,
   onDeleteCharacter,
   onImportCardJson,
   onUploadCharacterPhoto,
   onUploadCharacterVrm,
+  onUploadVideoLoop,
+  onClearVideoLoop,
   onPreviewFaceRig,
+  onPreviewAvatarState,
+  onOpenMemoryDrawer,
   availableVoices = [],
   onPreviewVoice
 }) {
+  const [activeTab, setActiveTab] = useState('activity');
   const [editing, setEditing] = useState(null);
   const [pendingPhotoDataUrl, setPendingPhotoDataUrl] = useState('');
   const [pendingVrmFile, setPendingVrmFile] = useState(null);
@@ -93,6 +316,9 @@ export function CharacterStudioDrawer({
   const cardInputRef = useRef(null);
   const calibBoxRef = useRef(null);
   const previewTimerRef = useRef(null);
+
+  const activeChar = characters.find((c) => c.id === activeCharacterId) || characters[0] || null;
+  const activeThumb = (activeChar && characterPhotoMap?.[activeChar.id]) || activeChar?.defaultAvatarUrl || './assets/xiaotao-idle.webp';
 
   useEffect(() => {
     return () => {
@@ -114,6 +340,7 @@ export function CharacterStudioDrawer({
   };
 
   const startEdit = (char) => {
+    if (!char) return;
     setEditing({
       ...char,
       faceRig: normalizeFaceRig(char.faceRig),
@@ -136,23 +363,45 @@ export function CharacterStudioDrawer({
     setPreviewingRig(false);
   };
 
-  const updateLandmarkPoint = (key, nextX, nextY) => {
-    setEditing((prev) => {
-      if (!prev) return prev;
-      const curRig = normalizeFaceRig(prev.faceRig);
-      const clampedX = Math.round(Math.min(0.9, Math.max(0.1, nextX)) * 10000) / 10000;
-      const clampedY = Math.round(Math.min(0.9, Math.max(0.1, nextY)) * 10000) / 10000;
-      const nextRig = normalizeFaceRig({
-        calibrated: true,
-        leftEye: key === 'leftEye' ? { x: clampedX, y: clampedY } : curRig.leftEye,
-        rightEye: key === 'rightEye' ? { x: clampedX, y: clampedY } : curRig.rightEye,
-        mouth: key === 'mouth' ? { x: clampedX, y: clampedY } : curRig.mouth
-      });
-      if (prev.id === activeCharacterId) {
-        onPreviewFaceRig?.(nextRig);
+  const [liveRig, setLiveRig] = useState(() => normalizeFaceRig(activeChar?.faceRig));
+  const activeRigKey = activeChar ? `${activeChar.id}:${JSON.stringify(activeChar.faceRig || null)}` : '';
+
+  useEffect(() => {
+    setLiveRig(normalizeFaceRig(activeChar?.faceRig));
+  }, [activeRigKey]);
+
+  // Current calibration target: either the draft being edited OR the active character in the `化身与互动` tab
+  const calibTarget = editing || activeChar;
+  const calibRig = editing ? normalizeFaceRig(editing.faceRig) : liveRig;
+  const calibPhotoUrl = editing
+    ? (pendingPhotoDataUrl || './assets/xiaotao-idle.webp')
+    : activeThumb;
+
+  const commitFaceRig = (nextRig) => {
+    const normalized = normalizeFaceRig(nextRig);
+    if (editing) {
+      setEditing((prev) => (prev ? { ...prev, faceRig: normalized } : prev));
+      if (editing.id === activeCharacterId) {
+        onPreviewFaceRig?.(normalized);
       }
-      return { ...prev, faceRig: nextRig };
+    } else if (activeChar) {
+      setLiveRig(normalized);
+      onPreviewFaceRig?.(normalized);
+      onSaveCharacter?.({ ...activeChar, faceRig: normalized });
+    }
+  };
+
+  const updateLandmarkPoint = (key, nextX, nextY) => {
+    const curRig = calibRig;
+    const clampedX = Math.round(Math.min(0.9, Math.max(0.1, nextX)) * 10000) / 10000;
+    const clampedY = Math.round(Math.min(0.9, Math.max(0.1, nextY)) * 10000) / 10000;
+    const nextRig = normalizeFaceRig({
+      calibrated: true,
+      leftEye: key === 'leftEye' ? { x: clampedX, y: clampedY } : curRig.leftEye,
+      rightEye: key === 'rightEye' ? { x: clampedX, y: clampedY } : curRig.rightEye,
+      mouth: key === 'mouth' ? { x: clampedX, y: clampedY } : curRig.mouth
     });
+    commitFaceRig(nextRig);
   };
 
   const updateLandmarkFromPointer = (key, clientX, clientY) => {
@@ -160,30 +409,7 @@ export function CharacterStudioDrawer({
     if (!box) return;
     const rect = box.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
-    const nx = (clientX - rect.left) / rect.width;
-    const ny = (clientY - rect.top) / rect.height;
-    updateLandmarkPoint(key, nx, ny);
-  };
-
-  const nudgeLandmarkPoint = (key, dx, dy) => {
-    setEditing((prev) => {
-      if (!prev) return prev;
-      const curRig = normalizeFaceRig(prev.faceRig);
-      const pt = curRig[key];
-      if (!pt) return prev;
-      const clampedX = Math.round(Math.min(0.9, Math.max(0.1, pt.x + dx)) * 10000) / 10000;
-      const clampedY = Math.round(Math.min(0.9, Math.max(0.1, pt.y + dy)) * 10000) / 10000;
-      const nextRig = normalizeFaceRig({
-        calibrated: true,
-        leftEye: key === 'leftEye' ? { x: clampedX, y: clampedY } : curRig.leftEye,
-        rightEye: key === 'rightEye' ? { x: clampedX, y: clampedY } : curRig.rightEye,
-        mouth: key === 'mouth' ? { x: clampedX, y: clampedY } : curRig.mouth
-      });
-      if (prev.id === activeCharacterId) {
-        onPreviewFaceRig?.(nextRig);
-      }
-      return { ...prev, faceRig: nextRig };
-    });
+    updateLandmarkPoint(key, (clientX - rect.left) / rect.width, (clientY - rect.top) / rect.height);
   };
 
   const handleLandmarkKeyDown = (key, e) => {
@@ -196,26 +422,41 @@ export function CharacterStudioDrawer({
     else if (e.key === 'ArrowDown') dy = step;
     else return;
     e.preventDefault();
-    nudgeLandmarkPoint(key, dx, dy);
+    const pt = calibRig[key];
+    if (pt) updateLandmarkPoint(key, pt.x + dx, pt.y + dy);
   };
 
   const handleResetFaceRig = () => {
-    const resetRig = normalizeFaceRig(DEFAULT_FACE_RIG);
-    setEditing((prev) => (prev ? { ...prev, faceRig: resetRig } : prev));
-    if (editing?.id === activeCharacterId) {
-      onPreviewFaceRig?.(resetRig);
-    }
+    commitFaceRig(normalizeFaceRig(DEFAULT_FACE_RIG));
     toast.success('已恢复默认居中五官锚点');
   };
 
+  const handleAutoDetectRig = async (overrideUrl) => {
+    const src = overrideUrl || calibPhotoUrl;
+    if (!src) return;
+    try {
+      const { detectFaceRigFromImage } = await import('../../stage/faceRigDetector.js');
+      const res = await detectFaceRigFromImage(src);
+      if (res?.rig) {
+        const nextRig = normalizeFaceRig({
+          ...res.rig,
+          calibrated: true,
+          eyeAspect: res.eyeAspect,
+          eyeOpennessHint: res.eyeOpennessHint
+        });
+        commitFaceRig(nextRig);
+        toast.success('已自动识别五官锚点');
+      }
+    } catch {
+      toast.info('未能自动定位五官，可手动拖拽微调');
+    }
+  };
+
   const handlePreviewMotion = () => {
-    const curRig = normalizeFaceRig(editing?.faceRig);
     setPreviewingRig(true);
     if (previewTimerRef.current) clearTimeout(previewTimerRef.current);
-    onPreviewFaceRig?.(curRig, { simulateMotion: true });
-    previewTimerRef.current = setTimeout(() => {
-      setPreviewingRig(false);
-    }, 2500);
+    onPreviewFaceRig?.(calibRig, { simulateMotion: true });
+    previewTimerRef.current = setTimeout(() => setPreviewingRig(false), 2500);
   };
 
   const handlePhotoPick = async (e) => {
@@ -228,15 +469,49 @@ export function CharacterStudioDrawer({
     }
     try {
       const compressed = await compressImageBlobToDataUrl(file, { maxEdge: 1280, quality: 0.86 });
-      setPendingPhotoDataUrl(compressed.dataUrl);
-      setEditing((prev) => (prev ? { ...prev, avatarMode: 'photo_live' } : prev));
-      toast.success('单图已压缩载入，可展开校准五官锚点或直接保存启用');
+      let detectedRig = null;
+      try {
+        const { detectFaceRigFromImage } = await import('../../stage/faceRigDetector.js');
+        const det = await detectFaceRigFromImage(compressed.dataUrl);
+        if (det?.rig) {
+          detectedRig = normalizeFaceRig({
+            ...det.rig,
+            calibrated: true,
+            eyeAspect: det.eyeAspect,
+            eyeOpennessHint: det.eyeOpennessHint
+          });
+        }
+      } catch {}
+
+      if (editing) {
+        setPendingPhotoDataUrl(compressed.dataUrl);
+        setEditing((prev) =>
+          prev
+            ? {
+                ...prev,
+                avatarMode: 'photo_live',
+                faceRig: detectedRig || prev.faceRig
+              }
+            : prev
+        );
+        if (detectedRig && editing.id === activeCharacterId) {
+          onPreviewFaceRig?.(detectedRig);
+        }
+        toast.success('单图已载入并自动识别五官，可展开校准或直接保存启用');
+      } else if (activeChar) {
+        await onUploadCharacterPhoto?.(activeChar.id, compressed.dataUrl);
+        if (detectedRig) {
+          onPreviewFaceRig?.(detectedRig);
+          await onSaveCharacter?.({ ...activeChar, avatarMode: 'photo_live', faceRig: detectedRig });
+        }
+        toast.success('已更新角色动态照片并自动对齐五官');
+      }
     } catch (err) {
-      toast.error(err?.message || '图片读取失败');
+      toast.error(err?.message || '图片已损坏或格式不支持，请换一张重试');
     }
   };
 
-  const handleVrmPick = (e) => {
+  const handleVrmPick = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -244,9 +519,24 @@ export function CharacterStudioDrawer({
       toast.error('请选择 .vrm 格式的 3D 模型文件');
       return;
     }
-    setPendingVrmFile(file);
-    setEditing((prev) => (prev ? { ...prev, avatarMode: 'vrm' } : prev));
-    toast.success(`已选择 3D 模型：${file.name}`);
+    if (editing) {
+      setPendingVrmFile(file);
+      setEditing((prev) => (prev ? { ...prev, avatarMode: 'vrm' } : prev));
+      toast.success(`已选择 3D 模型：${file.name}`);
+    } else if (activeChar) {
+      await onUploadCharacterVrm?.(activeChar.id, file);
+    }
+  };
+
+  const handleVideoSlotPick = async (slotId, e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeChar) return;
+    try {
+      await onUploadVideoLoop?.(activeChar.id, slotId, file);
+    } catch (err) {
+      toast.error(err?.message || '视频循环绑定失败，已保持单图动态渲染');
+    }
   };
 
   const handleCardImport = async (e) => {
@@ -304,11 +594,11 @@ export function CharacterStudioDrawer({
         if (!next) cancelEdit();
         onOpenChange(next);
       }}
-      title={editing ? (editing.name ? `编辑角色 · ${editing.name}` : '新建自定义角色') : '角色工坊'}
+      title={editing ? (editing.name ? `编辑角色 · ${editing.name}` : '新建自定义角色') : '角色档案与工坊'}
       subtitle={
         editing
-          ? '上传 1 张照片即可秒变动态呼吸化身，或自由定制性格、开场白与实时作息。'
-          : '切换伴侣、自由捏造任意角色，或导入 SillyTavern Card v2 角色卡。每个角色拥有完全隔离的记忆与时间线。'
+          ? '上传 1 张照片即可秒变动态呼吸化身，或自由定制性格、开场白与声音。'
+          : '切换伴侣、校准五官与动态循环、定制人设声线，每个角色记忆完全隔离。'
       }
       widthClass="lg:w-[540px]"
       footer={
@@ -317,7 +607,7 @@ export function CharacterStudioDrawer({
             <button
               type="button"
               onClick={cancelEdit}
-              className="tx-surface h-10 px-4 rounded-[10px] border border-[var(--border-hairline)] text-[13.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
+              className="press h-10 px-4 rounded-full border border-[var(--border-hairline)] text-[13.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-ink)] cursor-pointer"
             >
               返回列表
             </button>
@@ -325,7 +615,7 @@ export function CharacterStudioDrawer({
               type="submit"
               form="char-studio-form"
               disabled={saving}
-              className="tx-surface h-10 px-5 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13.5px] font-medium hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+              className="press h-10 px-5 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13.5px] font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
             >
               {saving ? '保存中...' : '保存并启用'}
             </button>
@@ -335,17 +625,17 @@ export function CharacterStudioDrawer({
             <button
               type="button"
               onClick={() => cardInputRef.current?.click()}
-              className="tx-surface inline-flex items-center gap-1.5 h-10 px-3.5 rounded-[10px] border border-[var(--border-hairline)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              className="press inline-flex items-center gap-1.5 h-10 px-3.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
             >
-              <Upload className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.7} />
+              <Upload className="h-4 w-4 text-[var(--text-muted)]" strokeWidth={1.8} />
               导入角色卡 JSON
             </button>
             <button
               type="button"
               onClick={startCreate}
-              className="tx-surface inline-flex items-center gap-1.5 h-10 px-4 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[13.5px] font-medium hover:opacity-90 cursor-pointer"
+              className="press inline-flex items-center gap-1.5 h-10 px-4 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13.5px] font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
             >
-              <Plus className="h-4 w-4" strokeWidth={1.8} />
+              <Plus className="h-4 w-4" strokeWidth={2.2} />
               新建角色
             </button>
           </div>
@@ -375,580 +665,548 @@ export function CharacterStudioDrawer({
       />
 
       {!editing ? (
-        <div className="space-y-3">
-          {characters.map((char) => {
-            const isActive = char.id === activeCharacterId;
-            const thumb = characterPhotoMap?.[char.id] || char.defaultAvatarUrl || './assets/xiaotao-idle.webp';
-            const activity = resolveCharacterActivity(char);
+        <div className="space-y-4">
+          {/* Muse Profile Hero */}
+          {activeChar && (
+            <div
+              data-profile-hero="true"
+              className="flex flex-col items-center rounded-[24px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-4 text-center"
+            >
+              <div className="relative">
+                <LiveMiniAvatar
+                  portraitUrl={activeThumb}
+                  size={76}
+                  telemetry={avatarTelemetry}
+                  className="border-[3px] border-[var(--accent-fill)] shadow-[var(--shadow-card)]"
+                />
+                <button
+                  type="button"
+                  aria-label="编辑头像照片"
+                  title="更换角色照片"
+                  onClick={() => photoInputRef.current?.click()}
+                  className="press absolute -bottom-1 -right-1 inline-flex size-7 items-center justify-center rounded-full border-2 border-[var(--bg-surface)] bg-[var(--accent-fill)] text-[var(--accent-fill-ink)] shadow-[var(--shadow-card)] cursor-pointer"
+                >
+                  <Pencil className="size-3.5" strokeWidth={2.2} />
+                </button>
+              </div>
+              <h3 className="mt-2.5 text-[18px] font-bold text-[var(--text-ink)]">
+                {activeChar.name}
+              </h3>
+              <p className="mt-0.5 max-w-[300px] truncate text-[12.5px] text-[var(--text-muted)]">
+                {activeChar.subtitle || '本地私密具身伴侣'}
+              </p>
+            </div>
+          )}
 
-            return (
-              <div
-                key={char.id}
-                className={cn(
-                  'tx-surface rounded-[16px] border p-3.5',
-                  isActive
-                    ? 'border-[var(--accent-main)] bg-[var(--accent-soft)]'
-                    : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 hover:border-[var(--border-strong)]'
-                )}
-              >
-                <div className="flex items-start gap-3.5">
-                  <button
-                    type="button"
-                    onClick={() => onSelectCharacter(char.id)}
-                    className="relative h-14 w-14 shrink-0 overflow-hidden rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] cursor-pointer"
-                    aria-label={`切换到 ${char.name}`}
+          {/* Muse 5-Slot Pill Segmented Bar */}
+          <div
+            role="tablist"
+            aria-label="角色档案分栏"
+            className="grid grid-cols-5 gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1"
+          >
+            {PROFILE_TABS.map((tab) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => {
+                    haptic('soft');
+                    setActiveTab(tab.id);
+                  }}
+                  className={cn(
+                    'press h-8 rounded-full px-1 text-[11.5px] font-semibold truncate cursor-pointer',
+                    selected
+                      ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)] shadow-[var(--shadow-card)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                  )}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Tab 1: 动态 (Activity + Partner List preserving T1_05/T1_06/T2_09) */}
+          {activeTab === 'activity' && (
+            <div className="space-y-3">
+              {characters.map((char) => {
+                const isActive = char.id === activeCharacterId;
+                const thumb = characterPhotoMap?.[char.id] || char.defaultAvatarUrl || './assets/xiaotao-idle.webp';
+                const activity = resolveCharacterActivity(char);
+
+                return (
+                  <div
+                    key={char.id}
+                    className={cn(
+                      'tx-surface rounded-[16px] border p-3.5',
+                      isActive
+                        ? 'border-[var(--accent-main)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 hover:border-[var(--border-strong)]'
+                    )}
                   >
-                    {thumb ? (
-                      <img
-                        src={thumb}
-                        alt={char.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[18px] font-semibold text-[var(--text-muted)]">
-                        {char.name.slice(0, 1)}
-                      </div>
-                    )}
-                    {isActive && (
-                      <span className="absolute right-1 bottom-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)]">
-                        <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                      </span>
-                    )}
-                  </button>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-start gap-3">
                       <button
                         type="button"
                         onClick={() => onSelectCharacter(char.id)}
-                        className="truncate text-[15px] font-semibold text-[var(--text-ink)] hover:underline cursor-pointer"
+                        className="relative h-12 w-12 shrink-0 overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] cursor-pointer"
+                        aria-label={`切换到 ${char.name}`}
                       >
-                        {char.name}
+                        <img src={thumb} alt={char.name} className="h-full w-full object-cover object-top" />
+                        {isActive && (
+                          <span className="absolute right-0 bottom-0 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)]">
+                            <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
+                          </span>
+                        )}
                       </button>
-                      {char.isPreset && (
-                        <span className="rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                          内置示范
-                        </span>
-                      )}
-                      {isActive && (
-                        <span className="rounded-[6px] bg-[var(--accent-main)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
-                          当前对话
-                        </span>
-                      )}
-                    </div>
 
-                    {char.subtitle && (
-                      <p className="mt-0.5 truncate text-[12.5px] text-[var(--text-muted)]">
-                        {char.subtitle}
-                      </p>
-                    )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-[14.5px] font-bold text-[var(--text-ink)]">
+                            {char.name}
+                          </span>
+                          {isActive && (
+                            <span className="rounded-full bg-[var(--accent-fill)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--accent-fill-ink)]">
+                              当前聊天
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-[12px] text-[var(--text-muted)]">
+                          {char.subtitle || '自定义伙伴'}
+                        </p>
+                        <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                          {String(activity.periodLabel || '').split('/')[0].trim()} · {activity.activity}
+                        </p>
 
-                    <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                      {activity.periodLabel} · {activity.activity}
-                    </p>
-
-                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                      {!isActive && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectCharacter(char.id)}
-                          className="tx-surface h-7 px-2.5 rounded-[10px] bg-[var(--text-ink)] text-[var(--bg-surface)] text-[12px] font-medium hover:opacity-90 cursor-pointer"
-                        >
-                          切换到 TA
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => startEdit(char)}
-                        className="tx-surface h-7 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                      >
-                        编辑 / 换图
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleExport(char)}
-                        className="tx-surface inline-flex items-center gap-1 h-7 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-ink)] cursor-pointer"
-                      >
-                        <Download className="h-3 w-3" strokeWidth={1.7} />
-                        导出卡
-                      </button>
-                      {characters.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onDeleteCharacter(char.id);
-                          }}
-                          className="tx-surface inline-flex items-center gap-1 h-7 px-2 rounded-[10px] text-[12px] text-[var(--danger-main)] hover:bg-[var(--danger-soft)] cursor-pointer ml-auto"
-                          aria-label={`删除 ${char.name}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.7} />
-                        </button>
-                      )}
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectCharacter(char.id)}
+                              className="press h-8 px-3 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-semibold cursor-pointer"
+                            >
+                              切换
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => startEdit(char)}
+                            className="press h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExport(char)}
+                            className="press inline-flex items-center gap-1 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                          >
+                            <Download className="h-3 w-3" strokeWidth={2} />
+                            导出卡
+                          </button>
+                          {characters.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCharacter(char.id)}
+                              aria-label={`删除 ${char.name}`}
+                              className="press inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--danger-main)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" strokeWidth={2} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Tab 2: 安全 */}
+          {activeTab === 'safety' && (
+            <div className="space-y-3">
+              <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 space-y-2">
+                <div className="flex items-center gap-2 text-[14px] font-bold text-[var(--text-ink)]">
+                  <ShieldCheck className="size-4 text-[var(--accent-main)]" strokeWidth={2.2} />
+                  隐私与安全守护
                 </div>
+                <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+                  <li>• 角色照片、视频循环与全部记忆仅存于你的本机浏览器 IndexedDB。</li>
+                  <li>• 角色卡导出自动剥离全部 API Key 与本地地址，零密钥泄露。</li>
+                  <li>• 内置心理危机独立护栏：高危词立即呈现 12356 / 400-161-9995 热线，零外发 LLM 请求。</li>
+                </ul>
               </div>
-            );
-          })}
-        </div>
-      ) : (
-        <form id="char-studio-form" onSubmit={handleSave} className="space-y-4">
-          {/* Muse-style Single Photo Upload & Visual FaceRig Calibration Card */}
-          <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-3.5 space-y-3">
-            <div className="flex items-center gap-3.5">
-              <div className="h-20 w-20 shrink-0 overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-center">
-                {pendingPhotoDataUrl ? (
-                  <img
-                    src={pendingPhotoDataUrl}
-                    alt="角色照片预览"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <Sparkles className="h-6 w-6 text-[var(--text-muted)]" strokeWidth={1.6} />
-                )}
+            </div>
+          )}
+
+          {/* Tab 3: 化身与互动 (Photo/VRM + Auto-Rig + 3-Point Calibration + P1 Video Loop Pool) */}
+          {activeTab === 'avatar' && activeChar && (
+            <div className="space-y-4">
+              <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[13.5px] font-bold text-[var(--text-ink)]">单图动态化身与五官</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => photoInputRef.current?.click()}
+                      className="press inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-semibold cursor-pointer"
+                    >
+                      <ImageIcon className="size-3.5" strokeWidth={2} />
+                      上传照片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => vrmInputRef.current?.click()}
+                      className="press inline-flex items-center gap-1 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] cursor-pointer"
+                    >
+                      <Box className="size-3.5" strokeWidth={2} />
+                      导入 VRM
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick live state preview buttons */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onPreviewAvatarState?.('blink')}
+                    className="press h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    测试眨眼
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPreviewAvatarState?.('thinking')}
+                    className="press h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    测试思考态
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPreviewAvatarState?.('pat')}
+                    className="press h-7 px-2.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    测试摸摸头
+                  </button>
+                </div>
+
+                <FaceRigCalibrationBox
+                  photoUrl={calibPhotoUrl}
+                  rig={calibRig}
+                  calibOpen={calibOpen}
+                  setCalibOpen={setCalibOpen}
+                  previewingRig={previewingRig}
+                  draggingKey={draggingKey}
+                  setDraggingKey={setDraggingKey}
+                  calibBoxRef={calibBoxRef}
+                  onUpdateFromPointer={updateLandmarkFromPointer}
+                  onLandmarkKeyDown={handleLandmarkKeyDown}
+                  onPreviewMotion={handlePreviewMotion}
+                  onResetFaceRig={handleResetFaceRig}
+                  onAutoDetect={() => handleAutoDetectRig(calibPhotoUrl)}
+                />
               </div>
-              <div className="min-w-0 flex-1 space-y-2">
-                <div className="text-[13.5px] font-semibold text-[var(--text-ink)]">
-                  单图秒变动态化身（Photo-to-Live）
+
+              {/* P1 Video Loop Pool (4 state slots: idle / thinking / speaking / happy) */}
+              <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[13.5px] font-bold text-[var(--text-ink)]">
+                    <Film className="size-4 text-[var(--accent-main)]" strokeWidth={2} />
+                    多态动态视频循环（可选增强）
+                  </div>
+                  <span className="rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-main)]">
+                    双缓冲无缝淡入
+                  </span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-                  上传任意 1 张二次元立绘、3D 渲染或人像照片，即刻赋予呼吸、眨眼、目光跟随与说话口型；支持五官锚点精准校准。
+                  可为 4 个状态挂载短循环 MP4 / WebM 视频；未绑定或加载异常时自动零缝回退到单图动态渲染。
                 </p>
-                <div className="flex flex-wrap gap-2">
+                <div className="space-y-2">
+                  {VIDEO_SLOT_META.map((slot) => {
+                    const bound = Boolean(videoLoopSlots?.[slot.id]);
+                    return (
+                      <div
+                        key={slot.id}
+                        data-video-loop-slot={slot.id}
+                        className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-ink)]">
+                            <span>{slot.label}</span>
+                            {bound && (
+                              <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-main)]">
+                                已绑定
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)]">{slot.hint}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <label className="press inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer">
+                            <Upload className="size-3" strokeWidth={2} />
+                            {bound ? '替换' : '上传'}
+                            <input
+                              type="file"
+                              accept="video/webm,video/mp4,video/*"
+                              className="hidden"
+                              onChange={(e) => handleVideoSlotPick(slot.id, e)}
+                            />
+                          </label>
+                          {bound && (
+                            <button
+                              type="button"
+                              aria-label={`清除 ${slot.id} 视频循环`}
+                              onClick={() => onClearVideoLoop?.(activeChar.id, slot.id)}
+                              className="press h-8 px-2.5 rounded-full text-[11.5px] font-medium text-[var(--danger-main)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                            >
+                              清除
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 4: 人设与声音 */}
+          {activeTab === 'persona' && activeChar && (
+            <div className="space-y-3 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13.5px] font-bold text-[var(--text-ink)]">性格人设与朗读声线</span>
+                <button
+                  type="button"
+                  onClick={() => startEdit(activeChar)}
+                  className="press h-8 px-3.5 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12px] font-semibold cursor-pointer"
+                >
+                  进入完整编辑
+                </button>
+              </div>
+              <p className="text-[12.5px] leading-relaxed text-[var(--text-muted)] line-clamp-4">
+                {activeChar.systemPrompt || '暂无系统人设描述'}
+              </p>
+              <div className="flex items-center justify-between pt-2 border-t border-[var(--border-hairline)]">
+                <span className="text-[12px] text-[var(--text-muted)]">
+                  语速 {Number(activeChar.voiceProfile?.rate || 1).toFixed(2)}× · 音调 {Number(activeChar.voiceProfile?.pitch || 1).toFixed(2)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onPreviewVoice?.(activeChar.voiceProfile, activeChar.name)}
+                  className="press inline-flex items-center gap-1 h-8 px-3 rounded-full bg-[var(--accent-soft)] text-[12px] font-semibold text-[var(--accent-main)] cursor-pointer"
+                >
+                  <Volume2 className="size-3.5" strokeWidth={2} />
+                  试听声音
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 5: 记忆与卡片 */}
+          {activeTab === 'memory' && activeChar && (
+            <div className="space-y-3 rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+              <div className="text-[13.5px] font-bold text-[var(--text-ink)]">SillyTavern Card v2 与长期记忆</div>
+              <p className="text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+                支持标准角色卡无损导入导出，或直接打开记忆与梦境面板审阅常驻画像。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExport(activeChar)}
+                  className="press inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] cursor-pointer"
+                >
+                  <Download className="size-3.5" strokeWidth={2} />
+                  导出角色卡 JSON
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cardInputRef.current?.click()}
+                  className="press inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] cursor-pointer"
+                >
+                  <Upload className="size-3.5" strokeWidth={2} />
+                  导入角色卡
+                </button>
+                {onOpenMemoryDrawer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenMemoryDrawer();
+                    }}
+                    className="press inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-semibold cursor-pointer"
+                  >
+                    打开记忆与梦境
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Full Create / Edit Character Form (preserves T1_05, T1_06, T2_09, T3_03, T3_04) */
+        <form id="char-studio-form" onSubmit={handleSave} className="space-y-4">
+          <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-3">
+            <div className="flex items-center gap-3.5">
+              <div className="h-16 w-16 shrink-0 overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+                {pendingPhotoDataUrl ? (
+                  <img src={pendingPhotoDataUrl} alt="角色预览" className="h-full w-full object-cover object-top" />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
+                    <ImageIcon className="h-6 w-6" strokeWidth={1.6} />
+                  </div>
+                )}
+              </div>
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <div className="text-[13px] font-semibold text-[var(--text-ink)]">角色照片 / 3D 模型</div>
+                <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
                     onClick={() => photoInputRef.current?.click()}
-                    className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                    className="press inline-flex items-center gap-1 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                   >
-                    <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.8} />
-                    {pendingPhotoDataUrl ? '更换照片' : '上传一张照片'}
+                    <Upload className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    上传单图化身
                   </button>
                   <button
                     type="button"
                     onClick={() => vrmInputRef.current?.click()}
-                    className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    className="press inline-flex items-center gap-1 h-8 px-3 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                   >
-                    <Box className="h-3.5 w-3.5" strokeWidth={1.7} />
-                    {pendingVrmFile ? pendingVrmFile.name : '绑定 .vrm 模型'}
+                    <Box className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    {pendingVrmFile ? pendingVrmFile.name : '导入 .vrm'}
                   </button>
                 </div>
               </div>
             </div>
 
-            {pendingPhotoDataUrl && (() => {
-              const rig = normalizeFaceRig(editing.faceRig);
-              const iod = Math.hypot(rig.rightEye.x - rig.leftEye.x, rig.rightEye.y - rig.leftEye.y);
-              const faceCx = ((rig.leftEye.x + rig.rightEye.x) * 0.5) * 100;
-              const faceCy = ((rig.leftEye.y + rig.rightEye.y) * 0.5 + iod * 0.25) * 100;
-              const ovalRx = Math.max(8, iod * 1.15 * 100);
-              const ovalRy = Math.max(10, iod * 1.45 * 100);
-
-              return (
-                <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      aria-expanded={calibOpen}
-                      onClick={() => setCalibOpen((v) => !v)}
-                      className="tx-surface inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                    >
-                      <Crosshair className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.8} />
-                      校准五官锚点
-                    </button>
-                    <span
-                      className={cn(
-                        'rounded-[6px] px-2 py-0.5 text-[11px] font-medium',
-                        rig.calibrated
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-main)]'
-                          : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
-                      )}
-                    >
-                      {rig.calibrated ? '已校准' : '默认居中'}
-                    </span>
-                  </div>
-
-                  {calibOpen && (
-                    <div className="space-y-2.5">
-                      <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                        拖拽「左眼」「右眼」「嘴部」圆点对齐原图五官，也可用键盘方向键微调（按住 Shift 步长更大）。
-                      </p>
-
-                      <div className="flex justify-center">
-                        <div
-                          ref={calibBoxRef}
-                          data-vaul-no-drag=""
-                          style={{ touchAction: 'none' }}
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onPointerMove={(e) => e.stopPropagation()}
-                          onPointerUp={(e) => e.stopPropagation()}
-                          className="relative inline-block max-w-[260px] overflow-hidden rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] select-none"
-                        >
-                          <img
-                            src={pendingPhotoDataUrl}
-                            alt="锚点校准预览"
-                            draggable={false}
-                            className="block w-auto h-auto max-w-full max-h-[300px] pointer-events-none select-none"
-                          />
-
-                          {/* Derived face oval, neck pivot, and live blink/talk preview guides */}
-                          <svg
-                            aria-hidden="true"
-                            viewBox="0 0 100 100"
-                            preserveAspectRatio="none"
-                            className="pointer-events-none absolute inset-0 h-full w-full"
-                          >
-                            <ellipse
-                              cx={faceCx}
-                              cy={faceCy}
-                              rx={ovalRx}
-                              ry={ovalRy}
-                              fill="none"
-                              stroke="var(--accent-main)"
-                              strokeWidth="0.6"
-                              strokeDasharray="2 1.8"
-                              opacity="0.7"
-                            />
-                            <line
-                              x1={rig.neck.x * 100 - 3}
-                              y1={rig.neck.y * 100}
-                              x2={rig.neck.x * 100 + 3}
-                              y2={rig.neck.y * 100}
-                              stroke="var(--accent-main)"
-                              strokeWidth="0.7"
-                              opacity="0.75"
-                            />
-                            <line
-                              x1={rig.neck.x * 100}
-                              y1={rig.neck.y * 100 - 3}
-                              x2={rig.neck.x * 100}
-                              y2={rig.neck.y * 100 + 3}
-                              stroke="var(--accent-main)"
-                              strokeWidth="0.7"
-                              opacity="0.75"
-                            />
-                            {previewingRig && (
-                              <>
-                                <line
-                                  x1={rig.leftEye.x * 100 - 3.2}
-                                  y1={rig.leftEye.y * 100}
-                                  x2={rig.leftEye.x * 100 + 3.2}
-                                  y2={rig.leftEye.y * 100}
-                                  stroke="var(--accent-main)"
-                                  strokeWidth="1.2"
-                                  strokeLinecap="round"
-                                />
-                                <line
-                                  x1={rig.rightEye.x * 100 - 3.2}
-                                  y1={rig.rightEye.y * 100}
-                                  x2={rig.rightEye.x * 100 + 3.2}
-                                  y2={rig.rightEye.y * 100}
-                                  stroke="var(--accent-main)"
-                                  strokeWidth="1.2"
-                                  strokeLinecap="round"
-                                />
-                                <ellipse
-                                  cx={rig.mouth.x * 100}
-                                  cy={rig.mouth.y * 100}
-                                  rx="3.4"
-                                  ry="2.2"
-                                  fill="var(--accent-soft)"
-                                  stroke="var(--accent-main)"
-                                  strokeWidth="0.9"
-                                />
-                              </>
-                            )}
-                          </svg>
-
-                          {/* Draggable & keyboard-nudgeable landmark handles */}
-                          {LANDMARK_HANDLES.map((item) => {
-                            const pt = rig[item.key];
-                            const active = draggingKey === item.key;
-                            return (
-                              <button
-                                key={item.key}
-                                type="button"
-                                data-landmark={item.key}
-                                data-vaul-no-drag=""
-                                aria-label={item.ariaLabel}
-                                aria-valuetext={`${pt.x.toFixed(3)}, ${pt.y.toFixed(3)}`}
-                                style={{
-                                  left: `${(pt.x * 100).toFixed(2)}%`,
-                                  top: `${(pt.y * 100).toFixed(2)}%`,
-                                  touchAction: 'none'
-                                }}
-                                onPointerDown={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                                  setDraggingKey(item.key);
-                                  updateLandmarkFromPointer(item.key, e.clientX, e.clientY);
-                                }}
-                                onPointerMove={(e) => {
-                                  e.stopPropagation();
-                                  if (draggingKey !== item.key) return;
-                                  updateLandmarkFromPointer(item.key, e.clientX, e.clientY);
-                                }}
-                                onPointerUp={(e) => {
-                                  e.stopPropagation();
-                                  if (draggingKey === item.key) {
-                                    e.currentTarget.releasePointerCapture?.(e.pointerId);
-                                    setDraggingKey(null);
-                                  }
-                                }}
-                                onPointerCancel={(e) => {
-                                  e.stopPropagation();
-                                  setDraggingKey(null);
-                                }}
-                                onKeyDown={(e) => handleLandmarkKeyDown(item.key, e)}
-                                className={cn(
-                                  'tx-transform absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-semibold shadow-[var(--shadow-card)] cursor-grab active:cursor-grabbing',
-                                  active
-                                    ? 'z-20 scale-110 border-[var(--bg-surface)] bg-[var(--accent-main)] text-[var(--accent-ink)]'
-                                    : 'z-10 border-[var(--accent-main)] bg-[var(--bg-surface)]/92 text-[var(--text-ink)] hover:bg-[var(--accent-main)] hover:text-[var(--accent-ink)]'
-                                )}
-                              >
-                                <span className="h-1.5 w-1.5 rounded-full bg-current shrink-0" />
-                                <span>{item.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handlePreviewMotion}
-                          className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                        >
-                          <Play className="h-3 w-3 text-[var(--accent-main)]" strokeWidth={2} />
-                          {previewingRig ? '预览中...' : '预览眨眼与说话'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleResetFaceRig}
-                          className="tx-surface inline-flex items-center gap-1.5 h-8 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                        >
-                          <RotateCcw className="h-3 w-3" strokeWidth={1.8} />
-                          恢复默认
-                        </button>
-                      </div>
-
-                      <div
-                        data-facerig-readout="true"
-                        className="tabular-nums text-[11.5px] text-[var(--text-muted)]"
-                      >
-                        左眼 ({rig.leftEye.x.toFixed(3)}, {rig.leftEye.y.toFixed(3)}) · 右眼 ({rig.rightEye.x.toFixed(3)}, {rig.rightEye.y.toFixed(3)}) · 嘴部 ({rig.mouth.x.toFixed(3)}, {rig.mouth.y.toFixed(3)})
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+            {pendingPhotoDataUrl && (
+              <FaceRigCalibrationBox
+                photoUrl={pendingPhotoDataUrl}
+                rig={calibRig}
+                calibOpen={calibOpen}
+                setCalibOpen={setCalibOpen}
+                previewingRig={previewingRig}
+                draggingKey={draggingKey}
+                setDraggingKey={setDraggingKey}
+                calibBoxRef={calibBoxRef}
+                onUpdateFromPointer={updateLandmarkFromPointer}
+                onLandmarkKeyDown={handleLandmarkKeyDown}
+                onPreviewMotion={handlePreviewMotion}
+                onResetFaceRig={handleResetFaceRig}
+                onAutoDetect={() => handleAutoDetectRig(pendingPhotoDataUrl)}
+              />
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block space-y-1.5">
-              <span className="text-[12.5px] font-medium text-[var(--text-ink)]">角色名字 *</span>
+            <label className="block space-y-1">
+              <span className="text-[12.5px] font-medium text-[var(--text-ink)]">角色名称 *</span>
               <input
                 type="text"
-                required
                 value={editing.name}
-                onChange={(e) => setEditing({ ...editing, name: e.target.value })}
-                placeholder="例如：阿野、林晚、小涛"
-                className="w-full h-10 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13.5px] text-[var(--text-ink)]"
+                onChange={(e) => setEditing((prev) => ({ ...prev, name: e.target.value }))}
+                placeholder="例如：阿野、林晚"
+                className="w-full h-10 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-[13.5px] text-[var(--text-ink)] focus:border-[var(--accent-main)] focus:outline-none"
               />
             </label>
-            <label className="block space-y-1.5">
-              <span className="text-[12.5px] font-medium text-[var(--text-ink)]">怎么称呼你</span>
+            <label className="block space-y-1">
+              <span className="text-[12.5px] font-medium text-[var(--text-ink)]">一句话定位</span>
               <input
                 type="text"
-                value={editing.userAddress || ''}
-                onChange={(e) => setEditing({ ...editing, userAddress: e.target.value })}
-                placeholder="例如：你、宝贝、搭档"
-                className="w-full h-10 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13.5px] text-[var(--text-ink)]"
+                value={editing.subtitle || ''}
+                onChange={(e) => setEditing((prev) => ({ ...prev, subtitle: e.target.value }))}
+                placeholder="例如：深夜电台主理人"
+                className="w-full h-10 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-[13.5px] text-[var(--text-ink)] focus:border-[var(--accent-main)] focus:outline-none"
               />
             </label>
           </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12.5px] font-medium text-[var(--text-ink)]">一句话标签 / 副标题</span>
-            <input
-              type="text"
-              value={editing.subtitle || ''}
-              onChange={(e) => setEditing({ ...editing, subtitle: e.target.value })}
-              placeholder="例如：深夜电台主理人 · 毒舌但护短"
-              className="w-full h-10 px-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13.5px] text-[var(--text-ink)]"
+          <label className="block space-y-1">
+            <span className="text-[12.5px] font-medium text-[var(--text-ink)]">开场白</span>
+            <textarea
+              rows={2}
+              value={editing.greeting || ''}
+              onChange={(e) => setEditing((prev) => ({ ...prev, greeting: e.target.value }))}
+              placeholder="Ta 见到你说的第一句话…"
+              className="w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[13.5px] text-[var(--text-ink)] focus:border-[var(--accent-main)] focus:outline-none"
             />
           </label>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12.5px] font-medium text-[var(--text-ink)]">角色人设与说话风格（System Prompt）</span>
+          <label className="block space-y-1">
+            <span className="text-[12.5px] font-medium text-[var(--text-ink)]">核心人设与语气（System Prompt）</span>
             <textarea
-              rows={5}
+              rows={4}
               value={editing.systemPrompt || ''}
-              onChange={(e) => setEditing({ ...editing, systemPrompt: e.target.value })}
-              placeholder="描述 TA 的性格、经历、口头禅、和你的关系以及边界（留空将根据简介自动合成）..."
-              className="w-full p-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
+              onChange={(e) => setEditing((prev) => ({ ...prev, systemPrompt: e.target.value }))}
+              placeholder="描述 Ta 的性格、说话习惯、边界感与和你相处的氛围…"
+              className="w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-ink)] focus:border-[var(--accent-main)] focus:outline-none"
             />
           </label>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12.5px] font-medium text-[var(--text-ink)]">初次见面开场白</span>
-            <textarea
-              rows={3}
-              value={editing.openingMessage || ''}
-              onChange={(e) => setEditing({ ...editing, openingMessage: e.target.value })}
-              placeholder="打开新时间线时 TA 对你说的第一句话..."
-              className="w-full p-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] leading-relaxed text-[var(--text-ink)] resize-y"
-            />
-          </label>
-
-          {/* Per-character Voice Profile Controls */}
-          {(() => {
-            const vp = normalizeVoiceProfile(editing.voiceProfile);
-            return (
-              <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/50 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-ink)]">
-                    <Volume2 className="h-3.5 w-3.5 text-[var(--accent-main)]" strokeWidth={1.8} />
-                    TA 的专属声线与朗读节奏
-                  </div>
-                  {onPreviewVoice && (
-                    <button
-                      type="button"
-                      onClick={() => onPreviewVoice(vp, editing.name || '小涛')}
-                      className="tx-surface inline-flex items-center gap-1 h-7 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                    >
-                      <Play className="h-3 w-3 text-[var(--accent-main)]" strokeWidth={2} />
-                      试听
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {VOICE_STYLE_OPTIONS.map((opt) => {
-                    const selected = vp.style === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() =>
-                          setEditing({
-                            ...editing,
-                            voiceProfile: { ...vp, style: opt.id }
-                          })
-                        }
-                        className={cn(
-                          'tx-surface h-8 px-2.5 rounded-[10px] text-[12px] font-medium cursor-pointer',
-                          selected
-                            ? 'bg-[var(--text-ink)] text-[var(--bg-surface)]'
-                            : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-ink)]'
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="block space-y-1">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="text-[var(--text-muted)]">语速</span>
-                      <span className="tabular-nums font-medium text-[var(--text-ink)]">{vp.rate.toFixed(2)}×</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.7"
-                      max="1.4"
-                      step="0.05"
-                      value={vp.rate}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          voiceProfile: { ...vp, rate: Number(e.target.value) }
-                        })
-                      }
-                      className="w-full accent-[var(--accent-main)] cursor-pointer"
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="text-[var(--text-muted)]">音调</span>
-                      <span className="tabular-nums font-medium text-[var(--text-ink)]">{vp.pitch.toFixed(2)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.7"
-                      max="1.4"
-                      step="0.05"
-                      value={vp.pitch}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          voiceProfile: { ...vp, pitch: Number(e.target.value) }
-                        })
-                      }
-                      className="w-full accent-[var(--accent-main)] cursor-pointer"
-                    />
-                  </label>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="text-[12px] text-[var(--text-muted)]">浏览器偏好声线</span>
-                  <select
-                    value={vp.voiceName || ''}
-                    onChange={(e) =>
-                      setEditing({
-                        ...editing,
-                        voiceProfile: { ...vp, voiceName: e.target.value }
-                      })
+          {/* Voice profile */}
+          <div className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12.5px] font-semibold text-[var(--text-ink)]">声线配置</span>
+              <button
+                type="button"
+                onClick={() => onPreviewVoice?.(editing.voiceProfile, editing.name)}
+                className="press inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[11.5px] font-semibold text-[var(--accent-main)] cursor-pointer"
+              >
+                <Volume2 className="h-3 w-3" strokeWidth={2} />
+                试听
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {VOICE_STYLE_OPTIONS.map((opt) => {
+                const selected = (editing.voiceProfile?.style || 'warm') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      setEditing((prev) => ({
+                        ...prev,
+                        voiceProfile: normalizeVoiceProfile({ ...(prev.voiceProfile || {}), style: opt.id })
+                      }))
                     }
-                    className="w-full h-9 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] text-[var(--text-ink)]"
+                    className={cn(
+                      'press h-7 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer',
+                      selected
+                        ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)]'
+                        : 'border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                    )}
                   >
-                    <option value="">自动优选自然中文声线</option>
-                    {availableVoices.map((v) => (
-                      <option key={`${v.name}-${v.lang}`} value={v.name}>
-                        {v.name} ({v.lang})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            );
-          })()}
-
-          <div className="space-y-2 rounded-[16px] border border-[var(--border-hairline)] p-3.5 bg-[var(--bg-canvas)]/50">
-            <div className="text-[12.5px] font-medium text-[var(--text-ink)]">
-              TA 的生活作息（让舞台随真实时间呈现生活感）
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
-            <div className="grid grid-cols-1 gap-2">
-              {[
-                ['morning', '清晨 / 上午'],
-                ['afternoon', '午后 / 下午'],
-                ['evening', '傍晚 / 夜晚'],
-                ['lateNight', '深夜']
-              ].map(([key, label]) => (
-                <div key={key} className="flex items-center gap-2">
-                  <span className="w-20 shrink-0 text-[12px] text-[var(--text-muted)]">{label}</span>
-                  <input
-                    type="text"
-                    value={editing.dailySchedule?.[key] || ''}
-                    onChange={(e) =>
-                      setEditing({
-                        ...editing,
-                        dailySchedule: {
-                          ...(editing.dailySchedule || {}),
-                          [key]: e.target.value
-                        }
-                      })
-                    }
-                    className="flex-1 h-8 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] text-[var(--text-ink)]"
-                  />
-                </div>
-              ))}
-            </div>
+            {availableVoices.length > 0 && (
+              <select
+                aria-label="浏览器语音音色"
+                value={editing.voiceProfile?.browserVoiceURI || ''}
+                onChange={(e) =>
+                  setEditing((prev) => ({
+                    ...prev,
+                    voiceProfile: normalizeVoiceProfile({
+                      ...(prev.voiceProfile || {}),
+                      browserVoiceURI: e.target.value
+                    })
+                  }))
+                }
+                className="w-full h-9 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[12.5px] text-[var(--text-ink)]"
+              >
+                <option value="">自动匹配中文音色</option>
+                {availableVoices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </form>
       )}

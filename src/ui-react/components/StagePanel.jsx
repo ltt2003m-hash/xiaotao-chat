@@ -49,11 +49,11 @@ const MODE_OPTIONS = [
   { id: AVATAR_MODES.VRM_3D, label: '3D VRM' }
 ];
 
-// Mobile stage height follows the 外观 → 头像大小 preference.
+// Mobile stage height follows the 外观 → 虚拟形象大小 preference.
 const MOBILE_STAGE_HEIGHT = {
-  sm: 'h-[188px]',
-  md: 'h-[min(256px,34dvh)]',
-  lg: 'h-[min(380px,50dvh)]'
+  sm: 'h-[148px]',
+  md: 'h-[min(248px,33dvh)]',
+  lg: 'h-[min(372px,48dvh)]'
 };
 
 function ConversationStatus({ activity }) {
@@ -180,10 +180,14 @@ export function StagePanel({
   const expandRef = useRef(null);
   const stageActRef = useRef(null);
   const gestureRef = useRef(null);
-  const lastTapRef = useRef(0);
+  const singleTapTimerRef = useRef(null);
   const activity = resolveCharacterActivity(character);
   const showsStage = isDesktop || mobileExpanded || isFullscreenCall;
   const isDocked = !isPetMode && !showsStage && !dockHidden;
+
+  useEffect(() => () => {
+    clearTimeout(singleTapTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const el = stageActRef.current;
@@ -269,7 +273,7 @@ export function StagePanel({
     }
   };
 
-  // Touch zones on the living photo: head = 摸摸头, face/body = 戳一戳, long-press = 抱抱, double-tap = 比心.
+  // Touch zones on the living photo: head (<=38%) = 摸摸头, cheek/body = 戳一戳, long-press = 抱抱, double-tap = 比心.
   const zonesEnabled = !isDocked && avatarMode !== AVATAR_MODES.VRM_3D && Boolean(onAvatarInteract);
   const gestureHandlers = zonesEnabled
     ? {
@@ -280,6 +284,10 @@ export function StagePanel({
           const g = { x: e.clientX, y: e.clientY, rect, fired: false, timer: null };
           g.timer = setTimeout(() => {
             g.fired = true;
+            if (singleTapTimerRef.current) {
+              clearTimeout(singleTapTimerRef.current);
+              singleTapTimerRef.current = null;
+            }
             onAvatarInteract('hug', point);
           }, 520);
           gestureRef.current = g;
@@ -297,16 +305,21 @@ export function StagePanel({
           if (!g) return;
           clearTimeout(g.timer);
           if (g.fired) return;
-          const now = Date.now();
           const point = { x: e.clientX, y: e.clientY };
-          if (now - lastTapRef.current < 320) {
-            lastTapRef.current = 0;
+          if (singleTapTimerRef.current) {
+            clearTimeout(singleTapTimerRef.current);
+            singleTapTimerRef.current = null;
             onAvatarInteract('heart', point);
             return;
           }
-          lastTapRef.current = now;
+          const relX = (e.clientX - g.rect.left) / Math.max(1, g.rect.width);
           const relY = (e.clientY - g.rect.top) / Math.max(1, g.rect.height);
-          onAvatarInteract(relY < 0.4 ? 'pat' : 'poke', point);
+          const kind = relY < 0.38 ? 'pat' : 'poke';
+          const side = relX < 0.5 ? -1 : 1;
+          singleTapTimerRef.current = setTimeout(() => {
+            singleTapTimerRef.current = null;
+            onAvatarInteract(kind, { ...point, side });
+          }, 210);
         },
         onPointerCancel() {
           const g = gestureRef.current;
@@ -368,7 +381,7 @@ export function StagePanel({
         'relative flex flex-col shrink-0 w-full max-w-full',
         isFullscreenCall
           ? 'fixed inset-0 z-50 overflow-hidden bg-[#141116] focus:outline-none'
-          : 'overflow-visible px-3 pb-2 lg:overflow-hidden lg:h-full lg:w-[44%] lg:min-w-[400px] lg:max-w-[540px] lg:pb-5 lg:pl-5 lg:pr-2'
+          : 'overflow-visible px-3 pb-2 lg:overflow-hidden lg:h-full lg:w-full lg:py-4 lg:pr-5 lg:pl-2'
       )}
     >
       <input
@@ -427,68 +440,51 @@ export function StagePanel({
             </button>
           </div>
         ) : (
-          showsStage && (
+          showsStage && isDesktop && (
             <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex items-start justify-end gap-2">
-              {isDesktop && (
-                <div className="pointer-events-auto flex items-center gap-2">
-                  <div
-                    role="tablist"
-                    aria-label="化身呈现模式"
-                    className="glass flex items-center gap-0.5 rounded-full border border-[var(--border-hairline)] p-1 shadow-[var(--shadow-card)]"
-                  >
-                    {MODE_OPTIONS.map((opt) => {
-                      const active = avatarMode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => {
-                            haptic('tap');
-                            onSelectAvatarMode(opt.id);
-                          }}
-                          className={cn(
-                            'press h-8 rounded-full px-3 text-[12px] font-semibold cursor-pointer',
-                            active
-                              ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)]'
-                              : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
-                          )}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {avatarMode === AVATAR_MODES.VRM_3D && (
-                    <StageIcon onClick={onResetVrmCamera} title="重置 3D 视角" aria-label="重置 3D 视角">
-                      <RotateCcw className="size-4" strokeWidth={2.1} />
-                    </StageIcon>
-                  )}
-                  <StageIcon
-                    onClick={() => fileInputRef.current?.click()}
-                    title="上传 1 张照片秒变动态化身，或导入 .vrm 模型"
-                    aria-label="上传照片或 VRM 模型"
-                  >
-                    <ImagePlus className="size-4" strokeWidth={2.1} />
-                  </StageIcon>
-                </div>
-              )}
-              {!isDesktop && (
-                <StageIcon
-                  ref={expandRef}
-                  className="pointer-events-auto size-9"
-                  onClick={() => {
-                    setDockHidden(false);
-                    setMobileExpanded(false);
-                  }}
-                  aria-label="收起舞台"
-                  aria-expanded={true}
-                  title="收起舞台，头像变成小窗"
+              <div className="pointer-events-auto flex items-center gap-2">
+                <div
+                  role="tablist"
+                  aria-label="化身呈现模式"
+                  className="glass flex items-center gap-0.5 rounded-full border border-[var(--border-hairline)] p-1 shadow-[var(--shadow-card)]"
                 >
-                  <ChevronUp className="size-4" strokeWidth={2.4} />
+                  {MODE_OPTIONS.map((opt) => {
+                    const active = avatarMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          haptic('tap');
+                          onSelectAvatarMode(opt.id);
+                        }}
+                        className={cn(
+                          'press h-8 rounded-full px-3 text-[12px] font-semibold cursor-pointer',
+                          active
+                            ? 'bg-[var(--accent-fill)] text-[var(--accent-fill-ink)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-ink)]'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {avatarMode === AVATAR_MODES.VRM_3D && (
+                  <StageIcon onClick={onResetVrmCamera} title="重置 3D 视角" aria-label="重置 3D 视角">
+                    <RotateCcw className="size-4" strokeWidth={2.1} />
+                  </StageIcon>
+                )}
+                <StageIcon
+                  onClick={() => fileInputRef.current?.click()}
+                  title="上传 1 张照片秒变动态化身，或导入 .vrm 模型"
+                  aria-label="上传照片或 VRM 模型"
+                >
+                  <ImagePlus className="size-4" strokeWidth={2.1} />
                 </StageIcon>
-              )}
+              </div>
             </div>
           )
         )}
@@ -780,6 +776,26 @@ export function StagePanel({
               )}
             </div>
           )
+        )}
+
+        {/* Mobile bottom-center Muse pill grabber (collapses stage into mini-dock) */}
+        {!isFullscreenCall && !isDesktop && mobileExpanded && (
+          <button
+            ref={expandRef}
+            type="button"
+            data-stage-grabber="true"
+            aria-label="收起舞台"
+            aria-expanded={true}
+            title="收起舞台，头像变成小窗"
+            onClick={() => {
+              haptic('soft');
+              setDockHidden(false);
+              setMobileExpanded(false);
+            }}
+            className="press absolute bottom-1.5 left-1/2 z-30 inline-flex h-5 w-12 -translate-x-1/2 items-center justify-center rounded-full cursor-pointer"
+          >
+            <span aria-hidden="true" className="block h-1 w-9 rounded-full bg-[var(--text-ink)]/35 shadow-[0_1px_2px_rgba(255,255,255,0.65)]" />
+          </button>
         )}
       </div>
 

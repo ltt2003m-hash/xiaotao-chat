@@ -5,6 +5,7 @@ import { createId } from '../core/events.js';
 import {
   DEFAULT_CHARACTER_ID,
   createCharacterStore,
+  normalizeFaceRig,
   resolveCharacterActivity
 } from '../core/characterStore.js';
 import {
@@ -73,6 +74,7 @@ import { createLivePhotoDriver } from '../stage/livePhotoDriver.js';
 import { createChibi25dDriver } from '../stage/chibi25dDriver.js';
 import { createVrmDriver } from '../stage/vrmDriver.js';
 import { createLipSyncController } from '../stage/lipSync.js';
+import { createTextCadenceLipSync } from '../stage/textCadenceLipSync.js';
 
 import { createAmbientAudio } from '../runtime/ambientAudio.js';
 import {
@@ -101,9 +103,14 @@ import { StagePanel } from './components/StagePanel.jsx';
 import { TimelineChat } from './components/TimelineChat.jsx';
 import { AppHeader } from './components/AppHeader.jsx';
 import { TabBar } from './components/TabBar.jsx';
-import { InteractMenu } from './components/InteractMenu.jsx';
-import { SideSheet } from './components/SideSheet.jsx';
-import { AppearanceSheet } from './components/AppearanceSheet.jsx';
+import { cn } from './lib/cn.js';
+
+const InteractMenu = lazy(() => import('./components/InteractMenu.jsx')
+  .then(({ InteractMenu }) => ({ default: InteractMenu })));
+const SideSheet = lazy(() => import('./components/SideSheet.jsx')
+  .then(({ SideSheet }) => ({ default: SideSheet })));
+const AppearanceSheet = lazy(() => import('./components/AppearanceSheet.jsx')
+  .then(({ AppearanceSheet }) => ({ default: AppearanceSheet })));
 import {
   applyPalette,
   extractPaletteFromImage,
@@ -348,6 +355,10 @@ export function App() {
   const stageCaptionTimerRef = useRef(null);
   const fullscreenTriggerRef = useRef(null);
   const interactTriggerRef = useRef(null);
+  const textLipSyncRef = useRef(null);
+  const textLipRafRef = useRef(null);
+  const [avatarTelemetry, setAvatarTelemetry] = useState(null);
+  const [videoLoopSlots, setVideoLoopSlots] = useState({});
 
   const activeCharacter = useMemo(
     () => characters.find((c) => c.id === activeCharId) || characters[0] || null,
@@ -497,14 +508,18 @@ export function App() {
     const cid = charObj.id;
     const seq = ++workspaceLoadSeqRef.current;
 
-    const [timeline, docs, cands, tombs, logs, photoAsset, vrmAsset] = await Promise.all([
+    const [timeline, docs, cands, tombs, logs, photoAsset, vrmAsset, vidIdle, vidThink, vidSpeak, vidHappy] = await Promise.all([
       hermesRef.current.getTimeline(cid),
       hermesRef.current.getMemoryDocs(cid),
       hermesRef.current.listPendingCandidates(cid),
       hermesRef.current.listTombstones(cid),
       hermesRef.current.listDreamLogs(cid),
       charStoreRef.current.getCharacterAsset(cid, 'photo'),
-      charStoreRef.current.getCharacterAsset(cid, 'vrm')
+      charStoreRef.current.getCharacterAsset(cid, 'vrm'),
+      charStoreRef.current.getCharacterAsset(cid, 'video_idle'),
+      charStoreRef.current.getCharacterAsset(cid, 'video_thinking'),
+      charStoreRef.current.getCharacterAsset(cid, 'video_speaking'),
+      charStoreRef.current.getCharacterAsset(cid, 'video_happy')
     ]);
     if (workspaceLoadSeqRef.current !== seq) return;
 
@@ -537,9 +552,23 @@ export function App() {
 
     setCharacterPhotoMap((prev) => ({ ...prev, [cid]: resolvedPhoto }));
 
+    const slotBlobs = {
+      idle: vidIdle?.data || null,
+      thinking: vidThink?.data || null,
+      speaking: vidSpeak?.data || null,
+      happy: vidHappy?.data || null
+    };
+    setVideoLoopSlots({
+      idle: Boolean(slotBlobs.idle),
+      thinking: Boolean(slotBlobs.thinking),
+      speaking: Boolean(slotBlobs.speaking),
+      happy: Boolean(slotBlobs.happy)
+    });
+
     if (avatarMgrRef.current) {
       avatarMgrRef.current.setPhotoSource(resolvedPhoto);
       avatarMgrRef.current.setFaceRig?.(charObj.faceRig || null);
+      avatarMgrRef.current.setVideoLoops?.(slotBlobs);
       if (vrmAsset?.data && avatarMode === AVATAR_MODES.VRM_3D) {
         avatarMgrRef.current.loadCustomVrm(vrmAsset.data).catch(() => {});
       }
@@ -948,6 +977,7 @@ export function App() {
       const livePhoto = createLivePhotoDriver({
         photoSource: photoMap[activeObj.id] || './assets/xiaotao-idle.webp',
         faceRig: activeObj.faceRig || null,
+        externalTapGestures: true,
         onClickPortrait: () => handlePortraitTapRef.current?.()
       });
       const chibi25d = createChibi25dDriver({
@@ -977,6 +1007,24 @@ export function App() {
         }
       });
       avatarMgrRef.current = avatarMgr;
+      let lastTelEmit = 0;
+      avatarMgr.subscribeTelemetry?.((tel) => {
+        if (cancelled) return;
+        const now = performance.now();
+        if (now - lastTelEmit >= 110) {
+          lastTelEmit = now;
+          setAvatarTelemetry(tel);
+        }
+      });
+
+      const textLipSync = createTextCadenceLipSync({
+        onViseme: (visemes) => {
+          if (!voiceOutputEnabledRef.current && !lipSyncRef.current?.isSpeaking?.() && !browserTtsRef.current?.isSpeaking?.()) {
+            avatarMgr.setVisemes(visemes);
+          }
+        }
+      });
+      textLipSyncRef.current = textLipSync;
 
       // Coordinated speaking state across both Web Audio LipSync (CosyVoice) & Browser TTS
       const syncHandsFreeSpeaking = (isNowSpeaking) => {
@@ -1074,10 +1122,9 @@ export function App() {
         }
       });
 
-      setReady(true);
       await loadCharacterWorkspace(activeObj);
 
-      // Execute one-shot deep-link action (?action=focus|sleep|checkin)
+      // Execute one-shot deep-link action (?action=focus|sleep|checkin) before first render
       if (!cancelled && !deepLinkAppliedRef.current && deepLink.action) {
         deepLinkAppliedRef.current = true;
         if (deepLink.action === DEEP_LINK_ACTIONS.FOCUS) {
@@ -1118,6 +1165,10 @@ export function App() {
           setCurrentExpr('gentle');
           setLiveSubtitle(greeting.message);
         }
+      }
+
+      if (!cancelled) {
+        setReady(true);
       }
 
       return () => {
@@ -1229,8 +1280,18 @@ export function App() {
     try {
       browserTtsRef.current?.stop?.();
     } catch {}
+    try {
+      textLipSyncRef.current?.stop?.();
+    } catch {}
+    if (textLipRafRef.current) {
+      cancelAnimationFrame(textLipRafRef.current);
+      textLipRafRef.current = null;
+    }
+    avatarMgrRef.current?.setVisemes?.({ energy: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 });
+    avatarMgrRef.current?.setThinking?.(false);
     avatarMgrRef.current?.setWatching?.(false);
     avatarMgrRef.current?.setListening?.(false);
+    avatarMgrRef.current?.setUserTyping?.(false, 0);
     setIsStreaming(false);
     setStreamingText('');
   }, [abortProactiveWhisper]);
@@ -1509,12 +1570,67 @@ export function App() {
     if (!activeCharacter || !file) return;
     try {
       const compressed = await compressImageBlobToDataUrl(file, { maxEdge: 1280, quality: 0.86 });
+      let detectedRig = null;
+      try {
+        const { detectFaceRigFromImage } = await import('../stage/faceRigDetector.js');
+        const det = await detectFaceRigFromImage(compressed.dataUrl);
+        if (det?.rig) {
+          detectedRig = normalizeFaceRig({
+            ...det.rig,
+            calibrated: true,
+            eyeAspect: det.eyeAspect,
+            eyeOpennessHint: det.eyeOpennessHint
+          });
+        }
+      } catch {}
       await handleUploadCharacterPhoto(activeCharacter.id, compressed.dataUrl);
+      if (detectedRig) {
+        avatarMgrRef.current?.setFaceRig?.(detectedRig);
+        const updated = await charStoreRef.current?.saveCharacter?.({
+          ...activeCharacter,
+          avatarMode: 'photo_live',
+          faceRig: detectedRig
+        });
+        if (updated) {
+          const nextList = await charStoreRef.current.listCharacters();
+          setCharacters(nextList);
+        }
+      }
       toast.success(`已为「${activeCharacter.name}」激活单图动态化身`);
     } catch (err) {
-      toast.error(err?.message || '图片载入失败');
+      toast.error(err?.message || '图片已损坏或格式不支持，已保留原化身');
     }
   }, [activeCharacter, handleUploadCharacterPhoto]);
+
+  const handleUploadVideoLoop = useCallback(async (charId, slotId, file) => {
+    if (!charId || !slotId || !file || !charStoreRef.current) return;
+    await charStoreRef.current.saveCharacterAsset(charId, `video_${slotId}`, file, { fileName: file.name });
+    if (charId === activeCharIdRef.current) {
+      const slots = ['idle', 'thinking', 'speaking', 'happy'];
+      const assets = await Promise.all(
+        slots.map((slot) => charStoreRef.current.getCharacterAsset(charId, `video_${slot}`))
+      );
+      const slotBlobs = Object.fromEntries(slots.map((slot, i) => [slot, assets[i]?.data || null]));
+      setVideoLoopSlots(Object.fromEntries(slots.map((slot) => [slot, Boolean(slotBlobs[slot])])));
+      avatarMgrRef.current?.setVideoLoops?.(slotBlobs);
+    }
+    toast.success(`已绑定 ${slotId} 状态动态循环视频`);
+  }, []);
+
+  const handleClearVideoLoop = useCallback(async (charId, slotId) => {
+    if (!charId || !slotId || !charStoreRef.current) return;
+    await charStoreRef.current.deleteCharacterAsset(charId, `video_${slotId}`);
+    if (charId === activeCharIdRef.current) {
+      const slots = ['idle', 'thinking', 'speaking', 'happy'];
+      const assets = await Promise.all(
+        slots.map((slot) => charStoreRef.current.getCharacterAsset(charId, `video_${slot}`))
+      );
+      const slotBlobs = Object.fromEntries(slots.map((slot, i) => [slot, assets[i]?.data || null]));
+      setVideoLoopSlots(Object.fromEntries(slots.map((slot) => [slot, Boolean(slotBlobs[slot])])));
+      avatarMgrRef.current?.setVideoLoops?.(slotBlobs);
+    }
+    toast.info(`已清除 ${slotId} 视频循环，自动切回单图动态`);
+  }, []);
 
   const handleQuickStageVrm = useCallback(async (file) => {
     if (!activeCharacter) return;
@@ -1583,6 +1699,13 @@ export function App() {
         ts: userMsg.ts
       });
 
+      setStageAct(null);
+      setStageCaption(null);
+      if (typeof document !== 'undefined') {
+        document.querySelectorAll('.fx-layer .fx-particle').forEach((n) => n.remove());
+      }
+      avatarMgrRef.current?.setThinking?.(false);
+      avatarMgrRef.current?.setActivity?.('idle');
       avatarMgrRef.current?.setPose('soft');
       avatarMgrRef.current?.setExpression('gentle');
       setCurrentPose('soft');
@@ -1716,6 +1839,9 @@ export function App() {
           speechBuf += delta;
           setStreamingText(acc);
           setLiveSubtitle(acc);
+          if (!voiceOutputEnabledRef.current && delta) {
+            textLipSyncRef.current?.pushTextDelta?.(delta);
+          }
           flushDemoSpeech(false);
         },
         onAborted: () => {
@@ -1733,6 +1859,7 @@ export function App() {
           activeAbortRef.current = null;
           setIsStreaming(false);
           setStreamingText('');
+          textLipSyncRef.current?.finish?.();
           flushDemoSpeech(true);
 
           const cleanReply = String(evt?.payload?.text || acc).trim();
@@ -1970,6 +2097,7 @@ export function App() {
       activeRunIdRef.current = null;
       activeAbortRef.current = null;
       avatarMgrRef.current?.setWatching?.(false);
+      textLipSyncRef.current?.finish?.();
       setIsStreaming(false);
       setStreamingText('');
 
@@ -2037,6 +2165,9 @@ export function App() {
             acc += delta;
             setStreamingText(acc);
             setLiveSubtitle(acc);
+            if (!voiceOutputEnabledRef.current && delta) {
+              textLipSyncRef.current?.pushTextDelta?.(delta);
+            }
           },
           onAudioChunk: (evt) => {
             if (evt?.runId && evt.runId !== runId) return;
@@ -2087,6 +2218,9 @@ export function App() {
             streamSpeechBuf += delta;
             setStreamingText(acc);
             setLiveSubtitle(acc);
+            if (!voiceOutputEnabledRef.current && delta) {
+              textLipSyncRef.current?.pushTextDelta?.(delta);
+            }
             flushOnlineSpeech(false);
           },
           onDone: (evt) => {
@@ -2811,15 +2945,43 @@ export function App() {
     night: { expr: 'gentle', motion: 'lower_voice', act: 'sleepy', caption: '晚安，做个好梦', particles: 'sparkle', count: 6, haptic: 'soft' }
   };
 
+  // Sync avatar FSM thinking & silent text-cadence lip-sync
+  const isThinkingNow = Boolean(sendBusy || (isStreaming && !streamingText));
+  useEffect(() => {
+    avatarMgrRef.current?.setThinking?.(isThinkingNow);
+  }, [isThinkingNow]);
+
+  useEffect(() => {
+    if (!isStreaming || voiceOutputEnabled) {
+      if (textLipRafRef.current) {
+        cancelAnimationFrame(textLipRafRef.current);
+        textLipRafRef.current = null;
+      }
+      return undefined;
+    }
+    let lastT = performance.now();
+    const tick = (now) => {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastT) / 1000));
+      lastT = now;
+      textLipSyncRef.current?.step?.(dt);
+      textLipRafRef.current = requestAnimationFrame(tick);
+    };
+    textLipRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (textLipRafRef.current) {
+        cancelAnimationFrame(textLipRafRef.current);
+        textLipRafRef.current = null;
+      }
+    };
+  }, [isStreaming, voiceOutputEnabled]);
+
   function handleAvatarInteract(kind, point) {
     const r = INTERACT_REACTIONS[kind];
     if (!r) return;
     const mgr = avatarMgrRef.current;
     lastUserActivityAtRef.current = Date.now();
-    if (r.tap) mgr?.triggerTapReaction?.();
-    if (r.motion) {
-      mgr?.playMotion?.(r.motion);
-    }
+    // Drive v2 facial + body choreography via AvatarDriver Hub FSM
+    mgr?.triggerReaction?.(kind, { side: point?.side });
     if (!activeRunIdRef.current) {
       mgr?.setExpression?.(r.expr);
       setCurrentExpr(r.expr);
@@ -2827,7 +2989,6 @@ export function App() {
       portraitTapTimerRef.current = setTimeout(() => {
         if (activeRunIdRef.current) return;
         const rest = mapPoseToExpression(currentPoseRef.current);
-        if (r.motion) mgr?.setPose?.(currentPoseRef.current);
         mgr?.setExpression?.(rest);
         setCurrentExpr(rest);
       }, 1600);
@@ -2929,235 +3090,242 @@ export function App() {
         toastOptions={{ style: { borderRadius: '16px' } }}
       />
 
-      {/* Muse-style floating header */}
-      <AppHeader
-        character={activeCharacter}
-        portraitUrl={activePortraitUrl}
-        statusText={headerStatusText}
-        showOfflineBadge={offlineDemoActive && !textRouteReady}
-        onOfflineBadgeClick={() => {
-          setSettingsFocusVision(false);
-          setSettingsOpen(true);
-        }}
-        inert={isFullscreenCall}
-        interactOpen={interactOpen}
-        fullscreenTriggerRef={fullscreenTriggerRef}
-        interactTriggerRef={interactTriggerRef}
-        onOpenSideSheet={() => setSideSheetOpen(true)}
-        onOpenCharacterStudio={() => setCharDrawerOpen(true)}
-        onEnterFullscreen={() => {
-          setInteractOpen(false);
-          setIsFullscreenCall(true);
-        }}
-        onToggleInteract={() => setInteractOpen((v) => !v)}
-      />
-
-      {/* Main Responsive Workspace: Desktop Left Gallery Stage + Right Timeline / Mobile Vertical Stack */}
-      <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
-        <StagePanel
-          stageMountRef={stageMountRef}
-          character={activeCharacter}
-          portraitUrl={characterPhotoMap[activeCharacter?.id] || activeCharacter?.defaultAvatarUrl}
-          avatarMode={avatarMode}
-          avatarStatus={avatarStatus}
-          conversationActivity={conversationActivity}
-          canInterrupt={sendBusy || isStreaming || isPlayingVoice}
-          isFullscreenCall={isFullscreenCall}
-          isPetMode={false}
-          nightTheme={nightTheme}
-          rainEnabled={rainEnabled}
-          voiceOutputEnabled={voiceOutputEnabled}
-          callState={callState}
-          liveSubtitle={isStreaming || sendBusy ? streamingText : liveSubtitle}
-          dreamRunning={dreamRunning}
-          onSelectAvatarMode={(mode) => avatarMgrRef.current?.setMode(mode)}
-          onToggleFullscreenCall={setIsFullscreenCall}
-          onToggleNightTheme={handleToggleNightTheme}
-          onToggleRain={() => {
-            const next = !rainEnabled;
-            setRainEnabled(next);
-            if (next) {
-              ambientRef.current?.setVolume?.(sleepState?.phase === 'active' ? sleepState.rainVolume : 1);
-            }
-            ambientRef.current?.setEnabled?.(next);
-          }}
-          onToggleVoiceOutput={handleToggleVoiceOutput}
-          onToggleHandsFreeCall={handleToggleHandsFreeCall}
-          onStopPlayback={stopCurrentTurn}
-          onStageVisibilityChange={setStageVisibility}
-          avatarSize={appearance.avatarSize}
-          stageAct={stageAct}
-          stageCaption={stageCaption}
-          fullscreenReturnFocusRef={fullscreenTriggerRef}
-          onAvatarInteract={handleAvatarInteract}
-          onTriggerDream={() => handleRunDream({ source: 'stage_button' })}
-          onQuickUploadPhoto={handleQuickStagePhoto}
-          onQuickUploadVrm={handleQuickStageVrm}
-          onResetVrmCamera={() => avatarMgrRef.current?.resetCamera?.()}
-          stageToolbarSlot={
-            <PluginSlotRenderer
-              slot={PLUGIN_SLOTS.STAGE_TOOLBAR}
-              plugins={plugins}
-              context={pluginSlotContext}
-            />
-          }
-          stageOverlaySlot={
-            <PluginSlotRenderer
-              slot={PLUGIN_SLOTS.STAGE_OVERLAY}
-              plugins={plugins}
-              context={pluginSlotContext}
-            />
-          }
+      {/* Main Responsive Shell: Push-slides right when mobile SideSheet opens; Desktop 3-Zone Muse Workbench */}
+      <div
+        data-main-shell="true"
+        className={cn(
+          'shell-push relative flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden bg-[var(--bg-canvas)]',
+          sideSheetOpen && 'translate-x-[77.4vw] scale-[0.96] rounded-[24px] shadow-[var(--shadow-float)] lg:translate-x-0 lg:scale-100 lg:rounded-none lg:shadow-none'
+        )}
+      >
+        {/* Mobile bottom 5-slot pill (order-last) / Desktop far-left 56px vertical Icon Rail (lg:order-first) */}
+        <TabBar
+          active={activeTab}
+          onSelect={handleSelectTab}
+          inert={isFullscreenCall}
+          badges={{ settings: !textRouteReady && !offlineDemoActive }}
         />
 
-        <div inert={isFullscreenCall} className="flex flex-1 min-h-0 min-w-0 flex-col">
-          {visionDegradePrompt && (
-            <div
-              role="alert"
-              data-vision-degrade-banner="true"
-              className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-[24px] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)] space-y-2.5"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
-                  {visionDegradePrompt.message}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setVisionDegradePrompt(null)}
-                  aria-label="关闭提示"
-                  className="press shrink-0 inline-flex size-8 items-center justify-center rounded-full text-[16px] leading-none text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                >
-                  ×
-                </button>
-              </div>
-              {visionDegradePrompt.pendingText && (
-                <p className="truncate text-[11.5px] text-[var(--text-muted)]">
-                  待发文字：「{visionDegradePrompt.pendingText}」
-                </p>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSettingsFocusVision(true);
-                    setSettingsOpen(true);
-                  }}
-                  className="press h-9 px-4 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
-                >
-                  打开设置配置视觉模型
-                </button>
-                {visionDegradePrompt.canStripImage && (
+        {/* Responsive Grid: Mobile [Header / Stage / Chat] | Desktop [Center (Header + Chat) | Right Stage Inspector] */}
+        <div className="grid flex-1 min-h-0 min-w-0 grid-cols-1 grid-rows-[auto_auto_minmax(0,1fr)] lg:grid-cols-[minmax(0,1fr)_minmax(340px,440px)] lg:grid-rows-[auto_minmax(0,1fr)] overflow-hidden">
+          <div className="min-w-0 lg:col-start-1 lg:row-start-1">
+            <AppHeader
+              character={activeCharacter}
+              portraitUrl={activePortraitUrl}
+              statusText={headerStatusText}
+              avatarTelemetry={avatarTelemetry}
+              showOfflineBadge={offlineDemoActive && !textRouteReady}
+              hasUnreadHint={pendingCandidates.length > 0 || Boolean(checkinCard)}
+              onOfflineBadgeClick={() => {
+                setSettingsFocusVision(false);
+                setSettingsOpen(true);
+              }}
+              inert={isFullscreenCall}
+              interactOpen={interactOpen}
+              fullscreenTriggerRef={fullscreenTriggerRef}
+              interactTriggerRef={interactTriggerRef}
+              onOpenSideSheet={() => setSideSheetOpen(true)}
+              onOpenCharacterStudio={() => setCharDrawerOpen(true)}
+              onEnterFullscreen={() => {
+                setInteractOpen(false);
+                setIsFullscreenCall(true);
+              }}
+              onToggleInteract={() => setInteractOpen((v) => !v)}
+            />
+          </div>
+
+          <div className="min-w-0 lg:col-start-2 lg:row-start-1 lg:row-span-2 lg:h-full">
+            <StagePanel
+              stageMountRef={stageMountRef}
+              character={activeCharacter}
+              portraitUrl={characterPhotoMap[activeCharacter?.id] || activeCharacter?.defaultAvatarUrl}
+              avatarMode={avatarMode}
+              avatarStatus={avatarStatus}
+              conversationActivity={conversationActivity}
+              canInterrupt={sendBusy || isStreaming || isPlayingVoice}
+              isFullscreenCall={isFullscreenCall}
+              isPetMode={false}
+              nightTheme={nightTheme}
+              rainEnabled={rainEnabled}
+              voiceOutputEnabled={voiceOutputEnabled}
+              callState={callState}
+              liveSubtitle={isStreaming || sendBusy ? streamingText : liveSubtitle}
+              dreamRunning={dreamRunning}
+              onSelectAvatarMode={(mode) => avatarMgrRef.current?.setMode(mode)}
+              onToggleFullscreenCall={setIsFullscreenCall}
+              onToggleNightTheme={handleToggleNightTheme}
+              onToggleRain={() => {
+                const next = !rainEnabled;
+                setRainEnabled(next);
+                if (next) {
+                  ambientRef.current?.setVolume?.(sleepState?.phase === 'active' ? sleepState.rainVolume : 1);
+                }
+                ambientRef.current?.setEnabled?.(next);
+              }}
+              onToggleVoiceOutput={handleToggleVoiceOutput}
+              onToggleHandsFreeCall={handleToggleHandsFreeCall}
+              onStopPlayback={stopCurrentTurn}
+              onStageVisibilityChange={setStageVisibility}
+              avatarSize={appearance.avatarSize}
+              stageAct={stageAct}
+              stageCaption={stageCaption}
+              fullscreenReturnFocusRef={fullscreenTriggerRef}
+              onAvatarInteract={handleAvatarInteract}
+              onTriggerDream={() => handleRunDream({ source: 'stage_button' })}
+              onQuickUploadPhoto={handleQuickStagePhoto}
+              onQuickUploadVrm={handleQuickStageVrm}
+              onResetVrmCamera={() => avatarMgrRef.current?.resetCamera?.()}
+              stageToolbarSlot={
+                <PluginSlotRenderer
+                  slot={PLUGIN_SLOTS.STAGE_TOOLBAR}
+                  plugins={plugins}
+                  context={pluginSlotContext}
+                />
+              }
+              stageOverlaySlot={
+                <PluginSlotRenderer
+                  slot={PLUGIN_SLOTS.STAGE_OVERLAY}
+                  plugins={plugins}
+                  context={pluginSlotContext}
+                />
+              }
+            />
+          </div>
+
+          <div inert={isFullscreenCall} className="flex min-h-0 min-w-0 flex-col lg:col-start-1 lg:row-start-2">
+            {visionDegradePrompt && (
+              <div
+                role="alert"
+                data-vision-degrade-banner="true"
+                className="shrink-0 mx-4 sm:mx-6 mt-3 rounded-[24px] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)] space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
+                    {visionDegradePrompt.message}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setVisionDegradePrompt(null)}
+                    aria-label="关闭提示"
+                    className="press shrink-0 inline-flex size-8 items-center justify-center rounded-full text-[16px] leading-none text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+                {visionDegradePrompt.pendingText && (
+                  <p className="truncate text-[11.5px] text-[var(--text-muted)]">
+                    待发文字：「{visionDegradePrompt.pendingText}」
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      const textOnly = visionDegradePrompt.pendingText;
-                      setVisionDegradePrompt(null);
-                      setAttachedVision(null);
-                      if (textOnly) {
-                        handleSendMessage(textOnly, { stripImage: true });
-                      } else {
-                        toast.info('已移除图片，可直接输入文字发送');
-                      }
+                      setSettingsFocusVision(true);
+                      setSettingsOpen(true);
                     }}
-                    className="press h-9 px-4 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    className="press h-9 px-4 rounded-full bg-[var(--accent-main)] text-[var(--accent-ink)] text-[12.5px] font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
                   >
-                    移除图片仅发文字
+                    打开设置配置视觉模型
                   </button>
-                )}
+                  {visionDegradePrompt.canStripImage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const textOnly = visionDegradePrompt.pendingText;
+                        setVisionDegradePrompt(null);
+                        setAttachedVision(null);
+                        if (textOnly) {
+                          handleSendMessage(textOnly, { stripImage: true });
+                        } else {
+                          toast.info('已移除图片，可直接输入文字发送');
+                        }
+                      }}
+                      className="press h-9 px-4 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                    >
+                      移除图片仅发文字
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          <TimelineChat
-            character={activeCharacter}
-            messages={messages}
-            streamingText={streamingText}
-            isStreaming={isStreaming}
-            isPlayingVoice={isPlayingVoice}
-            sendBusy={sendBusy}
-            pendingCandidates={pendingCandidates}
-            lateNightNudge={lateNightNudge}
-            outboundSummary={outboundSummary}
-            attachedVision={attachedVision}
-            isRecordingVoice={isRecordingVoice}
-            voiceInterimText={voiceInterimText}
-            pluginCount={plugins.length}
-            enabledPluginCount={enabledPluginCount}
-            checkinCard={checkinCard}
-            showFirstRunWelcome={!textRouteReady && !offlineDemoActive}
-            offlineDemoActive={offlineDemoActive}
-            offlineDemoBeat={offlineDemoBeat}
-            offlineDemoChips={offlineDemoChips}
-            dreamRunning={dreamRunning}
-            unconfiguredPrompt={unconfiguredPrompt}
-            onStartOfflineDemo={handleStartOfflineDemo}
-            onQuickUploadPhoto={handleQuickStagePhoto}
-            onOpenSettings={() => {
-              setSettingsFocusVision(false);
-              setSettingsOpen(true);
-            }}
-            onSelectDemoChip={(chipText) => {
-              handleSendMessage(chipText, { forceOfflineDemo: true, fromDemoChip: true });
-            }}
-            onTriggerDream={() => handleRunDream({ source: 'offline_demo' })}
-            onDismissUnconfiguredPrompt={() => setUnconfiguredPrompt(null)}
-            onSendInOfflineDemo={(pendingText) => {
-              setUnconfiguredPrompt(null);
-              if (pendingText) {
-                handleSendMessage(pendingText, { forceOfflineDemo: true });
-              } else {
-                handleStartOfflineDemo();
+            <TimelineChat
+              character={activeCharacter}
+              messages={messages}
+              streamingText={streamingText}
+              isStreaming={isStreaming}
+              isPlayingVoice={isPlayingVoice}
+              sendBusy={sendBusy}
+              pendingCandidates={pendingCandidates}
+              lateNightNudge={lateNightNudge}
+              outboundSummary={outboundSummary}
+              attachedVision={attachedVision}
+              isRecordingVoice={isRecordingVoice}
+              voiceInterimText={voiceInterimText}
+              checkinCard={checkinCard}
+              showFirstRunWelcome={!textRouteReady && !offlineDemoActive}
+              offlineDemoActive={offlineDemoActive}
+              offlineDemoBeat={offlineDemoBeat}
+              offlineDemoChips={offlineDemoChips}
+              dreamRunning={dreamRunning}
+              unconfiguredPrompt={unconfiguredPrompt}
+              onStartOfflineDemo={handleStartOfflineDemo}
+              onQuickUploadPhoto={handleQuickStagePhoto}
+              onOpenSettings={() => {
+                setSettingsFocusVision(false);
+                setSettingsOpen(true);
+              }}
+              onSelectDemoChip={(chipText) => {
+                handleSendMessage(chipText, { forceOfflineDemo: true, fromDemoChip: true });
+              }}
+              onTriggerDream={() => handleRunDream({ source: 'offline_demo' })}
+              onDismissUnconfiguredPrompt={() => setUnconfiguredPrompt(null)}
+              onSendInOfflineDemo={(pendingText) => {
+                setUnconfiguredPrompt(null);
+                if (pendingText) {
+                  handleSendMessage(pendingText, { forceOfflineDemo: true });
+                } else {
+                  handleStartOfflineDemo();
+                }
+              }}
+              onSelectCheckinReply={handleSelectCheckinReply}
+              onDismissCheckinCard={() => setCheckinCard(null)}
+              composerDockSlot={
+                <PluginSlotRenderer
+                  slot={PLUGIN_SLOTS.COMPOSER_DOCK}
+                  plugins={plugins}
+                  context={pluginSlotContext}
+                />
               }
-            }}
-            onSelectCheckinReply={handleSelectCheckinReply}
-            onDismissCheckinCard={() => setCheckinCard(null)}
-            composerDockSlot={
-              <PluginSlotRenderer
-                slot={PLUGIN_SLOTS.COMPOSER_DOCK}
-                plugins={plugins}
-                context={pluginSlotContext}
-              />
-            }
-            onSendMessage={handleSendMessage}
-            onStopStreaming={stopCurrentTurn}
-            onConfirmCandidate={handleConfirmCandidate}
-            onIgnoreCandidate={handleIgnoreCandidate}
-            onDismissLateNightNudge={() => {
-              lateNightDismissedRef.current = true;
-              setLateNightNudge(null);
-            }}
-            onPickVisionPhoto={handlePickVisionPhoto}
-            onCaptureVisionCamera={handleCaptureCamera}
-            onCaptureVisionScreen={handleCaptureScreen}
-            onClearVision={() => {
-              setAttachedVision(null);
-              setVisionDegradePrompt(null);
-            }}
-            onToggleVoiceRecord={handleToggleVoiceRecord}
-            petEnabled={appearance.pet}
-            portraitUrl={activePortraitUrl}
-            faceRig={activeCharacter?.faceRig || null}
-            nightTheme={nightTheme}
-          />
-
-          <TabBar
-            active={activeTab}
-            onSelect={handleSelectTab}
-            inert={isFullscreenCall}
-            badges={{ settings: !textRouteReady && !offlineDemoActive }}
-          />
+              onSendMessage={handleSendMessage}
+              onStopStreaming={stopCurrentTurn}
+              onConfirmCandidate={handleConfirmCandidate}
+              onIgnoreCandidate={handleIgnoreCandidate}
+              onDismissLateNightNudge={() => {
+                lateNightDismissedRef.current = true;
+                setLateNightNudge(null);
+              }}
+              onPickVisionPhoto={handlePickVisionPhoto}
+              onCaptureVisionCamera={handleCaptureCamera}
+              onCaptureVisionScreen={handleCaptureScreen}
+              onClearVision={() => {
+                setAttachedVision(null);
+                setVisionDegradePrompt(null);
+              }}
+              onToggleVoiceRecord={handleToggleVoiceRecord}
+              onTypingChange={(active, caretProgress) => {
+                avatarMgrRef.current?.setUserTyping?.(active && !isStreaming, caretProgress);
+              }}
+              petEnabled={appearance.pet}
+              portraitUrl={activePortraitUrl}
+              faceRig={activeCharacter?.faceRig || null}
+              avatarTelemetry={avatarTelemetry}
+              nightTheme={nightTheme}
+            />
+          </div>
         </div>
       </div>
-
-      <InteractMenu
-        open={interactOpen}
-        onClose={() => setInteractOpen(false)}
-        triggerRef={interactTriggerRef}
-        onAction={(id) => {
-          setInteractOpen(false);
-          handleAvatarInteract(id);
-        }}
-      />
 
       {/* Drawers & Modals */}
       <Suspense fallback={<p role="status" className="fixed bottom-4 left-4 right-4 z-40 mx-auto w-fit rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-sm">正在打开面板…</p>}>
@@ -3171,8 +3339,25 @@ export function App() {
         onSaveCharacter={handleSaveCharacter}
         onDeleteCharacter={handleDeleteCharacter}
         onImportCardJson={handleImportCardJson}
+        avatarTelemetry={avatarTelemetry}
+        videoLoopSlots={videoLoopSlots}
         onUploadCharacterPhoto={handleUploadCharacterPhoto}
         onUploadCharacterVrm={handleUploadCharacterVrm}
+        onUploadVideoLoop={handleUploadVideoLoop}
+        onClearVideoLoop={handleClearVideoLoop}
+        onPreviewAvatarState={(mode) => {
+          if (mode === 'blink') avatarMgrRef.current?.triggerBlink?.({ double: true });
+          else if (mode === 'thinking') {
+            avatarMgrRef.current?.setThinking?.(true);
+            setTimeout(() => avatarMgrRef.current?.setThinking?.(false), 1800);
+          } else if (mode === 'pat') {
+            handleAvatarInteract('pat');
+          }
+        }}
+        onOpenMemoryDrawer={() => {
+          setMemoryDrawerTab('hermes');
+          setMemoryDrawerOpen(true);
+        }}
         onPreviewFaceRig={(rig, opts) => {
           avatarMgrRef.current?.setFaceRig?.(rig);
           if (opts?.simulateMotion) {
@@ -3330,9 +3515,18 @@ export function App() {
           setWsStatus('浏览器直连');
         }}
       />}
-      </Suspense>
 
-      <SideSheet
+      {interactOpen && <InteractMenu
+        open={interactOpen}
+        onClose={() => setInteractOpen(false)}
+        triggerRef={interactTriggerRef}
+        onAction={(id) => {
+          setInteractOpen(false);
+          handleAvatarInteract(id);
+        }}
+      />}
+
+      {sideSheetOpen && <SideSheet
         open={sideSheetOpen}
         onOpenChange={setSideSheetOpen}
         characters={characters}
@@ -3343,9 +3537,18 @@ export function App() {
           setSideSheetOpen(false);
           setCharDrawerOpen(true);
         }}
-      />
+        onOpenSettings={() => {
+          setSideSheetOpen(false);
+          setSettingsFocusVision(false);
+          setSettingsOpen(true);
+        }}
+        onNewChat={() => {
+          setSideSheetOpen(false);
+          document.querySelector('textarea[aria-label="输入消息"]')?.focus?.();
+        }}
+      />}
 
-      <AppearanceSheet
+      {appearanceOpen && <AppearanceSheet
         open={appearanceOpen}
         onOpenChange={setAppearanceOpen}
         appearance={{ ...appearance, mode: appearanceMode }}
@@ -3354,8 +3557,9 @@ export function App() {
         onFeedbackChange={(patch) => setFeedbackPrefs(setFeedbackSettings(patch))}
         portraitUrl={activePortraitUrl}
         characterName={activeCharacter?.name || '小涛'}
-        autoPaletteReady={Boolean(autoPaletteVars)}
-      />
+        autoPaletteReady={true}
+      />}
+      </Suspense>
     </div>
   );
 }

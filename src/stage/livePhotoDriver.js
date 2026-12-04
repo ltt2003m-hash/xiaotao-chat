@@ -1,20 +1,31 @@
-// Tier A AvatarDriver: Muse-grade Photo-to-Live WebGL2 Elastic Mesh Engine.
+// Tier A AvatarDriver: Muse-grade Photo-to-Live WebGL2 Fragment-Exact Deformation Engine (v2).
 // Brings any single character portrait / illustration / photo to life locally with zero GPU backend:
-// - Subdivided 36x36 WebGL2 elastic vertex mesh (with seamless Canvas2D elastic-strip fallback).
-// - Non-uniform chest/shoulder/head organic breathing (lower body anchored, head phase-lagged).
-// - 2.5D gaze parallax & damped micro-head-tilt around the facial center.
-// - Real-time audio speaking vitality (subtle lower-face micro-motion + warm acoustic halo).
-// - Tasteful pose/expression/night-ambience atmospheric grading (zero garish neon).
-// - Transient playMotion pulses (hand_towel / lower_voice / listen).
+// - Subdivided 36x36 WebGL2 elastic vertex mesh for macro 2.5D respiration, parallax, yaw/pitch/roll & nod.
+// - Per-pixel GLSL ES 3.00 fragment deformation: rotated eye-line eyelid skin remapping, lid drop shadow,
+//   tapered lash arc, happy crescent squint, independent wink asymmetry, inner-socket iris gaze shift,
+//   brow lift/furrow, lip/jaw pull + feathered oral cavity, bilateral cheek blush & poke cheek squish.
+// - Visual-parity Canvas2D software fallback with CORS-safe eyelid skin palette sampling.
+// - Autonomous 7-state AvatarBehaviorFSM integration + lazy P1 Video Loop Pool + v2 telemetry stream.
 // - Respects prefers-reduced-motion: reduce; zero memory leaks; 100% Node 22 headless-safe.
 
 import { STAGE_POSES } from '../config/scenes.js';
 import { DEFAULT_FACE_RIG, normalizeFaceRig } from '../core/characterStore.js';
 import { clamp, mapActionToPose, normalizeExpression, normalizePose } from './avatarDriver.js';
+import { createAvatarBehaviorFSM, sampleBlinkWeight as fsmSampleBlinkWeight } from './avatarBehaviorFSM.js';
 
 export const LIVE_PHOTO_GRID_SEGMENTS = 36;
 
 const MESH_OVERSCAN = 1.06;
+const VIDEO_SLOTS = ['idle', 'thinking', 'speaking', 'happy'];
+const SUBSTEP_MAX_SEC = 1 / 60;
+const CLICK_REACTION_DEDUPE_MS = 150;
+
+const DEFAULT_SAMPLED_PALETTE = Object.freeze({
+  leftLidRgb: Object.freeze([238, 210, 192]),
+  rightLidRgb: Object.freeze([238, 210, 192]),
+  lashRgb: Object.freeze([42, 30, 32]),
+  cheekRgb: Object.freeze([252, 134, 148])
+});
 
 const VERTEX_SHADER_SOURCE = `#version 300 es
 precision highp float;
@@ -24,26 +35,22 @@ in vec2 aGridUv;
 uniform vec2 uImageScale;
 uniform vec2 uImageOffset;
 uniform float uOverscan;
+uniform float uCanvasAspect;
 uniform float uBreathChest;
 uniform float uBreathHead;
 uniform vec2 uSway;
 uniform vec2 uGaze;
-uniform vec2 uEyeGaze;
+uniform float uHeadYaw;
+uniform float uHeadPitch;
 uniform float uHeadTilt;
 uniform float uLeanZoom;
 uniform float uHeadNod;
 uniform float uMouthOpen;
-uniform vec4 uVisemes; // aa, ih, ou, ee
-uniform float uVisemeOh;
 uniform vec3 uMotionPulse; // x: forward lean, y: vertical nod, z: roll tilt
 uniform vec2 uLeftEye;
 uniform vec2 uRightEye;
-uniform vec2 uMouthCenter;
 uniform vec2 uNeckPivot;
 uniform float uFaceRadius;
-uniform float uEyeRadius;
-uniform float uBlink;
-uniform float uSmile;
 
 out vec2 vTexUv;
 out vec2 vScreenUv;
@@ -74,7 +81,7 @@ void main() {
   float chestV = min(0.88, uNeckPivot.y + fRad * 0.45);
   float chestMask = exp(-pow((v - chestV) / max(0.14, fRad * 1.15), 2.0)) * lowerAnchor;
 
-  // Pseudo-depth mask centered on calibrated face for 2.5D gaze parallax
+  // Pseudo-depth mask centered on calibrated face for 2.5D yaw/pitch parallax
   vec2 dFace = (aGridUv - faceCenter) / max(0.08, fRad * 1.65);
   float faceDepth = exp(-dot(dFace, dFace) * 1.85) * lowerAnchor;
 
@@ -86,64 +93,31 @@ void main() {
   pos.x += uSway.x * upperBody * 0.014;
   pos.y += uSway.y * headMask * 0.009;
 
-  // 2. 2.5D Gaze parallax + subtle perspective foreshortening + calibrated neck-pivot head roll
-  pos.x += uGaze.x * (faceDepth * 0.030 + upperBody * 0.010);
-  pos.y -= uGaze.y * (faceDepth * 0.022 + headMask * 0.009);
-  pos.x *= 1.0 + (u - faceCenter.x) * uGaze.x * upperBody * 0.026;
+  // 2. 2.5D Head yaw/pitch + gaze parallax + subtle perspective foreshortening
+  float yawBlend = uGaze.x * 0.024 + uHeadYaw * 0.032;
+  float pitchBlend = uGaze.y * 0.018 + uHeadPitch * 0.026;
+  pos.x += yawBlend * faceDepth + uGaze.x * upperBody * 0.008;
+  pos.y -= pitchBlend * faceDepth + uGaze.y * headMask * 0.006;
+  pos.x *= 1.0 + (u - faceCenter.x) * (uGaze.x * 0.6 + uHeadYaw * 0.7) * upperBody * 0.026;
 
-  float totalTilt = (uGaze.x * 0.028 + uHeadTilt + uMotionPulse.z) * headMask;
+  // Aspect-safe calibrated neck-pivot head roll (negated in +Y=UP clip space so +headRoll rotates CW)
+  float totalTilt = -(uHeadTilt + uGaze.x * 0.024 + uMotionPulse.z) * headMask;
   if (abs(totalTilt) > 0.0001) {
+    float asp = max(0.2, uCanvasAspect);
     vec2 neckPivotClip = vec2((uNeckPivot.x * 2.0 - 1.0) * uOverscan, (1.0 - uNeckPivot.y * 2.0) * uOverscan);
     vec2 rel = pos - neckPivotClip;
+    vec2 relIso = vec2(rel.x * asp, rel.y);
     float c = cos(totalTilt);
     float s = sin(totalTilt);
-    pos = neckPivotClip + vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+    vec2 rotIso = vec2(relIso.x * c - relIso.y * s, relIso.x * s + relIso.y * c);
+    pos = neckPivotClip + vec2(rotIso.x / asp, rotIso.y);
   }
 
-  // 3. Pose / expression / transient forward lean & gentle nod
+  // 3. Forward lean zoom, gentle head nod & subtle macro speech cadence lift
   float leanScale = 1.0 + (uLeanZoom + uMotionPulse.x) * (0.35 + 0.65 * upperBody);
   vec2 leanOrigin = vec2((uNeckPivot.x * 2.0 - 1.0) * 0.4, -0.35);
   pos = leanOrigin + (pos - leanOrigin) * leanScale;
   pos.y += (uHeadNod + uMotionPulse.y) * (headMask * 0.024 + chestMask * 0.008);
-
-  // 4. Localized Eyelid Pinch (Blink) + Eye-Region Micro-Gaze
-  float erx = max(0.015, uEyeRadius);
-  float ery = max(0.008, uEyeRadius * 0.56);
-
-  vec2 dL = aGridUv - uLeftEye;
-  vec2 eNormL = vec2(dL.x / erx, dL.y / ery);
-  float eyeMaskL = exp(-dot(eNormL, eNormL) * 1.65) * lowerAnchor;
-  float lidAsymL = dL.y < 0.0 ? 1.50 : 0.55;
-  pos.y += dL.y * eyeMaskL * uBlink * lidAsymL * uOverscan;
-  pos.x += uEyeGaze.x * eyeMaskL * erx * 0.22;
-  pos.y -= uEyeGaze.y * eyeMaskL * ery * 0.20;
-
-  vec2 dR = aGridUv - uRightEye;
-  vec2 eNormR = vec2(dR.x / erx, dR.y / ery);
-  float eyeMaskR = exp(-dot(eNormR, eNormR) * 1.65) * lowerAnchor;
-  float lidAsymR = dR.y < 0.0 ? 1.50 : 0.55;
-  pos.y += dR.y * eyeMaskR * uBlink * lidAsymR * uOverscan;
-  pos.x += uEyeGaze.x * eyeMaskR * erx * 0.22;
-  pos.y -= uEyeGaze.y * eyeMaskR * ery * 0.20;
-
-  // 5. Calibrated Mouth / Jaw Viseme & Smile Retargeting
-  vec2 mouthRel = aGridUv - uMouthCenter;
-  float mrx = max(0.028, fRad * 0.42);
-  float mry = max(0.022, fRad * 0.34);
-  float mouthMask = exp(-(mouthRel.x * mouthRel.x / (mrx * mrx) + mouthRel.y * mouthRel.y / (mry * mry))) * lowerAnchor;
-  float jawWeight = smoothstep(-mry * 0.35, mry * 0.75, mouthRel.y) * mouthMask;
-  float vowelOpen = clamp(uMouthOpen * 0.72 + uVisemes.x * 0.48 + uVisemeOh * 0.38, 0.0, 1.0);
-  float vowelWide = clamp(uVisemes.y * 0.55 + uVisemes.w * 0.65 - uVisemes.z * 0.50, -0.55, 0.75);
-
-  pos.y -= jawWeight * vowelOpen * fRad * 0.11;
-  pos.y += mouthMask * uMouthOpen * fRad * 0.022;
-  pos.x += (mouthRel.x / mrx) * mouthMask * vowelWide * fRad * 0.06;
-
-  // Gentle smile corner lift
-  float cornerMask = smoothstep(mrx * 0.18, mrx * 0.85, abs(mouthRel.x)) * mouthMask;
-  pos.y += cornerMask * uSmile * fRad * 0.032;
-
-  // Soft speech cadence micro-lift on head
   pos.y += headMask * uMouthOpen * 0.007;
 
   vScreenUv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
@@ -159,6 +133,30 @@ in vec2 vScreenUv;
 in vec2 vGridUv;
 
 uniform sampler2D uPhotoTex;
+uniform vec2 uImageScale;
+uniform vec2 uImageOffset;
+uniform float uCanvasAspect;
+uniform vec2 uLeftEye;
+uniform vec2 uRightEye;
+uniform vec2 uMouthCenter;
+uniform float uFaceRadius;
+uniform float uEyeRadius;
+uniform float uEyeAspect;
+uniform float uBlink;
+uniform float uBlinkL;
+uniform float uBlinkR;
+uniform float uHappySquint;
+uniform float uSleepyDroop;
+uniform float uEyeWide;
+uniform vec2 uEyeGaze;
+uniform vec2 uBrowLift;
+uniform float uMouthOpen;
+uniform vec4 uVisemes; // aa, ih, ou, ee
+uniform float uVisemeOh;
+uniform float uSmile;
+uniform float uCheekBlush;
+uniform vec2 uCheekSquish; // x: side (-1 L, +1 R), y: amount (0..1)
+uniform float uThinkingAura;
 uniform float uTime;
 uniform float uVoiceEnergy;
 uniform float uWarmBlush;
@@ -167,31 +165,256 @@ uniform float uWatching;
 uniform float uNightAmbience;
 uniform float uFade;
 uniform float uTransparent;
-uniform vec2 uLeftEye;
-uniform vec2 uRightEye;
-uniform vec2 uMouthCenter;
-uniform float uEyeRadius;
-uniform float uBlink;
 
 out vec4 fragColor;
 
+vec2 toIso(vec2 dGrid) {
+  return vec2(dGrid.x, dGrid.y / max(0.2, uCanvasAspect));
+}
+
+vec2 fromIso(vec2 dIso) {
+  return vec2(dIso.x, dIso.y * max(0.2, uCanvasAspect));
+}
+
+vec2 rotToLocal(vec2 dIso, float ca, float sa) {
+  return vec2(dIso.x * ca + dIso.y * sa, -dIso.x * sa + dIso.y * ca);
+}
+
+vec2 rotFromLocal(vec2 dLoc, float ca, float sa) {
+  return vec2(dLoc.x * ca - dLoc.y * sa, dLoc.x * sa + dLoc.y * ca);
+}
+
+vec2 localDeltaToTex(vec2 dLoc, float ca, float sa) {
+  return fromIso(rotFromLocal(dLoc, ca, sa)) * uImageScale;
+}
+
+struct EyeDeformResult {
+  vec2 uvDelta;
+  float upperCover;
+  vec2 upperUv;
+  float lowerCover;
+  vec2 lowerUv;
+  float shadowStrength;
+  float lashMask;
+};
+
+EyeDeformResult evaluateEye(
+  vec2 eyeCenter,
+  float blinkThis,
+  float blinkOther,
+  float browLift,
+  float innerSign,
+  float erx,
+  float ery,
+  float ca,
+  float sa
+) {
+  EyeDeformResult res;
+  res.uvDelta = vec2(0.0);
+  res.upperCover = 0.0;
+  res.upperUv = vTexUv;
+  res.lowerCover = 0.0;
+  res.lowerUv = vTexUv;
+  res.shadowStrength = 0.0;
+  res.lashMask = 0.0;
+
+  vec2 loc = rotToLocal(toIso(vGridUv - eyeCenter), ca, sa);
+
+  // Per-pixel brow lift / furrow above socket (top-down: -Y is forehead)
+  if (abs(browLift) > 0.005) {
+    vec2 bRel = (loc - vec2(0.0, -ery * 1.75)) / vec2(erx * 1.15, ery * 0.75);
+    float bDistSq = dot(bRel, bRel);
+    if (bDistSq < 6.0) {
+      float bW = exp(-bDistSq * 1.8) * (1.0 + 0.25 * clamp(innerSign * bRel.x, -0.5, 1.0));
+      res.uvDelta += localDeltaToTex(vec2(0.0, browLift * ery * 0.34), ca, sa) * bW;
+    }
+  }
+
+  vec2 p = loc / vec2(erx, ery);
+  float eDist = length(p);
+  if (eDist >= 1.22) {
+    return res;
+  }
+
+  // Wink asymmetry guard: keep open eye sparkling when single-eye winking
+  float winkAsym = abs(uBlinkL - uBlinkR);
+  float squintWeight = (winkAsym > 0.15 && blinkThis < blinkOther) ? 0.18 : 1.0;
+  float effSquint = uHappySquint * squintWeight;
+  float c = clamp(max(blinkThis, uSleepyDroop * 0.65) + effSquint * 0.92 - uEyeWide * 0.25, 0.0, 1.0);
+
+  // Top-down eye-local arch curves (p.y < 0 is UP, p.y > 0 is DOWN)
+  float px = clamp(p.x, -1.15, 1.15);
+  float archNeutral = 0.20 * (1.0 - px * px) + 0.04;
+  float archHappy = -0.48 * (1.0 - px * px) + 0.14;
+  float meetY = mix(archNeutral, archHappy, effSquint);
+  float yUpper = mix(-1.08, meetY, c);
+  float lowerFactor = c * (0.22 + 0.35 * effSquint);
+  float yLower = mix(1.08, meetY, lowerFactor);
+
+  float eyeEllipseMask = 1.0 - smoothstep(0.84, 1.12, eDist);
+  vec2 eyeTexCenter = (eyeCenter - 0.5) * uImageScale + 0.5 + uImageOffset;
+
+  // Independent fragment-space inner-socket iris gaze shift inside open aperture
+  if (length(uEyeGaze) > 0.005 && c < 0.96) {
+    float irisMask =
+      (1.0 - smoothstep(0.15, 0.95, eDist)) *
+      smoothstep(-0.04, 0.12, p.y - yUpper) *
+      smoothstep(-0.04, 0.12, yLower - p.y);
+    res.uvDelta -= localDeltaToTex(vec2(uEyeGaze.x * erx * 0.42, uEyeGaze.y * ery * 0.38), ca, sa) * irisMask;
+  }
+
+  if (c > 0.015) {
+    // Upper eyelid skin UV remap from real skin/fur directly above socket
+    float upperCover = (1.0 - smoothstep(-0.08, 0.08, p.y - yUpper)) * eyeEllipseMask * smoothstep(0.02, 0.14, c);
+    float lidLocY = -ery * (1.18 + 0.28 * clamp((yUpper - p.y) * 0.5, 0.0, 1.0));
+    res.upperCover = upperCover;
+    res.upperUv = eyeTexCenter + localDeltaToTex(vec2(p.x * erx, lidLocY), ca, sa);
+
+    // Lower eyelid rise (active on happy squint and deep closure)
+    float lowerCover =
+      smoothstep(-0.08, 0.08, p.y - yLower) *
+      eyeEllipseMask *
+      smoothstep(0.04, 0.20, lowerFactor);
+    float lowLocY = ery * (1.14 + 0.24 * clamp((p.y - yLower) * 0.5, 0.0, 1.0));
+    res.lowerCover = lowerCover * (1.0 - upperCover);
+    res.lowerUv = eyeTexCenter + localDeltaToTex(vec2(p.x * erx, lowLocY), ca, sa);
+
+    // Soft upper-lid drop shadow cast onto eyeball just below yUpper
+    float dBelow = max(0.0, p.y - yUpper);
+    float shadow = exp(-pow(dBelow / 0.24, 2.0)) * smoothstep(0.0, 0.04, dBelow);
+    res.shadowStrength = 0.20 * c * shadow * eyeEllipseMask * (1.0 - res.lowerCover);
+
+    // Crisp tapered lash / crease arc along descending lid boundary
+    float dCrease = abs(p.y - yUpper);
+    float taper = 1.0 - smoothstep(0.55, 1.05, abs(p.x));
+    float w = max(0.01, mix(0.08, 0.14, c) * (0.55 + 0.45 * taper));
+    res.lashMask = (1.0 - smoothstep(0.0, w, dCrease)) * taper * smoothstep(0.05, 0.32, c) * eyeEllipseMask;
+  }
+
+  return res;
+}
+
 void main() {
-  vec4 texel = texture(uPhotoTex, clamp(vTexUv, vec2(0.002), vec2(0.998)));
+  // Isotropic rotated eye-line frame
+  vec2 eyeVecIso = toIso(uRightEye - uLeftEye);
+  float eyeAngle = (length(eyeVecIso) > 1e-4) ? atan(eyeVecIso.y, eyeVecIso.x) : 0.0;
+  float ca = cos(eyeAngle);
+  float sa = sin(eyeAngle);
+
+  float fRad = max(0.08, uFaceRadius);
+  float erx = max(0.018, uEyeRadius * 1.18);
+  float ery = max(0.011, uEyeRadius * clamp(uEyeAspect, 0.45, 0.88));
+
+  // Evaluate bilateral eyes (brows, iris gaze, eyelid skin remaps, drop shadows, lashes)
+  EyeDeformResult eyeL = evaluateEye(uLeftEye, uBlinkL, uBlinkR, uBrowLift.x, 1.0, erx, ery, ca, sa);
+  EyeDeformResult eyeR = evaluateEye(uRightEye, uBlinkR, uBlinkL, uBrowLift.y, -1.0, erx, ery, ca, sa);
+
+  vec2 sampleUv = vTexUv + eyeL.uvDelta + eyeR.uvDelta;
+
+  // Per-pixel mouth lip/jaw pull & smile corner warp
+  vec2 mLoc = rotToLocal(toIso(vGridUv - uMouthCenter), ca, sa);
+  float mrx = max(0.028, fRad * 0.36);
+  float mry = max(0.018, fRad * 0.22);
+  vec2 mNorm = mLoc / vec2(mrx, mry);
+  float mDistSq = dot(mNorm, mNorm);
+  float vowelOpen = clamp(uMouthOpen * 0.78 + uVisemes.x * 0.42 + uVisemeOh * 0.34, 0.0, 1.0);
+  float vowelWidth = clamp(uVisemes.y * 0.55 + uVisemes.w * 0.65 - uVisemes.z * 0.50, -0.55, 0.70);
+
+  if (mDistSq < 5.5 && (vowelOpen > 0.005 || abs(vowelWidth) > 0.01 || abs(uSmile) > 0.01)) {
+    float mMask = exp(-mDistSq * 1.25);
+    float jawW = smoothstep(-0.25, 0.85, mLoc.y / mry) * mMask;
+    float cornerMask = smoothstep(0.18, 0.88, abs(mLoc.x) / mrx) * mMask;
+    vec2 dLoc = vec2(0.0);
+    dLoc.y -= jawW * vowelOpen * mry * 0.55;
+    dLoc.x -= mLoc.x * vowelWidth * 0.24 * mMask;
+    dLoc.y += cornerMask * uSmile * mry * 0.38;
+    sampleUv += localDeltaToTex(dLoc, ca, sa);
+  }
+
+  // Bilateral cheek anchors below eyes (used by cheek blush & poke squish)
+  vec2 cL = uLeftEye + fromIso(rotFromLocal(vec2(-0.08 * fRad, 0.48 * fRad), ca, sa));
+  vec2 cR = uRightEye + fromIso(rotFromLocal(vec2(0.08 * fRad, 0.48 * fRad), ca, sa));
+
+  // Localized poke cheek squish dimple
+  if (uCheekSquish.y > 0.01 && abs(uCheekSquish.x) > 0.25) {
+    vec2 activeCheek = uCheekSquish.x < 0.0 ? cL : cR;
+    vec2 dC = rotToLocal(toIso(vGridUv - activeCheek), ca, sa);
+    float cRad = max(0.025, fRad * 0.28);
+    float cDistSq = dot(dC / cRad, dC / cRad);
+    if (cDistSq < 5.0) {
+      float sEnv = exp(-cDistSq * 2.2) * uCheekSquish.y;
+      vec2 pushLoc = vec2(uCheekSquish.x * 0.014, 0.008) * sEnv + dC * 0.18 * sEnv;
+      sampleUv += localDeltaToTex(pushLoc, ca, sa);
+    }
+  }
+
+  vec4 texel = texture(uPhotoTex, clamp(sampleUv, vec2(0.002), vec2(0.998)));
   vec3 col = texel.rgb;
+
+  // Composite real-skin upper/lower eyelid remaps + drop shadow + tapered lash arcs
+  if (eyeL.upperCover > 0.001) {
+    vec3 lidColL = texture(uPhotoTex, clamp(eyeL.upperUv, vec2(0.002), vec2(0.998))).rgb;
+    col = mix(col, lidColL * 0.96, eyeL.upperCover);
+  }
+  if (eyeL.lowerCover > 0.001) {
+    vec3 lowColL = texture(uPhotoTex, clamp(eyeL.lowerUv, vec2(0.002), vec2(0.998))).rgb;
+    col = mix(col, lowColL * 0.98, eyeL.lowerCover);
+  }
+  if (eyeL.shadowStrength > 0.001) {
+    col *= 1.0 - eyeL.shadowStrength;
+  }
+  if (eyeL.lashMask > 0.001) {
+    vec3 lashColL = min(col * 0.28, vec3(0.16, 0.12, 0.13));
+    col = mix(col, lashColL, eyeL.lashMask * 0.92);
+  }
+
+  if (eyeR.upperCover > 0.001) {
+    vec3 lidColR = texture(uPhotoTex, clamp(eyeR.upperUv, vec2(0.002), vec2(0.998))).rgb;
+    col = mix(col, lidColR * 0.96, eyeR.upperCover);
+  }
+  if (eyeR.lowerCover > 0.001) {
+    vec3 lowColR = texture(uPhotoTex, clamp(eyeR.lowerUv, vec2(0.002), vec2(0.998))).rgb;
+    col = mix(col, lowColR * 0.98, eyeR.lowerCover);
+  }
+  if (eyeR.shadowStrength > 0.001) {
+    col *= 1.0 - eyeR.shadowStrength;
+  }
+  if (eyeR.lashMask > 0.001) {
+    vec3 lashColR = min(col * 0.28, vec3(0.16, 0.12, 0.13));
+    col = mix(col, lashColR, eyeR.lashMask * 0.92);
+  }
+
+  // Warm feathered inner mouth cavity shading (visible even on closed-mouth portraits)
+  if (vowelOpen > 0.08 && mDistSq < 4.0) {
+    float innerRX = mrx * (0.68 + 0.24 * vowelWidth);
+    float innerRY = mry * (0.14 + 0.56 * vowelOpen);
+    float iDist = length((mLoc - vec2(0.0, mry * 0.12 * vowelOpen)) / vec2(innerRX, innerRY));
+    float cavMask = (1.0 - smoothstep(0.58, 1.0, iDist)) * smoothstep(0.08, 0.28, vowelOpen);
+    vec3 cavityCol = mix(col * 0.38, vec3(0.32, 0.13, 0.15), 0.72);
+    col = mix(col, cavityCol, cavMask * 0.85);
+  }
+
+  // Localized bilateral rosy cheek blush
+  if (uCheekBlush > 0.01) {
+    vec2 chRad = vec2(max(0.025, fRad * 0.30), max(0.018, fRad * 0.20));
+    vec2 dChL = rotToLocal(toIso(vGridUv - cL), ca, sa) / chRad;
+    vec2 dChR = rotToLocal(toIso(vGridUv - cR), ca, sa) / chRad;
+    float cheekMask = clamp(exp(-dot(dChL, dChL) * 1.45) + exp(-dot(dChR, dChR) * 1.45), 0.0, 1.0);
+    float blushAlpha = cheekMask * uCheekBlush * 0.34;
+    col = mix(col, mix(col * vec3(1.06, 0.88, 0.90), vec3(0.99, 0.52, 0.58), 0.55), blushAlpha);
+  }
 
   // Screen-aligned coordinates (0..1)
   vec2 uv = clamp(vScreenUv, vec2(0.0), vec2(1.0));
   vec2 centered = (uv - vec2(0.5, 0.46)) * vec2(1.0, 1.08);
   float dist = length(centered);
 
-  // 0. Subtle Upper-Eyelid Crease Shadow during Blink
-  if (uBlink > 0.01) {
-    float erx = max(0.015, uEyeRadius * 1.15);
-    float ery = max(0.005, uEyeRadius * 0.22);
-    vec2 eRelL = (vGridUv - uLeftEye) / vec2(erx, ery);
-    vec2 eRelR = (vGridUv - uRightEye) / vec2(erx, ery);
-    float lidShadow = max(exp(-dot(eRelL, eRelL) * 1.8), exp(-dot(eRelR, eRelR) * 1.8));
-    col = mix(col, col * 0.76, clamp(lidShadow * uBlink, 0.0, 0.68));
+  // Subtle contemplative upper-right key light during thinking
+  if (uThinkingAura > 0.01) {
+    float thinkGlow = 1.0 - smoothstep(0.10, 0.88, length((uv - vec2(0.76, 0.20)) * vec2(0.95, 1.05)));
+    float pulse = 0.88 + 0.12 * sin(uTime * 2.1);
+    vec3 thinkTint = mix(vec3(0.98, 0.95, 1.0), vec3(0.92, 0.95, 1.0), uNightAmbience);
+    col = col + thinkTint * thinkGlow * uThinkingAura * pulse * 0.08 * (1.0 - col * 0.5);
   }
 
   // 1. Subtle crisp daylight key light (towel / proud)
@@ -272,6 +495,14 @@ void main() {
 
 function dampAlpha(speed, dt) {
   return 1 - Math.exp(-Math.max(0.01, speed) * Math.max(0.001, dt));
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * clamp(t, 0, 1);
+}
+
+function finiteOr(val, fallback = 0) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
 
 function getNowMs() {
@@ -396,6 +627,39 @@ function parseStrictPositive(val, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+function isBlobLike(val) {
+  if (!val || typeof val !== 'object') return false;
+  if (typeof Blob !== 'undefined' && val instanceof Blob) return true;
+  return typeof val.size === 'number' && typeof val.type === 'string' && typeof val.arrayBuffer === 'function';
+}
+
+function normalizeVideoSlotMap(slotMap) {
+  const out = { idle: null, thinking: null, speaking: null, happy: null };
+  if (!slotMap || typeof slotMap !== 'object') return out;
+  for (const slot of VIDEO_SLOTS) {
+    const v = slotMap[slot];
+    if (typeof v === 'string' && v.trim()) {
+      out[slot] = v.trim();
+    } else if (isBlobLike(v)) {
+      out[slot] = v;
+    }
+  }
+  return out;
+}
+
+function hasAnyVideoClip(normalizedMap) {
+  if (!normalizedMap || typeof normalizedMap !== 'object') return false;
+  for (const slot of VIDEO_SLOTS) {
+    if (normalizedMap[slot]) return true;
+  }
+  return false;
+}
+
+function getBoundSlotsFromMap(normalizedMap) {
+  if (!normalizedMap || typeof normalizedMap !== 'object') return [];
+  return VIDEO_SLOTS.filter((slot) => Boolean(normalizedMap[slot]));
+}
+
 export function computePortraitCoverTransform(canvasW, canvasH, imgW, imgH) {
   const safeCanvasW = Math.max(1, parseStrictPositive(canvasW, 1));
   const safeCanvasH = Math.max(1, parseStrictPositive(canvasH, 1));
@@ -451,16 +715,8 @@ export function projectImagePointToGridUv(pt, cover) {
  * Biological asymmetric eyelid blink weight curve in [0, 1]:
  * 65ms fast smooth close -> 20ms closed dwell (65..85ms) -> 110ms gentler open (85..195ms).
  */
-export function sampleBlinkWeight(elapsedMs) {
-  const ms = parseStrictFinite(elapsedMs);
-  if (!Number.isFinite(ms) || ms <= 0 || ms >= 195) return 0;
-  if (ms < 65) {
-    const t = ms / 65;
-    return clamp(t * t * (3 - 2 * t), 0, 1);
-  }
-  if (ms <= 85) return 1;
-  const t = (ms - 85) / 110;
-  return clamp(Math.pow(1 - t, 1.8), 0, 1);
+export function sampleBlinkWeight(elapsedMs, durationMs = 195) {
+  return fsmSampleBlinkWeight(elapsedMs, durationMs);
 }
 
 function isRemoteCrossOriginUrl(url) {
@@ -482,6 +738,28 @@ function resolveDefaultPoseUrls(poseId) {
   return urls;
 }
 
+function traceEllipsePath(ctx, cx, cy, rx, ry) {
+  const safeRx = Math.max(0.5, rx);
+  const safeRy = Math.max(0.5, ry);
+  if (typeof ctx.ellipse === 'function') {
+    ctx.ellipse(cx, cy, safeRx, safeRy, 0, 0, Math.PI * 2);
+  } else if (typeof ctx.arc === 'function') {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(safeRx, safeRy);
+    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    ctx.restore();
+  }
+}
+
+function rgbCss(rgb, alpha = 1) {
+  const r = Math.round(clamp(rgb[0], 0, 255));
+  const g = Math.round(clamp(rgb[1], 0, 255));
+  const b = Math.round(clamp(rgb[2], 0, 255));
+  if (alpha >= 0.999) return `rgb(${r}, ${g}, ${b})`;
+  return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1).toFixed(3)})`;
+}
+
 export function createLivePhotoDriver({
   photoSource = null,
   defaultPhotoUrl = null,
@@ -490,7 +768,12 @@ export function createLivePhotoDriver({
   onPhotoLoaded = () => {},
   onPhotoError = () => {},
   onClickPortrait = () => {},
-  onRendererChange = () => {}
+  onRendererChange = () => {},
+  seed = null,
+  initialClockMs = 0,
+  externalTapGestures = false,
+  disableBuiltInTapClick = false,
+  onTelemetry = null
 } = {}) {
   let containerEl = null;
   let stageWrapEl = null;
@@ -503,6 +786,7 @@ export function createLivePhotoDriver({
 
   // Renderer handles ('webgl2' | 'canvas2d' | 'headless')
   let rendererType = 'headless';
+  let softwareRenderer = false;
   let gl = null;
   let ctx2d = null;
   let glProgram = null;
@@ -537,8 +821,20 @@ export function createLivePhotoDriver({
   let photoFade = 1;
   let loadSeq = 0;
 
-  // Calibrated FaceRig state
+  // Calibrated FaceRig + Meta + Canvas2D sampled palette
   let faceRig = normalizeFaceRig(initialFaceRig || DEFAULT_FACE_RIG);
+  const faceRigMeta = {
+    eyeAspect: 0.64,
+    eyeOpennessHint: 'unknown',
+    confidence: 1,
+    source: 'default'
+  };
+  let sampledPalette = {
+    leftLidRgb: [...DEFAULT_SAMPLED_PALETTE.leftLidRgb],
+    rightLidRgb: [...DEFAULT_SAMPLED_PALETTE.rightLidRgb],
+    lashRgb: [...DEFAULT_SAMPLED_PALETTE.lashRgb],
+    cheekRgb: [...DEFAULT_SAMPLED_PALETTE.cheekRgb]
+  };
 
   // Animation & AvatarDriver state
   let currentPose = 'idle';
@@ -548,42 +844,263 @@ export function createLivePhotoDriver({
   let targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   let smoothVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   let targetGaze = { x: 0, y: 0 };
-  let smoothGaze = { x: 0, y: 0 };
-  let velGaze = { x: 0, y: 0 };
   let isWatching = false;
   let isListening = false;
   let nightAmbience = false;
   let transparentBackground = false;
   let reducedMotion = detectReducedMotion();
+  let suppressBuiltInTapClick = Boolean(externalTapGestures || disableBuiltInTapClick);
+  let lastReactionWallMs = -1e9;
 
-  // Smoothly damped mood / posture scalars + second-order spring velocities
+  // Speaking activity coordination (explicit vs viseme auto-hold)
+  let explicitSpeaking = false;
+  let visemeSpeakingHoldSec = 0;
+
+  // Atmospheric mood scalars (preserved legacy mood grading)
   let smoothWarmBlush = 0;
   let smoothCrispBoost = 0;
   let smoothWatching = 0;
   let smoothNight = 0;
-  let smoothLeanZoom = 0;
-  let smoothHeadNod = 0;
-  let velHeadNod = 0;
-  let smoothHeadTilt = 0;
-  let velHeadTilt = 0;
-  let smoothSmile = 0;
-  let tapSmileBoost = 0;
-  let tapBlushBoost = 0;
+  let smoothLegacySmile = 0;
 
-  // Procedural asymmetric blinking state
-  let blinkElapsedMs = -1;
-  let nextBlinkAtSec = 2.4 + Math.random() * 2.5;
-  let pendingDoubleBlink = false;
-
-  // Transient motion pulse (playMotion / tap_react)
+  // Transient motion pulse (playMotion: hand_towel / lower_voice / listen)
   let activeMotion = null; // { id, elapsed, duration }
 
-  // Ambient idle gaze micro-drift
+  // Simulation clocks & telemetry counters
   let ambientTime = 0;
   let lastFrameMs = 0;
-  let nextDriftAt = 2.6;
-  let driftTarget = { x: 0, y: 0 };
-  let driftSmooth = { x: 0, y: 0 };
+  let frameCount = 0;
+  let lastTelemetry = null;
+  let ownLastWindowState = null;
+  const telemetryListeners = new Set();
+
+  // Lazy P1 Video Loop Pool state (zero static import!)
+  let videoPool = null;
+  let videoLoadSeq = 0;
+  let videoStateSyncSeq = 0;
+  let pendingVideoClips = null;
+  let lastVideoFsmState = null;
+  let videoActive = false;
+  let videoPoolSnapshot = { activeSlot: null, boundSlots: [] };
+
+  // Autonomous M1 Behavior FSM
+  const fsm = createAvatarBehaviorFSM({
+    seed,
+    initialClockMs,
+    reducedMotion,
+    eyeOpennessHint: faceRigMeta.eyeOpennessHint
+  });
+
+  function applyFaceRigMetaInternal(meta, fallbackObj = null) {
+    const src =
+      meta && typeof meta === 'object'
+        ? meta
+        : fallbackObj && typeof fallbackObj === 'object'
+          ? fallbackObj
+          : null;
+    if (!src) return;
+
+    const parsedAspect = parseStrictFinite(src.eyeAspect);
+    if (Number.isFinite(parsedAspect)) {
+      faceRigMeta.eyeAspect = clamp(parsedAspect, 0.45, 0.88);
+    }
+    if (typeof src.eyeOpennessHint === 'string') {
+      const hint = src.eyeOpennessHint.trim().toLowerCase();
+      if (hint === 'open' || hint === 'closed' || hint === 'unknown') {
+        faceRigMeta.eyeOpennessHint = hint;
+        fsm.setEyeOpennessHint(hint);
+      }
+    }
+    const parsedConf = parseStrictFinite(src.confidence);
+    if (Number.isFinite(parsedConf)) {
+      faceRigMeta.confidence = clamp(parsedConf, 0, 1);
+    }
+    if (typeof src.source === 'string' && src.source.trim()) {
+      faceRigMeta.source = src.source.trim();
+    }
+  }
+
+  // Hydrate initial metadata if passed on initialFaceRig
+  applyFaceRigMetaInternal(null, initialFaceRig);
+
+  function formatFsmState(pose) {
+    if (!pose) return 'idle';
+    if (pose.state === 'reacting' && pose.reactionKind) {
+      return `reacting:${pose.reactionKind}`;
+    }
+    return pose.state || 'idle';
+  }
+
+  function buildTelemetrySnapshot(poseInput = null, effectiveMouth = null) {
+    const pose = poseInput || fsm.getSnapshot();
+    const fsmStateStr = formatFsmState(pose);
+    const mouthVal =
+      effectiveMouth !== null && Number.isFinite(effectiveMouth)
+        ? clamp(effectiveMouth, 0, 1)
+        : reducedMotion
+          ? 0
+          : clamp(Math.max(smoothMouth, finiteOr(pose.mouthHint, 0) * 0.65), 0, 1);
+
+    return {
+      version: 2,
+      renderer: videoActive ? 'video_loop' : rendererType,
+      fsmState: fsmStateStr,
+      ambientMicro: pose.subAction || null,
+      emotion: pose.emotion || currentExpression || 'neutral',
+      frameCount,
+      blinkCount: finiteOr(pose.blinkCount, 0),
+      blinkL: finiteOr(pose.blinkL, 0),
+      blinkR: finiteOr(pose.blinkR, 0),
+      happySquint: finiteOr(pose.happySquint, 0),
+      sleepyDroop: finiteOr(pose.sleepyDroop, 0),
+      eyeWide: finiteOr(pose.eyeWide, 0),
+      eyeGaze: {
+        x: finiteOr(pose.eyeGazeX, 0),
+        y: finiteOr(pose.eyeGazeY, 0)
+      },
+      browLiftL: finiteOr(pose.browLiftL, 0),
+      browLiftR: finiteOr(pose.browLiftR, 0),
+      headYaw: finiteOr(pose.headYaw, 0),
+      headRoll: finiteOr(pose.headRoll, 0),
+      headPitch: finiteOr(pose.headPitch, 0),
+      headNod: finiteOr(pose.headNod, 0),
+      leanZoom: finiteOr(pose.leanZoom, 0),
+      smile: finiteOr(pose.smile, 0),
+      mouthOpen: finiteOr(mouthVal, 0),
+      cheekBlush: finiteOr(pose.cheekBlush, 0),
+      cheekSquish: {
+        side: pose.cheekSquishSide === -1 ? -1 : pose.cheekSquishSide === 1 ? 1 : 0,
+        amount: finiteOr(pose.cheekSquishAmount, 0)
+      },
+      thinkingAura: finiteOr(pose.thinkingAura, 0),
+      faceRig: {
+        leftEye: { ...faceRig.leftEye },
+        rightEye: { ...faceRig.rightEye },
+        mouth: { ...faceRig.mouth },
+        neck: { ...faceRig.neck },
+        faceScale: finiteOr(faceRig.faceScale, 1),
+        calibrated: Boolean(faceRig.calibrated),
+        eyeAspect: finiteOr(faceRigMeta.eyeAspect, 0.64),
+        eyeOpennessHint: faceRigMeta.eyeOpennessHint,
+        confidence: finiteOr(faceRigMeta.confidence, 1),
+        source: faceRigMeta.source
+      },
+      videoPool: {
+        activeSlot: videoPoolSnapshot.activeSlot || null,
+        boundSlots: [...(videoPoolSnapshot.boundSlots || [])]
+      }
+    };
+  }
+
+  function publishTelemetry(poseInput = null, effectiveMouth = null, { notify = true } = {}) {
+    const snapshot = buildTelemetrySnapshot(poseInput, effectiveMouth);
+    lastTelemetry = snapshot;
+
+    if (typeof window !== 'undefined' && !disposed) {
+      ownLastWindowState = snapshot;
+      try {
+        window.__avatarState = snapshot;
+      } catch {}
+    }
+
+    if (notify) {
+      if (typeof onTelemetry === 'function') {
+        try {
+          onTelemetry(snapshot);
+        } catch {}
+      }
+      for (const listener of telemetryListeners) {
+        try {
+          listener(snapshot);
+        } catch {}
+      }
+    }
+    return snapshot;
+  }
+
+  function samplePortraitPalette() {
+    const fallback = {
+      leftLidRgb: [...DEFAULT_SAMPLED_PALETTE.leftLidRgb],
+      rightLidRgb: [...DEFAULT_SAMPLED_PALETTE.rightLidRgb],
+      lashRgb: [...DEFAULT_SAMPLED_PALETTE.lashRgb],
+      cheekRgb: [...DEFAULT_SAMPLED_PALETTE.cheekRgb]
+    };
+
+    if (typeof document === 'undefined' || !activeImage || !activeImageReady) {
+      sampledPalette = fallback;
+      return sampledPalette;
+    }
+
+    try {
+      const off = document.createElement('canvas');
+      off.width = 64;
+      off.height = 64;
+      const octx = off.getContext?.('2d');
+      if (!octx || typeof octx.drawImage !== 'function' || typeof octx.getImageData !== 'function') {
+        sampledPalette = fallback;
+        return sampledPalette;
+      }
+      octx.drawImage(activeImage, 0, 0, 64, 64);
+      const imgData = octx.getImageData(0, 0, 64, 64);
+      const data = imgData?.data;
+      if (!data || data.length < 64 * 64 * 4) {
+        sampledPalette = fallback;
+        return sampledPalette;
+      }
+
+      const iodImg = Math.hypot(
+        faceRig.rightEye.x - faceRig.leftEye.x,
+        faceRig.rightEye.y - faceRig.leftEye.y
+      );
+      const eyeRadImg = clamp(iodImg * 0.26, 0.02, 0.12);
+
+      const samplePatchAboveEye = (eyePt) => {
+        const cx = Math.round(clamp(eyePt.x, 0.04, 0.96) * 63);
+        const cy = Math.round(clamp(eyePt.y - eyeRadImg * 1.25, 0.02, 0.96) * 63);
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let count = 0;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const py = clamp(cy + dy, 0, 63);
+          for (let dx = -2; dx <= 2; dx += 1) {
+            const px = clamp(cx + dx, 0, 63);
+            const idx = (py * 64 + px) * 4;
+            if (data[idx + 3] >= 128) {
+              rSum += data[idx];
+              gSum += data[idx + 1];
+              bSum += data[idx + 2];
+              count += 1;
+            }
+          }
+        }
+        if (count === 0) return [...DEFAULT_SAMPLED_PALETTE.leftLidRgb];
+        return [Math.round(rSum / count), Math.round(gSum / count), Math.round(bSum / count)];
+      };
+
+      const leftLidRgb = samplePatchAboveEye(faceRig.leftEye);
+      const rightLidRgb = samplePatchAboveEye(faceRig.rightEye);
+      const avgR = (leftLidRgb[0] + rightLidRgb[0]) * 0.5;
+      const avgG = (leftLidRgb[1] + rightLidRgb[1]) * 0.5;
+      const avgB = (leftLidRgb[2] + rightLidRgb[2]) * 0.5;
+      const lashRgb = [
+        Math.round(Math.min(44, avgR * 0.24)),
+        Math.round(Math.min(34, avgG * 0.20)),
+        Math.round(Math.min(36, avgB * 0.22))
+      ];
+
+      sampledPalette = {
+        leftLidRgb,
+        rightLidRgb,
+        lashRgb,
+        cheekRgb: [...DEFAULT_SAMPLED_PALETTE.cheekRgb]
+      };
+    } catch {
+      sampledPalette = fallback;
+    }
+
+    return sampledPalette;
+  }
 
   function revokeOwnedBlobUrl() {
     if (ownedBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
@@ -695,11 +1212,13 @@ export function createLivePhotoDriver({
         uImageScale: gl.getUniformLocation(program, 'uImageScale'),
         uImageOffset: gl.getUniformLocation(program, 'uImageOffset'),
         uOverscan: gl.getUniformLocation(program, 'uOverscan'),
+        uCanvasAspect: gl.getUniformLocation(program, 'uCanvasAspect'),
         uBreathChest: gl.getUniformLocation(program, 'uBreathChest'),
         uBreathHead: gl.getUniformLocation(program, 'uBreathHead'),
         uSway: gl.getUniformLocation(program, 'uSway'),
         uGaze: gl.getUniformLocation(program, 'uGaze'),
-        uEyeGaze: gl.getUniformLocation(program, 'uEyeGaze'),
+        uHeadYaw: gl.getUniformLocation(program, 'uHeadYaw'),
+        uHeadPitch: gl.getUniformLocation(program, 'uHeadPitch'),
         uHeadTilt: gl.getUniformLocation(program, 'uHeadTilt'),
         uLeanZoom: gl.getUniformLocation(program, 'uLeanZoom'),
         uHeadNod: gl.getUniformLocation(program, 'uHeadNod'),
@@ -713,8 +1232,19 @@ export function createLivePhotoDriver({
         uNeckPivot: gl.getUniformLocation(program, 'uNeckPivot'),
         uFaceRadius: gl.getUniformLocation(program, 'uFaceRadius'),
         uEyeRadius: gl.getUniformLocation(program, 'uEyeRadius'),
+        uEyeAspect: gl.getUniformLocation(program, 'uEyeAspect'),
         uBlink: gl.getUniformLocation(program, 'uBlink'),
+        uBlinkL: gl.getUniformLocation(program, 'uBlinkL'),
+        uBlinkR: gl.getUniformLocation(program, 'uBlinkR'),
+        uHappySquint: gl.getUniformLocation(program, 'uHappySquint'),
+        uSleepyDroop: gl.getUniformLocation(program, 'uSleepyDroop'),
+        uEyeWide: gl.getUniformLocation(program, 'uEyeWide'),
+        uEyeGaze: gl.getUniformLocation(program, 'uEyeGaze'),
+        uBrowLift: gl.getUniformLocation(program, 'uBrowLift'),
         uSmile: gl.getUniformLocation(program, 'uSmile'),
+        uCheekBlush: gl.getUniformLocation(program, 'uCheekBlush'),
+        uCheekSquish: gl.getUniformLocation(program, 'uCheekSquish'),
+        uThinkingAura: gl.getUniformLocation(program, 'uThinkingAura'),
         uPhotoTex: gl.getUniformLocation(program, 'uPhotoTex'),
         uTime: gl.getUniformLocation(program, 'uTime'),
         uVoiceEnergy: gl.getUniformLocation(program, 'uVoiceEnergy'),
@@ -725,6 +1255,18 @@ export function createLivePhotoDriver({
         uFade: gl.getUniformLocation(program, 'uFade'),
         uTransparent: gl.getUniformLocation(program, 'uTransparent')
       };
+
+      softwareRenderer = false;
+      try {
+        const rendererStr = String(gl.getParameter(gl.RENDERER) || '');
+        const dbg = gl.getExtension?.('WEBGL_debug_renderer_info');
+        const unmasked = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
+        softwareRenderer = /swiftshader|llvmpipe|software|mesa offscreen|microsoft basic render/i.test(
+          `${rendererStr} ${unmasked}`
+        );
+      } catch {
+        softwareRenderer = false;
+      }
 
       rendererType = 'webgl2';
       return true;
@@ -833,6 +1375,8 @@ export function createLivePhotoDriver({
         activeImageReady = true;
         photoFade = reducedMotion ? 0.25 : 0.08;
 
+        samplePortraitPalette();
+
         if (contextLost || rendererType === 'headless') showStaticFallback();
         if (rendererType === 'webgl2' && !contextLost) {
           uploadImageToWebGL(img);
@@ -880,7 +1424,11 @@ export function createLivePhotoDriver({
     const nextCssW = Math.max(64, Math.round(rect?.width || containerEl.clientWidth || cssWidth || 320));
     const nextCssH = Math.max(64, Math.round(rect?.height || containerEl.clientHeight || cssHeight || 360));
     const rawDpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    const nextDpr = Math.min(2, Math.max(1, rawDpr));
+    let nextDpr = Math.min(2, Math.max(1, rawDpr));
+    if (softwareRenderer) {
+      const maxEdge = Math.max(nextCssW, nextCssH);
+      nextDpr = Math.min(1, 240 / Math.max(1, maxEdge));
+    }
 
     const pixelW = Math.max(1, Math.round(nextCssW * nextDpr));
     const pixelH = Math.max(1, Math.round(nextCssH * nextDpr));
@@ -898,19 +1446,6 @@ export function createLivePhotoDriver({
     }
   }
 
-  function stepSpringScalar(pos, vel, target, stiffness, damping, dt) {
-    const steps = dt > 0.025 ? 2 : 1;
-    const h = dt / steps;
-    let p = pos;
-    let v = vel;
-    for (let s = 0; s < steps; s += 1) {
-      const accel = (target - p) * stiffness - v * damping;
-      v += accel * h;
-      p += v * h;
-    }
-    return [p, v];
-  }
-
   function evaluateMoodTargets() {
     const isSoftMood =
       currentPose === 'soft' ||
@@ -920,11 +1455,7 @@ export function createLivePhotoDriver({
       isWatching;
     const isProudMood = !isSoftMood && (currentPose === 'towel' || currentExpression === 'proud');
 
-    const warmBlushTarget = clamp(
-      (isSoftMood ? (currentExpression === 'blush' ? 1.0 : 0.78) : 0.0) + tapBlushBoost,
-      0,
-      1
-    );
+    const warmBlushTarget = clamp(isSoftMood ? (currentExpression === 'blush' ? 1.0 : 0.78) : 0.0, 0, 1);
     const crispBoostTarget = isProudMood ? 0.85 : 0.0;
     const watchingTarget = isWatching || currentExpression === 'listen' ? 1.0 : 0.0;
     const nightTarget = nightAmbience ? 1.0 : 0.0;
@@ -933,36 +1464,12 @@ export function createLivePhotoDriver({
     if (currentExpression === 'proud' || currentPose === 'towel') smileTarget = 0.55;
     else if (currentExpression === 'blush') smileTarget = 0.68;
     else if (currentExpression === 'gentle' || currentPose === 'soft') smileTarget = 0.45;
-    smileTarget = clamp(smileTarget + tapSmileBoost, 0, 1);
-
-    let leanZoomTarget = 0.0;
-    let headNodTarget = 0.0;
-    let headTiltTarget = 0.0;
-
-    if (isSoftMood) {
-      leanZoomTarget = 0.024;
-      headNodTarget = -0.32;
-      headTiltTarget = isWatching ? 0.036 : 0.022;
-    } else if (isProudMood) {
-      leanZoomTarget = 0.018;
-      headNodTarget = 0.22;
-      headTiltTarget = -0.014;
-    }
-
-    if (isListening) {
-      leanZoomTarget += 0.014;
-      headTiltTarget += 0.022;
-      headNodTarget -= 0.14;
-    }
 
     return {
       warmBlushTarget,
       crispBoostTarget,
       watchingTarget,
       nightTarget,
-      leanZoomTarget,
-      headNodTarget,
-      headTiltTarget,
       smileTarget
     };
   }
@@ -981,15 +1488,6 @@ export function createLivePhotoDriver({
     }
 
     const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
-
-    if (activeMotion.id === 'tap_react') {
-      const wave = Math.sin(t * Math.PI * 1.6);
-      return {
-        lean: 0.022 * env,
-        nod: -0.26 * env,
-        tilt: 0.044 * wave * (1 - t * 0.55)
-      };
-    }
 
     if (activeMotion.id === 'hand_towel') {
       const crispWave = Math.sin(t * Math.PI * 1.35);
@@ -1025,192 +1523,152 @@ export function createLivePhotoDriver({
     };
   }
 
-  function stepSimulation(dt) {
-    const safeDt = Math.min(0.05, Math.max(0.001, dt));
+  function stepSimulation(dt, { bypassRealTimeCap = false } = {}) {
+    const rawDt = finiteOr(dt, 0);
+    const safeDt = bypassRealTimeCap
+      ? Math.max(0, rawDt)
+      : Math.min(0.15, Math.max(0.001, rawDt));
+
     ambientTime += safeDt;
 
-    if (photoFade < 1) {
+    if (visemeSpeakingHoldSec > 0 && safeDt > 0) {
+      visemeSpeakingHoldSec = Math.max(0, visemeSpeakingHoldSec - safeDt);
+      if (visemeSpeakingHoldSec === 0 && !explicitSpeaking) {
+        fsm.setSpeaking(false, 0);
+      }
+    }
+
+    if (photoFade < 1 && safeDt > 0) {
       photoFade = Math.min(1, photoFade + safeDt * (reducedMotion ? 4.2 : 3.4));
     }
 
-    // Decay interactive tap boosts smoothly
-    if (tapSmileBoost > 0.001) {
-      tapSmileBoost *= Math.exp(-2.6 * safeDt);
-      if (tapSmileBoost < 0.002) tapSmileBoost = 0;
-    }
-    if (tapBlushBoost > 0.001) {
-      tapBlushBoost *= Math.exp(-1.9 * safeDt);
-      if (tapBlushBoost < 0.002) tapBlushBoost = 0;
-    }
-
     const targets = evaluateMoodTargets();
-    const moodAlpha = dampAlpha(reducedMotion ? 20 : 4.2, safeDt);
-    smoothWarmBlush += (targets.warmBlushTarget - smoothWarmBlush) * moodAlpha;
-    smoothCrispBoost += (targets.crispBoostTarget - smoothCrispBoost) * moodAlpha;
-    smoothWatching += (targets.watchingTarget - smoothWatching) * moodAlpha;
-    smoothNight += (targets.nightTarget - smoothNight) * moodAlpha;
-    smoothLeanZoom += (targets.leanZoomTarget - smoothLeanZoom) * moodAlpha;
-    smoothSmile += (targets.smileTarget - smoothSmile) * moodAlpha;
+    if (safeDt > 0) {
+      const moodAlpha = dampAlpha(reducedMotion ? 20 : 4.2, safeDt);
+      smoothWarmBlush += (targets.warmBlushTarget - smoothWarmBlush) * moodAlpha;
+      smoothCrispBoost += (targets.crispBoostTarget - smoothCrispBoost) * moodAlpha;
+      smoothWatching += (targets.watchingTarget - smoothWatching) * moodAlpha;
+      smoothNight += (targets.nightTarget - smoothNight) * moodAlpha;
+      smoothLegacySmile += (targets.smileTarget - smoothLegacySmile) * moodAlpha;
 
-    // Second-order spring-damper head nod & head tilt
-    if (reducedMotion) {
-      smoothHeadNod = targets.headNodTarget;
-      velHeadNod = 0;
-      smoothHeadTilt = targets.headTiltTarget;
-      velHeadTilt = 0;
-    } else {
-      [smoothHeadNod, velHeadNod] = stepSpringScalar(
-        smoothHeadNod,
-        velHeadNod,
-        targets.headNodTarget,
-        26,
-        9.0,
-        safeDt
-      );
-      [smoothHeadTilt, velHeadTilt] = stepSpringScalar(
-        smoothHeadTilt,
-        velHeadTilt,
-        targets.headTiltTarget,
-        22,
-        8.2,
-        safeDt
-      );
-    }
+      const mouthSpeed = targetMouth > smoothMouth ? 22 : 12;
+      const mouthAlpha = dampAlpha(mouthSpeed, safeDt);
+      smoothMouth += (targetMouth - smoothMouth) * mouthAlpha;
+      if (Math.abs(targetMouth - smoothMouth) < 0.002) smoothMouth = targetMouth;
 
-    // Mouth & visemes smoothing
-    const mouthSpeed = targetMouth > smoothMouth ? 22 : 12;
-    const mouthAlpha = dampAlpha(mouthSpeed, safeDt);
-    smoothMouth += (targetMouth - smoothMouth) * mouthAlpha;
-    if (Math.abs(targetMouth - smoothMouth) < 0.002) smoothMouth = targetMouth;
-
-    for (const key of ['open', 'aa', 'ih', 'ou', 'ee', 'oh']) {
-      const next = targetVisemes[key];
-      smoothVisemes[key] += (next - smoothVisemes[key]) * mouthAlpha;
-      if (Math.abs(next - smoothVisemes[key]) < 0.002) smoothVisemes[key] = next;
-    }
-
-    // Idle gaze micro-saccade drift + spring-damper gaze
-    if (!reducedMotion && ambientTime >= nextDriftAt) {
-      nextDriftAt = ambientTime + 2.6 + Math.random() * 3.2;
-      const driftScale = isWatching ? 0.06 : 0.14;
-      driftTarget = {
-        x: (Math.random() * 2 - 1) * driftScale,
-        y: (Math.random() * 2 - 1) * (driftScale * 0.65)
-      };
-    }
-
-    const driftAlpha = dampAlpha(1.25, safeDt);
-    driftSmooth.x += (driftTarget.x - driftSmooth.x) * driftAlpha;
-    driftSmooth.y += (driftTarget.y - driftSmooth.y) * driftAlpha;
-
-    if (reducedMotion) {
-      smoothGaze.x = targetGaze.x;
-      smoothGaze.y = targetGaze.y;
-      velGaze.x = 0;
-      velGaze.y = 0;
-    } else {
-      [smoothGaze.x, velGaze.x] = stepSpringScalar(smoothGaze.x, velGaze.x, targetGaze.x, 28, 9.5, safeDt);
-      [smoothGaze.y, velGaze.y] = stepSpringScalar(smoothGaze.y, velGaze.y, targetGaze.y, 28, 9.5, safeDt);
-    }
-
-    // Procedural asymmetric blinking state machine
-    let blinkWeight = 0;
-    if (!reducedMotion) {
-      if (blinkElapsedMs < 0 && ambientTime >= nextBlinkAtSec) {
-        blinkElapsedMs = 0;
+      for (const key of ['open', 'aa', 'ih', 'ou', 'ee', 'oh']) {
+        const next = targetVisemes[key];
+        smoothVisemes[key] += (next - smoothVisemes[key]) * mouthAlpha;
+        if (Math.abs(next - smoothVisemes[key]) < 0.002) smoothVisemes[key] = next;
       }
-      if (blinkElapsedMs >= 0) {
-        blinkElapsedMs += safeDt * 1000;
-        blinkWeight = sampleBlinkWeight(blinkElapsedMs);
-        if (blinkElapsedMs >= 195) {
-          blinkElapsedMs = -1;
-          if (pendingDoubleBlink) {
-            pendingDoubleBlink = false;
-            nextBlinkAtSec = ambientTime + 0.18 + Math.random() * 0.12;
-          } else {
-            pendingDoubleBlink = Math.random() < 0.18;
-            nextBlinkAtSec = ambientTime + 2.8 + Math.random() * 3.4;
-          }
-        }
-      }
-    } else {
-      blinkElapsedMs = -1;
     }
 
-    const motionPulse = evaluateTransientMotion(safeDt);
+    const pose = safeDt > 0 ? fsm.step(safeDt) : fsm.getSnapshot();
+    const motionPulse = safeDt > 0 ? evaluateTransientMotion(safeDt) : { lean: 0, nod: 0, tilt: 0 };
 
     if (reducedMotion) {
       return {
+        pose,
         breathChest: 0,
         breathHead: 0,
         swayX: 0,
         swayY: 0,
         gazeX: 0,
         gazeY: 0,
+        eyeGazeX: 0,
+        eyeGazeY: 0,
+        headYaw: 0,
+        headPitch: 0,
+        headRoll: 0,
         headTilt: 0,
         leanZoom: 0,
         headNod: 0,
         blink: 0,
+        blinkL: 0,
+        blinkR: 0,
+        happySquint: 0,
+        sleepyDroop: 0,
+        eyeWide: 0,
+        browLiftL: 0,
+        browLiftR: 0,
         smile: 0,
+        cheekBlush: 0,
+        cheekSquishSide: 0,
+        cheekSquishAmount: 0,
+        thinkingAura: 0,
         mouthOpen: 0,
-        visemes: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
+        visemes: { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
         voiceEnergy: smoothMouth * 0.35,
         motionPulse: { lean: 0, nod: 0, tilt: 0 }
       };
     }
 
-    const breathFreq = currentPose === 'towel' ? 1.72 : currentPose === 'soft' ? 1.32 : 1.48;
-    const breathAmp = currentPose === 'soft' ? 0.88 : 1.0;
-    const phase = ambientTime * breathFreq;
-    const breathChest = (Math.sin(phase) + 0.16 * Math.sin(phase * 2.0 - 0.7)) * 0.86 * breathAmp;
-    const breathHead = (Math.sin(phase - 0.38) + 0.14 * Math.sin((phase - 0.38) * 2.0 - 0.7)) * 0.82 * breathAmp;
-
-    const swayBoost = currentPose === 'towel' ? 1.18 : 0.92;
-    const swayX = (Math.sin(ambientTime * 0.63) * 0.65 + Math.sin(ambientTime * 1.17 + 1.2) * 0.35) * swayBoost;
-    const swayY = Math.cos(ambientTime * 0.49 + 0.4) * 0.55;
-
-    const combinedGazeX = clamp(smoothGaze.x + driftSmooth.x, -1, 1);
-    const combinedGazeY = clamp(smoothGaze.y + driftSmooth.y, -1, 1);
+    const effectiveMouthOpen = clamp(Math.max(smoothMouth, finiteOr(pose.mouthHint, 0) * 0.65), 0, 1);
+    const effectiveSmile = clamp(Math.max(finiteOr(pose.smile, 0), smoothLegacySmile * 0.45), -0.2, 1.0);
+    const voiceEnergy = clamp(Math.max(effectiveMouthOpen, smoothVisemes.open, smoothVisemes.aa * 0.9), 0, 1);
 
     return {
-      breathChest,
-      breathHead,
-      swayX,
-      swayY,
-      gazeX: combinedGazeX,
-      gazeY: combinedGazeY,
-      headTilt: smoothHeadTilt,
-      leanZoom: smoothLeanZoom,
-      headNod: smoothHeadNod,
-      blink: blinkWeight,
-      smile: smoothSmile,
-      mouthOpen: smoothMouth,
+      pose,
+      breathChest: finiteOr(pose.breathChest, 0),
+      breathHead: finiteOr(pose.breathHead, 0),
+      swayX: finiteOr(pose.swayX, 0),
+      swayY: finiteOr(pose.swayY, 0),
+      gazeX: clamp(finiteOr(pose.eyeGazeX, 0) * 0.55, -1, 1),
+      gazeY: clamp(finiteOr(pose.eyeGazeY, 0) * 0.55, -1, 1),
+      eyeGazeX: finiteOr(pose.eyeGazeX, 0),
+      eyeGazeY: finiteOr(pose.eyeGazeY, 0),
+      headYaw: finiteOr(pose.headYaw, 0),
+      headPitch: finiteOr(pose.headPitch, 0),
+      headRoll: finiteOr(pose.headRoll, 0),
+      headTilt: finiteOr(pose.headRoll, 0),
+      leanZoom: finiteOr(pose.leanZoom, 0),
+      headNod: finiteOr(pose.headNod, 0),
+      blink: Math.max(finiteOr(pose.blinkL, 0), finiteOr(pose.blinkR, 0)),
+      blinkL: finiteOr(pose.blinkL, 0),
+      blinkR: finiteOr(pose.blinkR, 0),
+      happySquint: finiteOr(pose.happySquint, 0),
+      sleepyDroop: finiteOr(pose.sleepyDroop, 0),
+      eyeWide: finiteOr(pose.eyeWide, 0),
+      browLiftL: finiteOr(pose.browLiftL, 0),
+      browLiftR: finiteOr(pose.browLiftR, 0),
+      smile: effectiveSmile,
+      cheekBlush: finiteOr(pose.cheekBlush, 0),
+      cheekSquishSide: pose.cheekSquishSide === -1 ? -1 : pose.cheekSquishSide === 1 ? 1 : 0,
+      cheekSquishAmount: finiteOr(pose.cheekSquishAmount, 0),
+      thinkingAura: finiteOr(pose.thinkingAura, 0),
+      mouthOpen: effectiveMouthOpen,
       visemes: smoothVisemes,
-      voiceEnergy: clamp(Math.max(smoothMouth, smoothVisemes.open, smoothVisemes.aa * 0.9), 0, 1),
+      voiceEnergy,
       motionPulse
     };
   }
 
-  function projectFaceRigToGrid(cover) {
+  function projectFaceRigToGrid(cover, canvasW = cssWidth, canvasH = cssHeight) {
     const leftEyeG = projectImagePointToGridUv(faceRig.leftEye, cover);
     const rightEyeG = projectImagePointToGridUv(faceRig.rightEye, cover);
     const mouthG = projectImagePointToGridUv(faceRig.mouth, cover);
     const neckG = projectImagePointToGridUv(faceRig.neck, cover);
-    const iodGrid = Math.hypot(rightEyeG.x - leftEyeG.x, rightEyeG.y - leftEyeG.y);
-    const faceRadius = clamp(iodGrid * 1.45, 0.08, 0.48);
-    const eyeRadius = clamp(iodGrid * 0.26, 0.015, 0.11);
-    return { leftEyeG, rightEyeG, mouthG, neckG, faceRadius, eyeRadius };
+    const canvasAspect = Math.max(0.2, Math.max(1, canvasW) / Math.max(1, canvasH));
+    const iodIso = Math.hypot(
+      rightEyeG.x - leftEyeG.x,
+      (rightEyeG.y - leftEyeG.y) / canvasAspect
+    );
+    const faceRadius = clamp(iodIso * 1.45, 0.08, 0.48);
+    const eyeRadius = clamp(iodIso * 0.26, 0.015, 0.11);
+    return { leftEyeG, rightEyeG, mouthG, neckG, faceRadius, eyeRadius, canvasAspect };
   }
 
   function renderWebGL2Frame(frame) {
     if (!gl || !glProgram || !glVao || gl.isContextLost?.()) return;
 
-    const imgW = activeImage?.naturalWidth || activeImage?.width || cssWidth;
-    const imgH = activeImage?.naturalHeight || activeImage?.height || cssHeight;
-    const cover = computePortraitCoverTransform(canvasEl.width, canvasEl.height, imgW, imgH);
-    const rigG = projectFaceRigToGrid(cover);
+    const canvasW = Math.max(1, canvasEl?.width || cssWidth);
+    const canvasH = Math.max(1, canvasEl?.height || cssHeight);
+    const imgW = activeImage?.naturalWidth || activeImage?.width || canvasW;
+    const imgH = activeImage?.naturalHeight || activeImage?.height || canvasH;
+    const cover = computePortraitCoverTransform(canvasW, canvasH, imgW, imgH);
+    const rigG = projectFaceRigToGrid(cover, canvasW, canvasH);
 
-    gl.viewport(0, 0, canvasEl.width, canvasEl.height);
+    gl.viewport(0, 0, canvasW, canvasH);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -1224,11 +1682,13 @@ export function createLivePhotoDriver({
     gl.uniform2f(glUniforms.uImageScale, cover.scaleX, cover.scaleY);
     gl.uniform2f(glUniforms.uImageOffset, cover.offsetX, cover.offsetY);
     gl.uniform1f(glUniforms.uOverscan, MESH_OVERSCAN);
+    gl.uniform1f(glUniforms.uCanvasAspect, rigG.canvasAspect);
     gl.uniform1f(glUniforms.uBreathChest, frame.breathChest);
     gl.uniform1f(glUniforms.uBreathHead, frame.breathHead);
     gl.uniform2f(glUniforms.uSway, frame.swayX, frame.swayY);
     gl.uniform2f(glUniforms.uGaze, frame.gazeX, frame.gazeY);
-    gl.uniform2f(glUniforms.uEyeGaze, frame.gazeX, frame.gazeY);
+    gl.uniform1f(glUniforms.uHeadYaw, frame.headYaw);
+    gl.uniform1f(glUniforms.uHeadPitch, frame.headPitch);
     gl.uniform1f(glUniforms.uHeadTilt, frame.headTilt);
     gl.uniform1f(glUniforms.uLeanZoom, frame.leanZoom);
     gl.uniform1f(glUniforms.uHeadNod, frame.headNod);
@@ -1253,8 +1713,19 @@ export function createLivePhotoDriver({
     gl.uniform2f(glUniforms.uNeckPivot, rigG.neckG.x, rigG.neckG.y);
     gl.uniform1f(glUniforms.uFaceRadius, rigG.faceRadius);
     gl.uniform1f(glUniforms.uEyeRadius, rigG.eyeRadius);
+    gl.uniform1f(glUniforms.uEyeAspect, faceRigMeta.eyeAspect);
     gl.uniform1f(glUniforms.uBlink, frame.blink);
+    gl.uniform1f(glUniforms.uBlinkL, frame.blinkL);
+    gl.uniform1f(glUniforms.uBlinkR, frame.blinkR);
+    gl.uniform1f(glUniforms.uHappySquint, frame.happySquint);
+    gl.uniform1f(glUniforms.uSleepyDroop, frame.sleepyDroop);
+    gl.uniform1f(glUniforms.uEyeWide, frame.eyeWide);
+    gl.uniform2f(glUniforms.uEyeGaze, frame.eyeGazeX, frame.eyeGazeY);
+    gl.uniform2f(glUniforms.uBrowLift, frame.browLiftL, frame.browLiftR);
     gl.uniform1f(glUniforms.uSmile, frame.smile);
+    gl.uniform1f(glUniforms.uCheekBlush, frame.cheekBlush);
+    gl.uniform2f(glUniforms.uCheekSquish, frame.cheekSquishSide, frame.cheekSquishAmount);
+    gl.uniform1f(glUniforms.uThinkingAura, frame.thinkingAura);
     gl.uniform1f(glUniforms.uTime, ambientTime);
     gl.uniform1f(glUniforms.uVoiceEnergy, frame.voiceEnergy);
     gl.uniform1f(glUniforms.uWarmBlush, smoothWarmBlush);
@@ -1270,8 +1741,8 @@ export function createLivePhotoDriver({
 
   function renderCanvas2DFrame(frame) {
     if (!ctx2d || !canvasEl) return;
-    const w = canvasEl.width;
-    const h = canvasEl.height;
+    const w = Math.max(1, canvasEl.width || cssWidth);
+    const h = Math.max(1, canvasEl.height || cssHeight);
     ctx2d.clearRect(0, 0, w, h);
 
     if (!transparentBackground) {
@@ -1284,7 +1755,7 @@ export function createLivePhotoDriver({
       const imgW = activeImage.naturalWidth || activeImage.width || w;
       const imgH = activeImage.naturalHeight || activeImage.height || h;
       const cover = computePortraitCoverTransform(w, h, imgW, imgH);
-      rigG = projectFaceRigToGrid(cover);
+      rigG = projectFaceRigToGrid(cover, w, h);
 
       const srcW = imgW * cover.scaleX;
       const srcH = imgH * cover.scaleY;
@@ -1301,11 +1772,38 @@ export function createLivePhotoDriver({
       const faceCenterY = (rigG.leftEyeG.y + rigG.rightEyeG.y) * 0.5;
       const mouthY = rigG.mouthG.y;
 
+      const evalStripOffset = (vMid) => {
+        const lowerAnchor = 1 - clamp((vMid - (rigG.neckG.y + 0.16)) / 0.26, 0, 1);
+        const upperBody = 1 - clamp((vMid - (rigG.neckG.y - 0.1)) / 0.52, 0, 1);
+        const headMask =
+          1 - clamp((vMid - (faceCenterY - 0.12)) / Math.max(0.2, rigG.neckG.y - faceCenterY + 0.16), 0, 1);
+        const chestMask = Math.exp(-Math.pow((vMid - Math.min(0.86, rigG.neckG.y + 0.1)) / 0.23, 2)) * lowerAnchor;
+        const faceDepth =
+          Math.exp(-Math.pow((vMid - faceCenterY) / Math.max(0.18, rigG.faceRadius * 1.6), 2)) * lowerAnchor;
+        const mouthBand =
+          Math.exp(-Math.pow((vMid - mouthY) / Math.max(0.06, rigG.faceRadius * 0.45), 2)) * lowerAnchor;
+
+        const dx =
+          ((frame.gazeX * 0.018 + frame.headYaw * 0.022) * faceDepth +
+            frame.gazeX * upperBody * 0.006 +
+            frame.swayX * upperBody * 0.008) *
+          w;
+        const dy =
+          (-(frame.breathChest * chestMask * 0.009 + frame.breathHead * headMask * 0.007) +
+            (frame.gazeY * 0.012 + frame.headPitch * 0.016) * faceDepth -
+            (frame.headNod + frame.motionPulse.nod) * headMask * 0.012 -
+            frame.mouthOpen * headMask * 0.004 +
+            (vMid > mouthY - 0.02 ? mouthBand * frame.mouthOpen * 0.007 : 0)) *
+          h;
+        return { dx, dy, chestMask, mouthBand };
+      };
+
       ctx2d.save();
       ctx2d.globalAlpha = clamp(photoFade, 0, 1);
 
       const leanScale = 1 + frame.leanZoom + frame.motionPulse.lean;
-      const headTiltRad = -(frame.gazeX * 0.022 + frame.headTilt + frame.motionPulse.tilt);
+      // Positive headRoll = CW in Canvas2D (+Y=DOWN), matching negated WebGL2 clip-space tilt
+      const headTiltRad = frame.headRoll + frame.gazeX * 0.022 + frame.motionPulse.tilt;
       ctx2d.translate(pivotX, pivotY);
       ctx2d.scale(leanScale, leanScale);
       ctx2d.rotate(headTiltRad);
@@ -1315,23 +1813,7 @@ export function createLivePhotoDriver({
         const v0 = i / strips;
         const v1 = (i + 1) / strips;
         const vMid = (v0 + v1) * 0.5;
-
-        const lowerAnchor = 1 - clamp((vMid - (rigG.neckG.y + 0.16)) / 0.26, 0, 1);
-        const upperBody = 1 - clamp((vMid - (rigG.neckG.y - 0.1)) / 0.52, 0, 1);
-        const headMask = 1 - clamp((vMid - (faceCenterY - 0.12)) / Math.max(0.2, rigG.neckG.y - faceCenterY + 0.16), 0, 1);
-        const chestMask = Math.exp(-Math.pow((vMid - Math.min(0.86, rigG.neckG.y + 0.1)) / 0.23, 2)) * lowerAnchor;
-        const faceDepth = Math.exp(-Math.pow((vMid - faceCenterY) / Math.max(0.18, rigG.faceRadius * 1.6), 2)) * lowerAnchor;
-        const mouthBand = Math.exp(-Math.pow((vMid - mouthY) / Math.max(0.06, rigG.faceRadius * 0.45), 2)) * lowerAnchor;
-
-        const dx =
-          (frame.gazeX * (faceDepth * 0.018 + upperBody * 0.006) + frame.swayX * upperBody * 0.008) * w;
-        const dy =
-          (-(frame.breathChest * chestMask * 0.009 + frame.breathHead * headMask * 0.007) +
-            frame.gazeY * faceDepth * 0.012 -
-            (frame.headNod + frame.motionPulse.nod) * headMask * 0.012 -
-            frame.mouthOpen * headMask * 0.004 +
-            (vMid > mouthY - 0.02 ? mouthBand * frame.mouthOpen * 0.007 : 0)) *
-          h;
+        const { dx, dy, chestMask, mouthBand } = evalStripOffset(vMid);
 
         const stripScaleX = 1 + frame.breathChest * chestMask * 0.014 + mouthBand * frame.visemes.ee * 0.008;
         const destW = overscanW * stripScaleX;
@@ -1344,28 +1826,260 @@ export function createLivePhotoDriver({
         ctx2d.drawImage(activeImage, srcX, sy, srcW, sh, destX, destY, destW, destH);
       }
 
-      // Subtle curved upper-eyelid blink crease in Canvas2D fallback
-      if (frame.blink > 0.05) {
-        const lidAlpha = clamp(frame.blink * 0.55, 0, 0.6);
-        const rx = Math.max(4, rigG.eyeRadius * w * 1.15);
-        const ry = Math.max(2, rigG.eyeRadius * w * 0.36 * frame.blink);
-        ctx2d.strokeStyle = `rgba(28, 22, 20, ${lidAlpha.toFixed(3)})`;
-        ctx2d.lineWidth = Math.max(1.5, w * 0.005);
-        ctx2d.lineCap = 'round';
-        for (const eyePt of [rigG.leftEyeG, rigG.rightEyeG]) {
-          const ex = eyePt.x * w;
-          const ey = eyePt.y * h;
+      // Exact overscan + strip-aligned pixel coordinates for facial landmarks
+      const faceStrip = evalStripOffset(faceCenterY);
+      const mouthStrip = evalStripOffset(mouthY);
+      const toFaceCanvasPx = (pt) => ({
+        x: baseLeft + pt.x * overscanW + faceStrip.dx,
+        y: baseTop + pt.y * overscanH + faceStrip.dy
+      });
+      const leftEyeC = toFaceCanvasPx(rigG.leftEyeG);
+      const rightEyeC = toFaceCanvasPx(rigG.rightEyeG);
+      const mouthC = {
+        x: baseLeft + rigG.mouthG.x * overscanW + mouthStrip.dx,
+        y: baseTop + rigG.mouthG.y * overscanH + mouthStrip.dy
+      };
+
+      const iodPx = Math.hypot(rightEyeC.x - leftEyeC.x, rightEyeC.y - leftEyeC.y);
+      const eyeAngle = iodPx > 1 ? Math.atan2(rightEyeC.y - leftEyeC.y, rightEyeC.x - leftEyeC.x) : 0;
+      const ca = Math.cos(eyeAngle);
+      const sa = Math.sin(eyeAngle);
+      const faceRadPx = Math.max(12, iodPx * 1.45);
+      const erxPx = Math.max(4, iodPx * 0.26 * 1.18);
+      const eryPx = Math.max(3, iodPx * 0.26 * clamp(faceRigMeta.eyeAspect, 0.45, 0.88));
+      const erxGrid = erxPx / Math.max(1, overscanW);
+      const eryGrid = eryPx / Math.max(1, overscanH);
+
+      const winkAsym = Math.abs(frame.blinkL - frame.blinkR);
+      const eyesSpec = [
+        {
+          center: leftEyeC,
+          grid: rigG.leftEyeG,
+          blinkThis: frame.blinkL,
+          blinkOther: frame.blinkR,
+          lidRgb: sampledPalette.leftLidRgb
+        },
+        {
+          center: rightEyeC,
+          grid: rigG.rightEyeG,
+          blinkThis: frame.blinkR,
+          blinkOther: frame.blinkL,
+          lidRgb: sampledPalette.rightLidRgb
+        }
+      ];
+
+      // 1. Clipped inner-eye iris shift & 2. Per-eye lid occlusion, drop shadow, tapered lash arc
+      const gazeMag = Math.hypot(frame.eyeGazeX, frame.eyeGazeY);
+      for (const eye of eyesSpec) {
+        const squintWeight = winkAsym > 0.15 && eye.blinkThis < eye.blinkOther ? 0.18 : 1.0;
+        const effSquint = frame.happySquint * squintWeight;
+        const cEye = clamp(
+          Math.max(eye.blinkThis, frame.sleepyDroop * 0.65) + effSquint * 0.92 - frame.eyeWide * 0.25,
+          0,
+          1
+        );
+
+        // 1. Clipped inner-eye iris gaze shift
+        if (gazeMag > 0.02 && cEye < 0.92) {
+          const sxEye = clamp(srcX + (eye.grid.x - erxGrid) * srcW, 0, Math.max(0, imgW - 2));
+          const syEye = clamp(srcY + (eye.grid.y - eryGrid) * srcH, 0, Math.max(0, imgH - 2));
+          const swEye = Math.max(2, Math.min(imgW - sxEye, 2 * erxGrid * srcW));
+          const shEye = Math.max(2, Math.min(imgH - syEye, 2 * eryGrid * srcH));
+          const shiftX = frame.eyeGazeX * erxPx * 0.36;
+          const shiftY = frame.eyeGazeY * eryPx * 0.32;
+
+          ctx2d.save();
+          ctx2d.translate(eye.center.x, eye.center.y);
+          ctx2d.rotate(eyeAngle);
           ctx2d.beginPath();
-          ctx2d.moveTo(ex - rx, ey);
-          ctx2d.quadraticCurveTo(ex, ey + ry, ex + rx, ey);
+          traceEllipsePath(ctx2d, 0, 0, erxPx * 0.90, eryPx * 0.88);
+          ctx2d.clip?.();
+          ctx2d.rotate(-eyeAngle);
+          ctx2d.drawImage(
+            activeImage,
+            sxEye,
+            syEye,
+            swEye,
+            shEye,
+            -erxPx + shiftX,
+            -eryPx + shiftY,
+            erxPx * 2,
+            eryPx * 2
+          );
+          ctx2d.restore();
+        }
+
+        // 2. Upper/lower eyelid skin occlusion + drop shadow + tapered lash arc
+        if (cEye > 0.03) {
+          const cornerMeetY = lerp(0.04, 0.14, effSquint) * eryPx;
+          const centerMeetY = lerp(0.24, -0.34, effSquint) * eryPx;
+          const yUpperCorner = lerp(-1.08 * eryPx, cornerMeetY, cEye);
+          const yUpperCenter = lerp(-1.08 * eryPx, centerMeetY, cEye);
+          const ctrlUpperY = 2 * yUpperCenter - yUpperCorner;
+
+          const lowerFrac = cEye * (0.22 + 0.35 * effSquint);
+          const yLowerCorner = lerp(1.08 * eryPx, cornerMeetY, lowerFrac);
+          const yLowerCenter = lerp(1.08 * eryPx, centerMeetY, lowerFrac);
+          const ctrlLowerY = 2 * yLowerCenter - yLowerCorner;
+
+          ctx2d.save();
+          ctx2d.translate(eye.center.x, eye.center.y);
+          ctx2d.rotate(eyeAngle);
+          ctx2d.beginPath();
+          traceEllipsePath(ctx2d, 0, 0, erxPx * 1.08, eryPx * 1.08);
+          ctx2d.clip?.();
+
+          // Upper lid skin polygon
+          let upperFill = rgbCss(eye.lidRgb);
+          if (typeof ctx2d.createLinearGradient === 'function') {
+            const lidGrad = ctx2d.createLinearGradient(0, -eryPx * 1.15, 0, Math.max(yUpperCorner, yUpperCenter) + 1);
+            lidGrad.addColorStop(0, rgbCss(eye.lidRgb));
+            lidGrad.addColorStop(
+              1,
+              rgbCss([eye.lidRgb[0] * 0.90, eye.lidRgb[1] * 0.90, eye.lidRgb[2] * 0.90])
+            );
+            upperFill = lidGrad;
+          }
+          ctx2d.fillStyle = upperFill;
+          ctx2d.beginPath();
+          ctx2d.moveTo(-erxPx * 1.18, -eryPx * 1.25);
+          ctx2d.lineTo(erxPx * 1.18, -eryPx * 1.25);
+          ctx2d.lineTo(erxPx * 1.12, yUpperCorner);
+          ctx2d.quadraticCurveTo(0, ctrlUpperY, -erxPx * 1.12, yUpperCorner);
+          ctx2d.closePath?.();
+          ctx2d.fill?.();
+
+          // Lower lid rise on happySquint / deep closure
+          if (lowerFrac > 0.05) {
+            ctx2d.fillStyle = rgbCss(eye.lidRgb);
+            ctx2d.beginPath();
+            ctx2d.moveTo(-erxPx * 1.12, yLowerCorner);
+            ctx2d.quadraticCurveTo(0, ctrlLowerY, erxPx * 1.12, yLowerCorner);
+            ctx2d.lineTo(erxPx * 1.18, eryPx * 1.25);
+            ctx2d.lineTo(-erxPx * 1.18, eryPx * 1.25);
+            ctx2d.closePath?.();
+            ctx2d.fill?.();
+          }
+
+          // Soft upper-lid drop shadow below crease
+          ctx2d.strokeStyle = `rgba(24, 16, 18, ${(0.18 * cEye).toFixed(3)})`;
+          ctx2d.lineWidth = Math.max(1.2, eryPx * 0.24);
+          ctx2d.lineCap = 'round';
+          ctx2d.beginPath();
+          ctx2d.moveTo(-erxPx * 0.96, yUpperCorner + eryPx * 0.14);
+          ctx2d.quadraticCurveTo(0, ctrlUpperY + eryPx * 0.14, erxPx * 0.96, yUpperCorner + eryPx * 0.14);
           ctx2d.stroke();
+
+          // Crisp tapered lash / crease arc
+          ctx2d.strokeStyle = rgbCss(sampledPalette.lashRgb, clamp(0.42 + cEye * 0.52, 0, 0.94));
+          ctx2d.lineWidth = Math.max(1.5, Math.min(4.2, eryPx * 0.26));
+          ctx2d.lineCap = 'round';
+          ctx2d.beginPath();
+          ctx2d.moveTo(-erxPx * 0.98, yUpperCorner);
+          ctx2d.quadraticCurveTo(0, ctrlUpperY, erxPx * 0.98, yUpperCorner);
+          ctx2d.stroke();
+
+          ctx2d.restore();
+        }
+      }
+
+      // 3. Feathered inner mouth cavity shading
+      const vowelOpen = clamp(frame.mouthOpen * 0.78 + frame.visemes.aa * 0.42 + frame.visemes.oh * 0.34, 0, 1);
+      const vowelWidth = clamp(
+        frame.visemes.ih * 0.55 + frame.visemes.ee * 0.65 - frame.visemes.ou * 0.50,
+        -0.55,
+        0.70
+      );
+      if (vowelOpen > 0.08) {
+        const mrxPx = Math.max(5, faceRadPx * 0.36);
+        const mryPx = Math.max(3, faceRadPx * 0.22);
+        const innerRX = mrxPx * (0.68 + 0.24 * vowelWidth);
+        const innerRY = mryPx * (0.14 + 0.56 * vowelOpen);
+        const cavAlpha = clamp((vowelOpen - 0.08) / 0.25, 0, 1) * 0.82;
+
+        ctx2d.save();
+        ctx2d.translate(mouthC.x, mouthC.y + mryPx * 0.12 * vowelOpen);
+        ctx2d.rotate(eyeAngle);
+        if (typeof ctx2d.createRadialGradient === 'function') {
+          const cavGrad = ctx2d.createRadialGradient(0, 0, Math.max(1, innerRY * 0.2), 0, 0, Math.max(innerRX, innerRY));
+          cavGrad.addColorStop(0, `rgba(82, 33, 38, ${cavAlpha.toFixed(3)})`);
+          cavGrad.addColorStop(0.7, `rgba(82, 33, 38, ${(cavAlpha * 0.68).toFixed(3)})`);
+          cavGrad.addColorStop(1, 'rgba(82, 33, 38, 0)');
+          ctx2d.fillStyle = cavGrad;
+        } else {
+          ctx2d.fillStyle = `rgba(82, 33, 38, ${cavAlpha.toFixed(3)})`;
+        }
+        ctx2d.beginPath();
+        traceEllipsePath(ctx2d, 0, 0, innerRX, innerRY);
+        ctx2d.fill?.();
+        ctx2d.restore();
+      }
+
+      // 4. Localized bilateral cheek blush
+      if (frame.cheekBlush > 0.02) {
+        const chRadX = Math.max(8, faceRadPx * 0.30);
+        const chRadY = Math.max(5, faceRadPx * 0.20);
+        const offsetCheek = (eyePt, signX) => {
+          const lx = signX * 0.08 * faceRadPx;
+          const ly = 0.48 * faceRadPx;
+          return {
+            x: eyePt.x + lx * ca - ly * sa,
+            y: eyePt.y + lx * sa + ly * ca
+          };
+        };
+        const cheeks = [offsetCheek(leftEyeC, -1), offsetCheek(rightEyeC, 1)];
+        const blushAlpha = clamp(frame.cheekBlush * 0.34, 0, 0.38);
+
+        for (const ch of cheeks) {
+          ctx2d.save();
+          ctx2d.translate(ch.x, ch.y);
+          ctx2d.rotate(eyeAngle);
+          ctx2d.scale(1, chRadY / chRadX);
+          if (typeof ctx2d.createRadialGradient === 'function') {
+            const cGrad = ctx2d.createRadialGradient(0, 0, 1, 0, 0, chRadX);
+            cGrad.addColorStop(0, rgbCss(sampledPalette.cheekRgb, blushAlpha));
+            cGrad.addColorStop(1, rgbCss(sampledPalette.cheekRgb, 0));
+            ctx2d.fillStyle = cGrad;
+          } else {
+            ctx2d.fillStyle = rgbCss(sampledPalette.cheekRgb, blushAlpha * 0.65);
+          }
+          ctx2d.beginPath();
+          ctx2d.arc(0, 0, chRadX, 0, Math.PI * 2);
+          ctx2d.fill?.();
+          ctx2d.restore();
         }
       }
 
       ctx2d.restore();
     }
 
-    if (smoothWarmBlush > 0.01) {
+    // 5. Subtle thinking aura + contemplative micro-dots (suppressed in reducedMotion)
+    if (!reducedMotion && frame.thinkingAura > 0.02) {
+      if (typeof ctx2d.createRadialGradient === 'function') {
+        const tGrad = ctx2d.createRadialGradient(w * 0.78, h * 0.18, w * 0.03, w * 0.78, h * 0.18, Math.max(w, h) * 0.45);
+        tGrad.addColorStop(0, `rgba(246, 240, 255, ${(frame.thinkingAura * 0.16).toFixed(3)})`);
+        tGrad.addColorStop(1, 'rgba(246, 240, 255, 0)');
+        ctx2d.fillStyle = tGrad;
+        ctx2d.fillRect(0, 0, w, h);
+      }
+      ctx2d.save();
+      const baseX = w * 0.76;
+      const baseY = h * 0.16;
+      const rBase = Math.max(2, Math.min(w, h) * 0.015);
+      for (let i = 0; i < 3; i += 1) {
+        const pulse = 0.45 + 0.55 * Math.sin(ambientTime * 3.2 - i * 0.9);
+        const dotAlpha = clamp(frame.thinkingAura * pulse * 0.55, 0, 0.65);
+        ctx2d.fillStyle = nightAmbience
+          ? `rgba(242, 236, 250, ${dotAlpha.toFixed(3)})`
+          : `rgba(110, 96, 128, ${dotAlpha.toFixed(3)})`;
+        ctx2d.beginPath();
+        ctx2d.arc(baseX + i * rBase * 3.2, baseY - i * rBase * 0.6, rBase * (0.85 + i * 0.12), 0, Math.PI * 2);
+        ctx2d.fill?.();
+      }
+      ctx2d.restore();
+    }
+
+    if (smoothWarmBlush > 0.01 && typeof ctx2d.createRadialGradient === 'function') {
       const grad = ctx2d.createRadialGradient(w * 0.5, h * 0.46, w * 0.18, w * 0.5, h * 0.48, Math.max(w, h) * 0.68);
       grad.addColorStop(0, 'rgba(248, 205, 168, 0)');
       grad.addColorStop(1, `rgba(242, 178, 168, ${(smoothWarmBlush * 0.22).toFixed(3)})`);
@@ -1388,7 +2102,7 @@ export function createLivePhotoDriver({
       ctx2d.restore();
     }
 
-    if (smoothNight > 0.01) {
+    if (smoothNight > 0.01 && typeof ctx2d.createRadialGradient === 'function') {
       const lamp = ctx2d.createRadialGradient(w * 0.8, h * 0.18, w * 0.04, w * 0.8, h * 0.18, Math.max(w, h) * 0.72);
       lamp.addColorStop(0, `rgba(255, 208, 142, ${(smoothNight * 0.16).toFixed(3)})`);
       lamp.addColorStop(1, 'rgba(255, 208, 142, 0)');
@@ -1403,19 +2117,65 @@ export function createLivePhotoDriver({
     }
   }
 
-  function renderSingleFrame(dt = 0.016) {
-    if (!mounted || disposed) return;
-    const frame = stepSimulation(dt);
-    if (rendererType === 'webgl2') {
-      renderWebGL2Frame(frame);
-    } else if (rendererType === 'canvas2d') {
-      renderCanvas2DFrame(frame);
+  async function syncVideoPoolState(force = false, poseInput = null) {
+    if (disposed || !videoPool) return false;
+    const pose = poseInput || fsm.getSnapshot();
+    const fsmStateStr = formatFsmState(pose);
+    if (!force && fsmStateStr === lastVideoFsmState) {
+      return videoActive;
     }
+    const syncSeq = ++videoStateSyncSeq;
+    lastVideoFsmState = fsmStateStr;
+    try {
+      const isActive = await videoPool.setState(fsmStateStr);
+      if (disposed || !videoPool || syncSeq !== videoStateSyncSeq) {
+        return false;
+      }
+      videoActive = Boolean(isActive);
+      videoPoolSnapshot = videoPool.getState();
+      updateDomDatasets(pose);
+      publishTelemetry(pose, null, { notify: true });
+      return videoActive;
+    } catch {
+      if (!disposed && syncSeq === videoStateSyncSeq) {
+        videoActive = false;
+        videoPoolSnapshot = videoPool ? videoPool.getState() : { activeSlot: null, boundSlots: [] };
+        updateDomDatasets(pose);
+      }
+      return false;
+    }
+  }
+
+  function renderSingleFrame(dt = 0.016) {
+    if (!mounted || disposed) return null;
+    const frame = stepSimulation(dt);
+    if (!contextLost) {
+      if (rendererType === 'webgl2') {
+        renderWebGL2Frame(frame);
+      } else if (rendererType === 'canvas2d') {
+        renderCanvas2DFrame(frame);
+      }
+    }
+    frameCount += 1;
+    updateDomDatasets(frame.pose);
+    if (videoPool) {
+      syncVideoPoolState(false, frame.pose).catch(() => {});
+    }
+    return publishTelemetry(frame.pose, frame.mouthOpen, { notify: true });
   }
 
   function tick(nowMs) {
     if (!mounted || disposed || renderPaused || contextLost) {
       rafId = null;
+      return;
+    }
+
+    if (softwareRenderer && !reducedMotion && lastFrameMs > 0 && nowMs - lastFrameMs < 36) {
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+      }
       return;
     }
 
@@ -1449,11 +2209,16 @@ export function createLivePhotoDriver({
     }
   }
 
-  function updateDomDatasets() {
+  function updateDomDatasets(poseInput = null) {
     if (!stageWrapEl) return;
+    const pose = poseInput || fsm.getSnapshot();
     stageWrapEl.dataset.pose = currentPose;
     stageWrapEl.dataset.expression = currentExpression;
     stageWrapEl.dataset.renderer = rendererType;
+    stageWrapEl.dataset.fsmState = formatFsmState(pose);
+    stageWrapEl.dataset.blinkActive = pose.blinkL > 0.05 || pose.blinkR > 0.05 ? 'true' : 'false';
+    stageWrapEl.dataset.ambientMicro = pose.subAction || 'none';
+    stageWrapEl.dataset.videoActive = videoActive ? 'true' : 'false';
     stageWrapEl.classList.toggle('is-watching', isWatching);
     stageWrapEl.classList.toggle('is-night', nightAmbience);
     stageWrapEl.classList.toggle('is-transparent', transparentBackground);
@@ -1483,6 +2248,36 @@ export function createLivePhotoDriver({
     if (url && fallbackPhoto.getAttribute('src') !== url) fallbackPhoto.src = url;
   }
 
+  function setReducedMotion(flag) {
+    const next = Boolean(flag);
+    reducedMotion = next;
+    fsm.setReducedMotion(reducedMotion);
+    if (videoPool) {
+      try {
+        videoPool.setReducedMotion(reducedMotion);
+      } catch {}
+      if (reducedMotion) {
+        videoActive = false;
+        videoPoolSnapshot = videoPool.getState();
+      } else {
+        syncVideoPoolState(true).catch(() => {});
+      }
+    }
+    if (reducedMotion && rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    updateDomDatasets();
+    if (mounted && !disposed) {
+      if (rendererType === 'headless') {
+        publishTelemetry(null, 0, { notify: true });
+      } else {
+        renderSingleFrame(0.001);
+        requestRenderOrStartLoop();
+      }
+    }
+  }
+
   function mount(container) {
     disposed = false;
     contextLost = false;
@@ -1496,6 +2291,8 @@ export function createLivePhotoDriver({
         activeImageUrl = urls[0];
         activeImageReady = true;
       }
+      frameCount = Math.max(1, frameCount);
+      publishTelemetry(null, null, { notify: false });
       return {
         ok: true,
         headless: true,
@@ -1536,6 +2333,8 @@ export function createLivePhotoDriver({
     } catch {}
 
     syncCanvasSize();
+    reducedMotion = detectReducedMotion();
+    fsm.setReducedMotion(reducedMotion);
     updateDomDatasets();
 
     // Context loss resilience
@@ -1564,6 +2363,9 @@ export function createLivePhotoDriver({
       }
     };
     canvasClickHandler = () => {
+      if (suppressBuiltInTapClick) return;
+      const now = getNowMs();
+      if (now - lastReactionWallMs < CLICK_REACTION_DEDUPE_MS) return;
       triggerTapReaction();
       try {
         onClickPortrait(currentPose, activeImageUrl);
@@ -1586,14 +2388,11 @@ export function createLivePhotoDriver({
     }
 
     // Track prefers-reduced-motion dynamically
-    reducedMotion = detectReducedMotion();
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       try {
         reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
         reducedMotionHandler = (ev) => {
-          reducedMotion = Boolean(ev?.matches);
-          updateDomDatasets();
-          requestRenderOrStartLoop();
+          setReducedMotion(Boolean(ev?.matches));
         };
         if (typeof reducedMotionMql.addEventListener === 'function') {
           reducedMotionMql.addEventListener('change', reducedMotionHandler);
@@ -1609,6 +2408,7 @@ export function createLivePhotoDriver({
     // Load current photo source (or default portrait)
     const initialUrls = resolveCurrentPhotoUrls();
     if (activeImage && activeImageReady && initialUrls.includes(activeImageUrl)) {
+      samplePortraitPalette();
       if (rendererType === 'webgl2') {
         uploadImageToWebGL(activeImage);
       }
@@ -1616,6 +2416,13 @@ export function createLivePhotoDriver({
       loadPhotoCandidateList(initialUrls);
     }
 
+    // Deferred hydration of queued P1 video loops
+    if (pendingVideoClips && hasAnyVideoClip(pendingVideoClips)) {
+      setVideoLoops(pendingVideoClips).catch(() => {});
+    }
+
+    // Draw initial settled frame immediately so window.__avatarState & datasets are populated at mount
+    renderSingleFrame(0.001);
     requestRenderOrStartLoop();
 
     return {
@@ -1630,13 +2437,13 @@ export function createLivePhotoDriver({
 
   function setPhotoSource(srcUrlOrDataUrl) {
     // Handle File / Blob seamlessly via managed object URL
-    const isBlobLike =
+    const isBlobLikeVal =
       srcUrlOrDataUrl &&
       typeof srcUrlOrDataUrl === 'object' &&
       typeof Blob !== 'undefined' &&
       srcUrlOrDataUrl instanceof Blob;
 
-    if (isBlobLike) {
+    if (isBlobLikeVal) {
       revokeOwnedBlobUrl();
       customPhotoSource = null;
       if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
@@ -1682,7 +2489,22 @@ export function createLivePhotoDriver({
 
   function setExpression(exprId) {
     currentExpression = normalizeExpression(exprId);
+    fsm.setEmotion(currentExpression);
     updateDomDatasets();
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setEmotion(emotionId) {
+    fsm.setEmotion(emotionId);
+    if (typeof emotionId === 'string') {
+      const trimmed = emotionId.trim().toLowerCase();
+      if (['neutral', 'proud', 'blush', 'gentle', 'listen'].includes(trimmed)) {
+        currentExpression = trimmed;
+      }
+    }
+    updateDomDatasets();
+    publishTelemetry(null, null, { notify: false });
     requestRenderOrStartLoop();
   }
 
@@ -1694,12 +2516,19 @@ export function createLivePhotoDriver({
     const clamped = clamp(level, 0, 1);
     targetMouth = clamped;
     targetVisemes = { open: clamped, aa: clamped, ih: 0, ou: 0, ee: 0, oh: 0 };
+    if (clamped > 0.03) {
+      visemeSpeakingHoldSec = 0.35;
+      fsm.setSpeaking(true, clamped);
+    } else if (!explicitSpeaking && clamped <= 0.01 && visemeSpeakingHoldSec <= 0) {
+      fsm.setSpeaking(false, 0);
+    }
     requestRenderOrStartLoop();
   }
 
   function setVisemes(visemes = {}) {
+    const openVal = clamp(visemes?.open ?? visemes?.energy ?? 0, 0, 1);
     const next = {
-      open: clamp(visemes?.open ?? 0, 0, 1),
+      open: openVal,
       aa: clamp(visemes?.aa ?? 0, 0, 1),
       ih: clamp(visemes?.ih ?? 0, 0, 1),
       ou: clamp(visemes?.ou ?? 0, 0, 1),
@@ -1708,6 +2537,12 @@ export function createLivePhotoDriver({
     };
     targetVisemes = next;
     targetMouth = next.open;
+    if (next.open > 0.03) {
+      visemeSpeakingHoldSec = 0.35;
+      fsm.setSpeaking(true, next.open);
+    } else if (!explicitSpeaking && next.open <= 0.01 && visemeSpeakingHoldSec <= 0) {
+      fsm.setSpeaking(false, 0);
+    }
     requestRenderOrStartLoop();
   }
 
@@ -1716,6 +2551,8 @@ export function createLivePhotoDriver({
       x: clamp(coords?.x ?? 0, -1, 1),
       y: clamp(coords?.y ?? 0, -1, 1)
     };
+    // Omit nowMs so pointer decay stays in FSM's internal clockMs domain
+    fsm.setPointerGaze(targetGaze.x, targetGaze.y);
     requestRenderOrStartLoop();
   }
 
@@ -1748,6 +2585,7 @@ export function createLivePhotoDriver({
 
   function setNightAmbience(flag) {
     nightAmbience = Boolean(flag);
+    fsm.setNightMode(nightAmbience);
     updateDomDatasets();
     requestRenderOrStartLoop();
   }
@@ -1758,26 +2596,287 @@ export function createLivePhotoDriver({
     requestRenderOrStartLoop();
   }
 
-  function setFaceRig(rig) {
+  function setFaceRig(rig, meta = null) {
     faceRig = normalizeFaceRig(rig || DEFAULT_FACE_RIG);
+    applyFaceRigMetaInternal(meta, rig);
+    if (activeImage && activeImageReady) {
+      samplePortraitPalette();
+    }
+    publishTelemetry(null, null, { notify: false });
     requestRenderOrStartLoop();
   }
 
-  function setListening(flag) {
+  function setFaceRigMeta(meta) {
+    if (!meta || typeof meta !== 'object') {
+      faceRigMeta.eyeAspect = 0.64;
+      faceRigMeta.eyeOpennessHint = 'unknown';
+      faceRigMeta.confidence = 1;
+      faceRigMeta.source = 'default';
+      fsm.setEyeOpennessHint('unknown');
+    } else {
+      applyFaceRigMetaInternal(meta, null);
+    }
+    updateDomDatasets();
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setEyeOpennessHint(hint) {
+    applyFaceRigMetaInternal({ eyeOpennessHint: hint }, null);
+    updateDomDatasets();
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setListening(flag, caretProgress) {
     isListening = Boolean(flag);
+    fsm.setListening(isListening, caretProgress);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
     requestRenderOrStartLoop();
   }
 
-  function triggerTapReaction() {
-    if (!reducedMotion) {
-      activeMotion = { id: 'tap_react', elapsed: 0, duration: 0.78 };
-      tapSmileBoost = 0.85;
-      tapBlushBoost = 0.55;
-      if (blinkElapsedMs < 0) {
-        blinkElapsedMs = 0;
+  function setUserTyping(active, caretProgress) {
+    setListening(active, caretProgress);
+  }
+
+  function setThinking(active) {
+    const next = Boolean(active);
+    if (next) {
+      explicitSpeaking = false;
+      visemeSpeakingHoldSec = 0;
+      fsm.setSpeaking(false, 0);
+    }
+    fsm.setThinking(next);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setSpeaking(active, energy) {
+    const next = Boolean(active);
+    explicitSpeaking = next;
+    if (!next) {
+      visemeSpeakingHoldSec = 0;
+    }
+    fsm.setSpeaking(next, energy);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setActivity(activityId) {
+    const id = typeof activityId === 'string' ? activityId.trim().toLowerCase() : 'idle';
+    explicitSpeaking = id === 'replying' || id === 'speaking';
+    if (!explicitSpeaking) {
+      visemeSpeakingHoldSec = 0;
+    }
+    if (id === 'listening' || id === 'recording') {
+      isListening = true;
+    } else if (id === 'idle' || id === 'preparing' || id === 'recognizing' || id === 'responding' || id === 'replying' || id === 'speaking' || id === 'dreaming') {
+      isListening = false;
+    }
+    fsm.setActivity(id);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setBehaviorState(nextState, opts = {}) {
+    const key = typeof nextState === 'string' ? nextState.trim().toLowerCase() : 'idle';
+    if (key === 'thinking' || key === 'preparing' || key === 'recognizing' || key === 'responding') {
+      setThinking(true);
+      return;
+    }
+    if (key === 'speaking' || key === 'replying') {
+      setSpeaking(true, opts?.energy);
+      return;
+    }
+    if (key === 'listening' || key === 'recording') {
+      setListening(true, opts?.caretProgress);
+      return;
+    }
+    if (key === 'sleepy' || key === 'dreaming') {
+      setActivity('dreaming');
+      return;
+    }
+    if (key.startsWith('reacting:')) {
+      const kind = key.slice('reacting:'.length);
+      triggerReaction(kind, opts);
+      return;
+    }
+    setActivity('idle');
+  }
+
+  function triggerReaction(kind, opts = {}) {
+    lastReactionWallMs = getNowMs();
+    fsm.triggerReaction(kind, opts);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function triggerTapReaction(opts = {}) {
+    fsm.triggerReaction('tap', opts);
+    updateDomDatasets();
+    if (videoPool) {
+      syncVideoPoolState(false).catch(() => {});
+    }
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function triggerBlink(opts = {}) {
+    fsm.triggerBlink(opts);
+    updateDomDatasets();
+    publishTelemetry(null, null, { notify: false });
+    requestRenderOrStartLoop();
+  }
+
+  function setExternalTapGestures(flag) {
+    suppressBuiltInTapClick = Boolean(flag);
+  }
+
+  async function setVideoLoops(slotMap) {
+    const normalized = normalizeVideoSlotMap(slotMap);
+    const hasClips = hasAnyVideoClip(normalized);
+
+    if (!hasClips) {
+      videoLoadSeq += 1;
+      videoStateSyncSeq += 1;
+      pendingVideoClips = null;
+      lastVideoFsmState = null;
+      if (videoPool) {
+        try {
+          videoPool.setClips({});
+          await videoPool.setState('idle');
+        } catch {}
+        videoActive = false;
+        videoPoolSnapshot = videoPool.getState();
+      } else {
+        videoActive = false;
+        videoPoolSnapshot = { activeSlot: null, boundSlots: [] };
+      }
+      updateDomDatasets();
+      publishTelemetry(null, null, { notify: true });
+      return { ok: true, boundSlots: [], activeSlot: null };
+    }
+
+    pendingVideoClips = normalized;
+    const boundSlots = getBoundSlotsFromMap(normalized);
+    const mySeq = ++videoLoadSeq;
+
+    if (!mounted || !stageWrapEl) {
+      videoPoolSnapshot = { activeSlot: null, boundSlots };
+      publishTelemetry(null, null, { notify: false });
+      return { ok: true, deferred: true, boundSlots: [...boundSlots], activeSlot: null };
+    }
+
+    if (!videoPool) {
+      let mod;
+      try {
+        mod = await import('./videoLoopPool.js');
+      } catch {
+        return { ok: false, reason: 'video_pool_import_failed', boundSlots: [], activeSlot: null };
+      }
+      if (disposed || !mounted || !stageWrapEl || mySeq !== videoLoadSeq) {
+        return { ok: false, reason: 'superseded', boundSlots: [], activeSlot: null };
+      }
+      if (!videoPool) {
+        videoPool = mod.createVideoLoopPool(stageWrapEl, { reducedMotion });
       }
     }
-    requestRenderOrStartLoop();
+
+    videoPool.setClips(pendingVideoClips);
+    videoPoolSnapshot = videoPool.getState();
+    await syncVideoPoolState(true);
+    return {
+      ok: true,
+      activeSlot: videoPoolSnapshot.activeSlot,
+      boundSlots: [...videoPoolSnapshot.boundSlots]
+    };
+  }
+
+  function subscribeTelemetry(listener) {
+    if (typeof listener !== 'function' || disposed) {
+      return () => {};
+    }
+    telemetryListeners.add(listener);
+    return () => {
+      telemetryListeners.delete(listener);
+    };
+  }
+
+  function getTelemetry() {
+    if (lastTelemetry) {
+      return {
+        ...lastTelemetry,
+        eyeGaze: { ...lastTelemetry.eyeGaze },
+        cheekSquish: { ...lastTelemetry.cheekSquish },
+        faceRig: lastTelemetry.faceRig
+          ? {
+              ...lastTelemetry.faceRig,
+              leftEye: { ...lastTelemetry.faceRig.leftEye },
+              rightEye: { ...lastTelemetry.faceRig.rightEye },
+              mouth: { ...lastTelemetry.faceRig.mouth },
+              neck: { ...lastTelemetry.faceRig.neck }
+            }
+          : null,
+        videoPool: {
+          activeSlot: lastTelemetry.videoPool?.activeSlot || null,
+          boundSlots: [...(lastTelemetry.videoPool?.boundSlots || [])]
+        }
+      };
+    }
+    return buildTelemetrySnapshot();
+  }
+
+  function stepFrameForTest(dtSec = SUBSTEP_MAX_SEC) {
+    if (disposed) {
+      return getTelemetry();
+    }
+    let clampedDt = SUBSTEP_MAX_SEC;
+    if (dtSec !== undefined) {
+      const parsed = parseStrictFinite(dtSec);
+      clampedDt = Number.isFinite(parsed) ? clamp(parsed, 0, 60) : 0;
+    }
+
+    const substeps = clampedDt > 0 ? Math.max(1, Math.ceil(clampedDt / SUBSTEP_MAX_SEC)) : 1;
+    const h = clampedDt / substeps;
+    let frame = null;
+    for (let i = 0; i < substeps; i += 1) {
+      frame = stepSimulation(h, { bypassRealTimeCap: true });
+    }
+
+    if (mounted && !disposed && !contextLost && frame) {
+      if (rendererType === 'webgl2') {
+        renderWebGL2Frame(frame);
+      } else if (rendererType === 'canvas2d') {
+        renderCanvas2DFrame(frame);
+      }
+    }
+
+    frameCount += 1;
+    updateDomDatasets(frame?.pose);
+    if (videoPool) {
+      syncVideoPoolState(false, frame?.pose).catch(() => {});
+    }
+    return publishTelemetry(frame?.pose, frame?.mouthOpen ?? null, { notify: true });
   }
 
   function captureSnapshot({ width = 720, height = 720, mimeType = 'image/png', quality = 0.92 } = {}) {
@@ -1866,6 +2965,7 @@ export function createLivePhotoDriver({
   }
 
   function getState() {
+    const pose = fsm.getSnapshot();
     return {
       type: 'livephoto',
       renderer: rendererType,
@@ -1882,7 +2982,14 @@ export function createLivePhotoDriver({
       isListening,
       nightAmbience,
       transparentBackground,
-      reducedMotion
+      reducedMotion,
+      fsmState: formatFsmState(pose),
+      ambientMicro: pose.subAction || null,
+      emotion: pose.emotion || currentExpression,
+      videoPool: {
+        activeSlot: videoPoolSnapshot.activeSlot || null,
+        boundSlots: [...(videoPoolSnapshot.boundSlots || [])]
+      }
     };
   }
 
@@ -1890,11 +2997,24 @@ export function createLivePhotoDriver({
     disposed = true;
     mounted = false;
     loadSeq += 1;
+    videoLoadSeq += 1;
+    videoStateSyncSeq += 1;
 
     if (rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafId);
     }
     rafId = null;
+
+    if (videoPool) {
+      try {
+        videoPool.dispose();
+      } catch {}
+      videoPool = null;
+    }
+    pendingVideoClips = null;
+    lastVideoFsmState = null;
+    videoActive = false;
+    videoPoolSnapshot = { activeSlot: null, boundSlots: [] };
 
     if (resizeObserver) {
       try {
@@ -1954,6 +3074,14 @@ export function createLivePhotoDriver({
 
     revokeOwnedBlobUrl();
 
+    if (typeof window !== 'undefined' && ownLastWindowState && window.__avatarState === ownLastWindowState) {
+      try {
+        delete window.__avatarState;
+      } catch {}
+    }
+    ownLastWindowState = null;
+    telemetryListeners.clear();
+
     containerEl = null;
     stageWrapEl = null;
     fallbackPhoto = null;
@@ -1961,6 +3089,8 @@ export function createLivePhotoDriver({
     activeImage = null;
     activeImageReady = false;
     activeMotion = null;
+    explicitSpeaking = false;
+    visemeSpeakingHoldSec = 0;
     targetMouth = 0;
     smoothMouth = 0;
     targetVisemes = { open: 0, aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
@@ -1973,18 +3103,34 @@ export function createLivePhotoDriver({
     mount,
     setPhotoSource,
     setFaceRig,
+    setFaceRigMeta,
+    setEyeOpennessHint,
     setPose,
     setExpression,
+    setEmotion,
     setMouthOpen,
     setVisemes,
     setGaze,
     playMotion,
     setWatching,
     setListening,
+    setUserTyping,
+    setThinking,
+    setSpeaking,
+    setActivity,
+    setBehaviorState,
     setNightAmbience,
     setTransparentBackground,
+    setReducedMotion,
+    setExternalTapGestures,
     setRenderPaused,
     triggerTapReaction,
+    triggerReaction,
+    triggerBlink,
+    setVideoLoops,
+    subscribeTelemetry,
+    getTelemetry,
+    stepFrameForTest,
     captureSnapshot,
     resize,
     getRendererType,

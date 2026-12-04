@@ -1,7 +1,7 @@
-// Unified AvatarDriver abstraction and runtime manager.
+// Unified AvatarDriver abstraction and runtime manager (v2).
 // Inspired by moeru-ai/airi's stage-ui decoupling: business logic (sceneKernel / playbackEngine / lipSync)
-// only talks to AvatarDriverManager and never couples to 2.5D DOM or Three.js VRM internals.
-// Pure ES Module; safe to import in Node 22 headless environments.
+// only talks to AvatarDriverManager and never couples to 2.5D DOM, LivePhoto WebGL2, or Three.js VRM internals.
+// Pure zero-import ES Module; safe to import in Node 22 headless environments.
 
 export const AVATAR_MODES = Object.freeze({
   CHIBI_25D: 'chibi25d',
@@ -11,6 +11,12 @@ export const AVATAR_MODES = Object.freeze({
 
 const VALID_POSES = new Set(['idle', 'towel', 'soft']);
 const VALID_EXPRESSIONS = new Set(['neutral', 'proud', 'blush', 'gentle', 'listen']);
+const VIDEO_LOOP_SLOT_KEYS = Object.freeze(['idle', 'thinking', 'speaking', 'happy']);
+const THINKING_STATES = new Set(['thinking', 'preparing', 'recognizing', 'responding']);
+const SPEAKING_STATES = new Set(['speaking', 'replying']);
+const LISTENING_STATES = new Set(['listening', 'recording']);
+const SLEEPY_STATES = new Set(['sleepy', 'dreaming']);
+const VALID_OPENNESS_HINTS = new Set(['open', 'closed', 'unknown']);
 
 export function clamp(value, min = 0, max = 1) {
   const num = Number(value);
@@ -40,6 +46,59 @@ export function mapActionToPose(actionId) {
   return 'idle';
 }
 
+function finiteOr(val, fallback = 0) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function isBlobLike(val) {
+  if (!val || typeof val !== 'object') return false;
+  if (typeof Blob !== 'undefined' && val instanceof Blob) return true;
+  return typeof val.size === 'number' && typeof val.type === 'string' && typeof val.arrayBuffer === 'function';
+}
+
+function normalizeVideoLoops(slotMap) {
+  if (!slotMap || typeof slotMap !== 'object') return null;
+  const out = { idle: null, thinking: null, speaking: null, happy: null };
+  let hasAny = false;
+  for (const slot of VIDEO_LOOP_SLOT_KEYS) {
+    const v = slotMap[slot];
+    if (typeof v === 'string' && v.trim()) {
+      out[slot] = v.trim();
+      hasAny = true;
+    } else if (isBlobLike(v)) {
+      out[slot] = v;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : null;
+}
+
+function normalizeFaceRigMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  const out = {};
+  let hasField = false;
+  if (typeof meta.confidence === 'number' && Number.isFinite(meta.confidence)) {
+    out.confidence = clamp(meta.confidence, 0, 1);
+    hasField = true;
+  }
+  if (typeof meta.eyeAspect === 'number' && Number.isFinite(meta.eyeAspect)) {
+    out.eyeAspect = clamp(meta.eyeAspect, 0.45, 0.88);
+    hasField = true;
+  }
+  if (typeof meta.eyeOpennessHint === 'string') {
+    const hint = meta.eyeOpennessHint.trim().toLowerCase();
+    if (VALID_OPENNESS_HINTS.has(hint)) {
+      out.eyeOpennessHint = hint;
+      hasField = true;
+    }
+  }
+  if (typeof meta.source === 'string' && meta.source.trim()) {
+    out.source = meta.source.trim();
+    hasField = true;
+  }
+  return hasField ? out : null;
+}
+
 export function createAvatarDriverManager({
   drivers = {},
   initialMode = AVATAR_MODES.CHIBI_25D,
@@ -56,7 +115,7 @@ export function createAvatarDriverManager({
   }
 
   function normalizeVisemes(visemes = {}) {
-    const open = clamp(visemes?.open ?? 0, 0, 1);
+    const open = clamp(visemes?.open ?? visemes?.energy ?? 0, 0, 1);
     return {
       open,
       aa: clamp(visemes?.aa ?? 0, 0, 1),
@@ -89,7 +148,15 @@ export function createAvatarDriverManager({
     nightAmbience: false,
     photoSource: null,
     faceRig: null,
+    faceRigMeta: null,
     isListening: false,
+    isThinking: false,
+    isUserTyping: false,
+    caretProgress: 0.5,
+    behaviorState: null,
+    behaviorStateOpts: {},
+    videoLoops: null,
+    externalTapGestures: false,
     renderPaused: false,
     status: 'idle', // 'idle' | 'loading' | 'ready' | 'fallback' | 'disposed'
     statusMessage: ''
@@ -100,6 +167,16 @@ export function createAvatarDriverManager({
   let activeMode = null;
   let switchSeq = 0;
   let disposed = false;
+  let hasPointerGaze = false;
+  let hasExternalTapGestures = false;
+
+  // Unified telemetry hub state
+  const telemetryListeners = new Set();
+  let activeDriverUnsub = null;
+  let lastTelemetry = null;
+  let lastPublishedWindowState = null;
+  let fallbackFrameCount = 0;
+  let apiRef = null;
 
   function emitStatus(status, statusMessage = '') {
     state.status = status;
@@ -123,15 +200,246 @@ export function createAvatarDriverManager({
     }
   }
 
+  function forwardVideoLoops(driver, loops) {
+    if (!driver || typeof driver.setVideoLoops !== 'function') return;
+    try {
+      const payload = loops ? { ...loops } : null;
+      const maybePromise = driver.setVideoLoops(payload);
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {});
+      }
+    } catch {
+      // Ignore non-fatal video loop forwarding errors.
+    }
+  }
+
+  function resolveFallbackFsmState() {
+    if (state.isThinking) return 'thinking';
+    if (state.behaviorState) {
+      if (THINKING_STATES.has(state.behaviorState)) return 'thinking';
+      if (SPEAKING_STATES.has(state.behaviorState)) return 'speaking';
+      if (LISTENING_STATES.has(state.behaviorState)) return 'listening';
+      if (SLEEPY_STATES.has(state.behaviorState)) return 'sleepy';
+      if (state.behaviorState.startsWith('reacting:')) return state.behaviorState;
+    }
+    if (state.mouthOpen > 0.03) return 'speaking';
+    if (state.isUserTyping || state.isListening) return 'listening';
+    if (state.nightAmbience) return 'sleepy';
+    return 'idle';
+  }
+
+  function buildFallbackTelemetry() {
+    const mode = activeMode || state.mode;
+    return {
+      version: 2,
+      mode,
+      renderer: mode || 'headless',
+      fsmState: resolveFallbackFsmState(),
+      ambientMicro: null,
+      emotion: state.expression || 'neutral',
+      frameCount: fallbackFrameCount,
+      blinkCount: 0,
+      blinkL: 0,
+      blinkR: 0,
+      happySquint: 0,
+      sleepyDroop: state.nightAmbience ? 0.15 : 0,
+      eyeWide: 0,
+      eyeGaze: {
+        x: finiteOr(state.gaze.x, 0),
+        y: finiteOr(state.gaze.y, 0)
+      },
+      headYaw: 0,
+      headRoll: 0,
+      headPitch: 0,
+      headNod: 0,
+      mouthOpen: finiteOr(state.mouthOpen, 0),
+      cheekBlush: state.expression === 'blush' ? 0.45 : 0,
+      cheekSquish: { side: 0, amount: 0 },
+      thinkingAura: state.isThinking ? 0.6 : 0,
+      faceRig: state.faceRig
+        ? {
+            ...state.faceRig,
+            ...(state.faceRigMeta || {})
+          }
+        : null,
+      videoPool: {
+        activeSlot: null,
+        boundSlots: []
+      }
+    };
+  }
+
+  function normalizeDriverTelemetry(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return buildFallbackTelemetry();
+    }
+    const mode = activeMode || state.mode;
+    return {
+      ...raw,
+      version: Math.max(2, finiteOr(raw.version, 2)),
+      mode,
+      renderer: typeof raw.renderer === 'string' && raw.renderer ? raw.renderer : mode || 'headless',
+      fsmState: typeof raw.fsmState === 'string' && raw.fsmState ? raw.fsmState : resolveFallbackFsmState(),
+      ambientMicro: raw.ambientMicro ?? null,
+      emotion: typeof raw.emotion === 'string' && raw.emotion ? raw.emotion : state.expression || 'neutral',
+      frameCount: finiteOr(raw.frameCount, fallbackFrameCount),
+      blinkCount: finiteOr(raw.blinkCount, 0),
+      blinkL: finiteOr(raw.blinkL, 0),
+      blinkR: finiteOr(raw.blinkR, 0),
+      happySquint: finiteOr(raw.happySquint, 0),
+      sleepyDroop: finiteOr(raw.sleepyDroop, 0),
+      eyeWide: finiteOr(raw.eyeWide, 0),
+      eyeGaze: {
+        x: finiteOr(raw.eyeGaze?.x, 0),
+        y: finiteOr(raw.eyeGaze?.y, 0)
+      },
+      headYaw: finiteOr(raw.headYaw, 0),
+      headRoll: finiteOr(raw.headRoll, 0),
+      headPitch: finiteOr(raw.headPitch, 0),
+      headNod: finiteOr(raw.headNod, 0),
+      mouthOpen: finiteOr(raw.mouthOpen, 0),
+      cheekBlush: finiteOr(raw.cheekBlush, 0),
+      cheekSquish: {
+        side: raw.cheekSquish?.side === -1 ? -1 : raw.cheekSquish?.side === 1 ? 1 : 0,
+        amount: finiteOr(raw.cheekSquish?.amount, 0)
+      },
+      thinkingAura: finiteOr(raw.thinkingAura, 0),
+      faceRig: raw.faceRig ? { ...raw.faceRig } : null,
+      videoPool: {
+        activeSlot: raw.videoPool?.activeSlot || null,
+        boundSlots: Array.isArray(raw.videoPool?.boundSlots) ? [...raw.videoPool.boundSlots] : []
+      }
+    };
+  }
+
+  function publishTelemetrySnapshot(snapshot, { notify = true } = {}) {
+    if (disposed) return snapshot;
+    lastTelemetry = snapshot;
+    if (containerEl && typeof window !== 'undefined') {
+      lastPublishedWindowState = snapshot;
+      try {
+        window.__avatarState = snapshot;
+      } catch {}
+    }
+    if (notify) {
+      for (const listener of telemetryListeners) {
+        try {
+          listener(snapshot);
+        } catch {}
+      }
+    }
+    return snapshot;
+  }
+
+  function publishFallbackTelemetry({ incrementFrame = false, notify = true } = {}) {
+    if (incrementFrame) {
+      fallbackFrameCount = Math.max(1, fallbackFrameCount + 1);
+    }
+    return publishTelemetrySnapshot(buildFallbackTelemetry(), { notify });
+  }
+
+  function driverHasTelemetry(driver) {
+    return Boolean(driver && typeof driver.subscribeTelemetry === 'function');
+  }
+
+  function detachActiveDriverTelemetry() {
+    if (activeDriverUnsub) {
+      try {
+        activeDriverUnsub();
+      } catch {}
+      activeDriverUnsub = null;
+    }
+  }
+
+  function attachActiveDriverTelemetry(driver) {
+    detachActiveDriverTelemetry();
+    if (disposed || !driver) return;
+
+    if (driverHasTelemetry(driver)) {
+      try {
+        const unsub = driver.subscribeTelemetry((rawSnap) => {
+          if (disposed || driver !== activeDriver) return;
+          const normalized = normalizeDriverTelemetry(rawSnap);
+          publishTelemetrySnapshot(normalized, { notify: true });
+        });
+        activeDriverUnsub = typeof unsub === 'function' ? unsub : null;
+      } catch {
+        activeDriverUnsub = null;
+      }
+      try {
+        const initialSnap = driver.getTelemetry?.();
+        if (initialSnap) {
+          publishTelemetrySnapshot(normalizeDriverTelemetry(initialSnap), { notify: false });
+        }
+      } catch {}
+    } else {
+      publishFallbackTelemetry({ incrementFrame: true, notify: true });
+    }
+  }
+
+  function applyThinkingToDriver(driver, active) {
+    if (!driver) return;
+    if (typeof driver.setThinking === 'function') {
+      driver.setThinking(active);
+    } else {
+      // Graceful degradation on chibi25d/vrm without mutating cached state.expression
+      driver.setExpression?.(active ? 'listen' : state.expression);
+    }
+  }
+
+  function applyUserTypingToDriver(driver, active, caret) {
+    if (!driver) return;
+    if (typeof driver.setUserTyping === 'function') {
+      driver.setUserTyping(active, caret);
+    } else {
+      driver.setListening?.(Boolean(active || state.isListening));
+    }
+  }
+
+  function applyBehaviorStateToDriver(driver, nextState, opts = {}) {
+    if (!driver) return;
+    if (typeof driver.setBehaviorState === 'function') {
+      driver.setBehaviorState(nextState, opts);
+      return;
+    }
+    if (typeof driver.setActivity === 'function') {
+      driver.setActivity(nextState);
+      return;
+    }
+    // Graceful degradation on chibi25d / vrm without permanently mutating cached state.expression
+    if (THINKING_STATES.has(nextState)) {
+      driver.setExpression?.('listen');
+    } else if (LISTENING_STATES.has(nextState)) {
+      driver.setListening?.(true);
+      driver.setExpression?.('listen');
+    } else if (SLEEPY_STATES.has(nextState)) {
+      driver.setExpression?.('gentle');
+    } else if (nextState.startsWith('reacting:')) {
+      driver.triggerTapReaction?.();
+    } else {
+      driver.setListening?.(state.isListening);
+      driver.setExpression?.(state.expression);
+    }
+  }
+
   function applyStateToDriver(driver) {
     if (!driver) return;
     try {
       driver.setRenderPaused?.(state.renderPaused);
+      if (hasExternalTapGestures) {
+        driver.setExternalTapGestures?.(state.externalTapGestures);
+      }
       if (state.photoSource !== null) {
         forwardPhotoSource(driver, state.photoSource);
       }
       if (state.faceRig) {
         driver.setFaceRig?.(state.faceRig);
+      }
+      if (state.faceRigMeta) {
+        driver.setFaceRigMeta?.({ ...state.faceRigMeta });
+      }
+      if (state.videoLoops) {
+        forwardVideoLoops(driver, state.videoLoops);
       }
       driver.setPose?.(state.pose);
       driver.setExpression?.(state.expression);
@@ -140,10 +448,21 @@ export function createAvatarDriverManager({
       } else {
         driver.setMouthOpen?.(state.mouthOpen);
       }
-      driver.setGaze?.(state.gaze);
+      if (hasPointerGaze) {
+        driver.setGaze?.(state.gaze);
+      }
       driver.setWatching?.(state.isWatching);
       driver.setListening?.(state.isListening);
       driver.setNightAmbience?.(state.nightAmbience);
+      if (state.behaviorState) {
+        applyBehaviorStateToDriver(driver, state.behaviorState, state.behaviorStateOpts);
+      }
+      if (state.isUserTyping) {
+        applyUserTypingToDriver(driver, true, state.caretProgress);
+      }
+      if (state.isThinking) {
+        applyThinkingToDriver(driver, true);
+      }
     } catch {
       // Ignore non-fatal sync errors on driver init.
     }
@@ -177,6 +496,7 @@ export function createAvatarDriverManager({
 
     const prevDriver = activeDriver;
     if (prevDriver && prevDriver !== nextDriver) {
+      detachActiveDriverTelemetry();
       safeDisposeDriver(prevDriver);
       activeDriver = null;
       activeMode = null;
@@ -192,7 +512,9 @@ export function createAvatarDriverManager({
     emitStatus('loading', loadingMessage);
 
     let mountResult = { ok: true };
-    if (containerEl && typeof nextDriver.mount === 'function') {
+    const shouldHeadlessMountLivePhoto =
+      !containerEl && requested === AVATAR_MODES.LIVE_PHOTO && typeof nextDriver.mount === 'function';
+    if ((containerEl || shouldHeadlessMountLivePhoto) && typeof nextDriver.mount === 'function') {
       try {
         const res = await nextDriver.mount(containerEl);
         mountResult = res && typeof res === 'object' ? res : { ok: Boolean(res !== false) };
@@ -215,6 +537,7 @@ export function createAvatarDriverManager({
       activeDriver = nextDriver;
       activeMode = requested;
       applyStateToDriver(activeDriver);
+      attachActiveDriverTelemetry(activeDriver);
       emitStatus('ready', mountResult.statusMessage || '');
       try {
         onModeChange({ mode: requested, driver: activeDriver });
@@ -235,7 +558,9 @@ export function createAvatarDriverManager({
       const fbDriver = registry.get(fallbackMode);
       state.mode = fallbackMode;
       let fbRes = { ok: true };
-      if (containerEl && typeof fbDriver.mount === 'function') {
+      const shouldHeadlessMountFb =
+        !containerEl && fallbackMode === AVATAR_MODES.LIVE_PHOTO && typeof fbDriver.mount === 'function';
+      if ((containerEl || shouldHeadlessMountFb) && typeof fbDriver.mount === 'function') {
         try {
           const res = await fbDriver.mount(containerEl);
           fbRes = res && typeof res === 'object' ? res : { ok: true };
@@ -250,6 +575,11 @@ export function createAvatarDriverManager({
       activeDriver = fbRes.ok ? fbDriver : null;
       activeMode = fbRes.ok ? fallbackMode : null;
       applyStateToDriver(activeDriver);
+      if (fbRes.ok) {
+        attachActiveDriverTelemetry(activeDriver);
+      } else {
+        detachActiveDriverTelemetry();
+      }
       emitStatus('fallback', userMessage);
       try {
         onModeChange({ mode: fallbackMode, driver: activeDriver, fallback: true });
@@ -266,6 +596,7 @@ export function createAvatarDriverManager({
       };
     }
 
+    detachActiveDriverTelemetry();
     emitStatus('fallback', userMessage);
     return { ok: false, fallback: false, mode: state.mode, reason, userMessage };
   }
@@ -277,6 +608,11 @@ export function createAvatarDriverManager({
 
   async function mount(el, mode = state.mode) {
     containerEl = el || null;
+    if (containerEl && typeof window !== 'undefined' && apiRef) {
+      try {
+        window.__avatarDriver = apiRef;
+      } catch {}
+    }
     return activateMode(mode);
   }
 
@@ -297,6 +633,9 @@ export function createAvatarDriverManager({
       activeDriver?.setPose?.(normalized);
       activeDriver?.setExpression?.(state.expression);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function setExpression(exprId) {
@@ -305,6 +644,9 @@ export function createAvatarDriverManager({
     try {
       activeDriver?.setExpression?.(normalized);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function setVisemes(visemes = {}) {
@@ -318,6 +660,9 @@ export function createAvatarDriverManager({
         activeDriver?.setMouthOpen?.(normalized.open);
       }
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function setMouthOpen(value0to1) {
@@ -331,15 +676,22 @@ export function createAvatarDriverManager({
     try {
       activeDriver?.setMouthOpen?.(clamped);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function setGaze(coords = {}) {
     const x = clamp(coords?.x ?? 0, -1, 1);
     const y = clamp(coords?.y ?? 0, -1, 1);
+    hasPointerGaze = true;
     state.gaze = { x, y };
     try {
       activeDriver?.setGaze?.(state.gaze);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function playMotion(actionId) {
@@ -372,6 +724,9 @@ export function createAvatarDriverManager({
     try {
       activeDriver?.setNightAmbience?.(state.nightAmbience);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
   }
 
   function setPhotoSource(src) {
@@ -392,6 +747,10 @@ export function createAvatarDriverManager({
 
   function setFaceRig(rig) {
     state.faceRig = rig && typeof rig === 'object' ? { ...rig } : null;
+    const embeddedMeta = normalizeFaceRigMeta(rig);
+    if (embeddedMeta) {
+      state.faceRigMeta = { ...(state.faceRigMeta || {}), ...embeddedMeta };
+    }
     try {
       activeDriver?.setFaceRig?.(state.faceRig);
       const livePhotoDriver = registry.get(AVATAR_MODES.LIVE_PHOTO);
@@ -401,17 +760,160 @@ export function createAvatarDriverManager({
     } catch {}
   }
 
+  function setFaceRigMeta(meta) {
+    const normalized = normalizeFaceRigMeta(meta);
+    state.faceRigMeta = normalized;
+    try {
+      const payload = normalized ? { ...normalized } : null;
+      activeDriver?.setFaceRigMeta?.(payload);
+      const livePhotoDriver = registry.get(AVATAR_MODES.LIVE_PHOTO);
+      if (livePhotoDriver && livePhotoDriver !== activeDriver) {
+        livePhotoDriver.setFaceRigMeta?.(payload);
+      }
+    } catch {}
+  }
+
   function setListening(flag) {
     state.isListening = Boolean(flag);
     try {
       activeDriver?.setListening?.(state.isListening);
     } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
+  }
+
+  function setThinking(active) {
+    const next = Boolean(active);
+    state.isThinking = next;
+    if (next) {
+      state.behaviorState = 'thinking';
+    } else if (state.behaviorState === 'thinking') {
+      state.behaviorState = 'idle';
+    }
+    try {
+      applyThinkingToDriver(activeDriver, next);
+    } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
+  }
+
+  function setUserTyping(active, caretProgress) {
+    state.isUserTyping = Boolean(active);
+    const hasCaret = typeof caretProgress === 'number' && Number.isFinite(caretProgress);
+    if (hasCaret) {
+      state.caretProgress = clamp(caretProgress, 0, 1);
+    }
+    try {
+      applyUserTypingToDriver(activeDriver, state.isUserTyping, hasCaret ? state.caretProgress : undefined);
+    } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
+  }
+
+  function setBehaviorState(nextState, opts = {}) {
+    const normalized = typeof nextState === 'string' && nextState.trim() ? nextState.trim().toLowerCase() : 'idle';
+    const clonedOpts = opts && typeof opts === 'object' ? { ...opts } : {};
+    state.behaviorState = normalized;
+    state.behaviorStateOpts = clonedOpts;
+
+    if (THINKING_STATES.has(normalized)) {
+      state.isThinking = true;
+    } else if (normalized === 'idle' || SPEAKING_STATES.has(normalized)) {
+      state.isThinking = false;
+    }
+
+    try {
+      applyBehaviorStateToDriver(activeDriver, normalized, clonedOpts);
+    } catch {}
+    if (!driverHasTelemetry(activeDriver)) {
+      publishFallbackTelemetry({ incrementFrame: false, notify: true });
+    }
+  }
+
+  function setActivity(activityId) {
+    setBehaviorState(activityId);
   }
 
   function triggerTapReaction() {
     try {
       activeDriver?.triggerTapReaction?.();
     } catch {}
+  }
+
+  function triggerReaction(kind, opts = {}) {
+    try {
+      if (typeof activeDriver?.triggerReaction === 'function') {
+        activeDriver.triggerReaction(kind, opts);
+      } else {
+        activeDriver?.triggerTapReaction?.();
+      }
+    } catch {}
+  }
+
+  function triggerBlink(opts = {}) {
+    try {
+      activeDriver?.triggerBlink?.(opts);
+    } catch {}
+  }
+
+  function setVideoLoops(slotMap) {
+    const normalized = normalizeVideoLoops(slotMap);
+    state.videoLoops = normalized;
+    if (activeDriver && typeof activeDriver.setVideoLoops === 'function') {
+      forwardVideoLoops(activeDriver, normalized);
+    }
+  }
+
+  function setExternalTapGestures(flag) {
+    hasExternalTapGestures = true;
+    state.externalTapGestures = Boolean(flag);
+    try {
+      activeDriver?.setExternalTapGestures?.(state.externalTapGestures);
+    } catch {}
+  }
+
+  function subscribeTelemetry(listener) {
+    if (typeof listener !== 'function' || disposed) {
+      return () => {};
+    }
+    telemetryListeners.add(listener);
+    return () => {
+      telemetryListeners.delete(listener);
+    };
+  }
+
+  function getTelemetry() {
+    if (activeDriver && typeof activeDriver.getTelemetry === 'function') {
+      try {
+        const raw = activeDriver.getTelemetry();
+        if (raw) {
+          return normalizeDriverTelemetry(raw);
+        }
+      } catch {}
+    }
+    if (lastTelemetry) {
+      return normalizeDriverTelemetry(lastTelemetry);
+    }
+    return buildFallbackTelemetry();
+  }
+
+  function stepFrameForTest(dtSec) {
+    if (disposed) {
+      return getTelemetry();
+    }
+    if (activeDriver && typeof activeDriver.stepFrameForTest === 'function') {
+      try {
+        const raw = activeDriver.stepFrameForTest(dtSec);
+        const normalized = normalizeDriverTelemetry(raw);
+        // Avoid double-notifying if subscribeTelemetry already fanned out during stepFrameForTest
+        publishTelemetrySnapshot(normalized, { notify: !activeDriverUnsub });
+        return normalized;
+      } catch {}
+    }
+    return publishFallbackTelemetry({ incrementFrame: true, notify: true });
   }
 
   function captureSnapshot(options = {}) {
@@ -453,6 +955,7 @@ export function createAvatarDriverManager({
         activeMode = AVATAR_MODES.VRM_3D;
         state.mode = AVATAR_MODES.VRM_3D;
         applyStateToDriver(activeDriver);
+        attachActiveDriverTelemetry(activeDriver);
         emitStatus('ready', res.statusMessage || '已载入本地 VRM 模型');
         try {
           onModeChange({ mode: AVATAR_MODES.VRM_3D, driver: activeDriver });
@@ -496,21 +999,39 @@ export function createAvatarDriverManager({
       ...state,
       visemes: { ...state.visemes },
       gaze: { ...state.gaze },
-      faceRig: state.faceRig ? { ...state.faceRig } : null
+      faceRig: state.faceRig ? { ...state.faceRig } : null,
+      faceRigMeta: state.faceRigMeta ? { ...state.faceRigMeta } : null,
+      behaviorStateOpts: { ...state.behaviorStateOpts },
+      videoLoops: state.videoLoops ? { ...state.videoLoops } : null
     };
   }
 
   function dispose() {
     disposed = true;
     switchSeq += 1;
+    detachActiveDriverTelemetry();
+    telemetryListeners.clear();
     safeDisposeDriver(activeDriver);
     activeDriver = null;
     activeMode = null;
     containerEl = null;
     state.status = 'disposed';
+
+    if (typeof window !== 'undefined') {
+      try {
+        if (lastPublishedWindowState && window.__avatarState === lastPublishedWindowState) {
+          delete window.__avatarState;
+        }
+        if (apiRef && window.__avatarDriver === apiRef) {
+          delete window.__avatarDriver;
+        }
+      } catch {}
+    }
+    lastPublishedWindowState = null;
+    lastTelemetry = null;
   }
 
-  return {
+  const api = {
     registerDriver,
     mount,
     setMode,
@@ -525,10 +1046,22 @@ export function createAvatarDriverManager({
     playMotion,
     setWatching,
     setListening,
+    setThinking,
+    setUserTyping,
+    setBehaviorState,
+    setActivity,
     setNightAmbience,
     setPhotoSource,
     setFaceRig,
+    setFaceRigMeta,
+    setVideoLoops,
+    setExternalTapGestures,
     triggerTapReaction,
+    triggerReaction,
+    triggerBlink,
+    subscribeTelemetry,
+    getTelemetry,
+    stepFrameForTest,
     captureSnapshot,
     loadCustomVrm,
     resetCamera,
@@ -536,4 +1069,6 @@ export function createAvatarDriverManager({
     resize,
     dispose
   };
+  apiRef = api;
+  return api;
 }

@@ -1,116 +1,128 @@
-# TEST_READY.md — `xiaotao-chat` E2E Test Suite Readiness Report
+# TEST_READY.md — Meta Muse Alignment × Dopamine Companion 4-Tier E2E Suite Readiness Report
 
-> **Track**: E2E Testing Track (Parallel Opaque-Box 4-Tier Suite)
-> **Total Opaque-Box Tests**: **45** (`Tier 1: 19`, `Tier 2: 15`, `Tier 3: 6`, `Tier 4: 5`)
-> **Runner**: `python3 tests/e2e/run_e2e.py --tier 1|2|3|4|all [--skip-build] [--screenshots-dir DIR] [--json-out PATH]`
-> **Implementation Readiness Gate**: **VERIFIED 5/5 GATE PASS — READY FOR M6 FINAL MILESTONE**
-
----
-
-## 1. Test Inventory by Tier
-
-### Tier 1 — Feature Coverage (`tests/e2e/tier1_features.py`, 19 tests)
-| Test ID | Scope & Requirement Verified | Target Milestone |
-|---|---|---|
-| `T1_01` | Desktop `1440×900` & Mobile `390×844` boot, Quiet Alabaster Day/Night toggle & reload persistence, 0 errors, 0px overflow | Baseline |
-| `T1_02` | Settings Modal: provider presets, Custom OpenAI-Compat Base URL & independent Vision model routing UI | M1 |
-| `T1_03` | Settings Modal: genuine `https://` origin `ws://` mixed-content auto-diagnostics & `wss://` pairing guide | M1 |
-| `T1_04` | First-run zero-key Offline Experience Mode (`启动离线体验`), multi-emotion, Browser TTS toggle, 1-Tap memory & Dreaming | M2 |
-| `T1_05` | Character Studio: create/edit/switch character & SillyTavern Card v2 export/import (zero secret leak) | Baseline |
-| `T1_06` | Character Studio: visual eye/mouth landmark calibration drag/nudge editor, live readout, reset & persistence | M2 |
-| `T1_07` | Avatar Stage modes: LivePhoto canvas, styled `2.5D` (`>=120px`, `24px` radius), rain toggle & fullscreen `role="dialog"` + Escape | M2 |
-| `T1_08` | Memory & Dreaming Drawer (Core): `USER.md`/`MEMORY.md` edit, Tombstone permanent forget, Dreaming + 0% resurrection + Undo, historical search | Baseline |
-| `T1_09` | Memory & Dreaming Drawer (Frontier): Ebbinghaus vitality/Pin inspector (M3) & Living Chronicle `共同生活手账` tab (M5) | M3 / M5 |
-| `T1_10` | Encrypted `.xiaotao.json` AES-256-GCM archive export & round-trip restore with zero `apiKey`/`visionApiKey` leakage | M3 |
-| `T1_11` | Sprint 2 Plugins (Core): Watch-Together drawer, Focus Pomodoro start/review, Late-Night Sleep + Night theme | Baseline |
-| `T1_12` | Watch-Together proactive commentary toggle & vision-model requirement gate | M1 |
-| `T1_13` | Sprint 3 Plugin A: 2-Minute Micro-Games (`猜词`/`海龟汤`/`轻文字冒险`) 100% offline playable | M4 |
-| `T1_14` | Sprint 3 Plugin B: Memorial Polaroid (`纪念拍立得`) shutter capture, gallery wall & crisp PNG export | M4 |
-| `T1_15` | Sprint 3 Plugin C: Dual-Character Living Room (`双角色小客厅`) 1-click Guest & dual banter turns | M4 |
-| `T1_16` | Deep-link URL routing (`?action=checkin`, `?action=focus`, `?action=sleep`) | Baseline |
-| `T1_17` | Commitment-aware Reopen Situation greeting card & quick-reply chips (Diff #5) | M5 |
-| `T1_18` | Ephemeral FastAPI gateway opaque-box HTTP/SSE contract (`/health`, `/api/capabilities`, `/v1/chat/completions`, safety) | Baseline |
-| `T1_19` | Browser-direct mocked SSE `[mood,expr]` strip, HTTP 401 error surfacing & mic voice input zero-crash (`H-1`/`H-3`) | M1 |
-
-### Tier 2 — Boundaries, Corner Cases & Design Craft Gates (`tests/e2e/tier2_boundaries_design.py`, 15 tests)
-| Test ID | Scope & Requirement Verified | Target Milestone |
-|---|---|---|
-| `T2_01` | Zero `transition: all` across all loaded CSS stylesheets & computed interactive styles | Baseline / Craft |
-| `T2_02` | WCAG 2.1 AA contrast (`>= 4.5:1`) on Day & Night primary and danger CTA buttons | M2 |
-| `T2_03` | Strict 4-tier semantic border-radius compliance (`0/6/10/16/24px` + `999px`/circle pill/dot only) | M2 |
-| `T2_04` | Mobile `390×844` zero bounding-box collision between stage controls and active plugin overlays | M2 |
-| `T2_05` | `prefers-reduced-motion: reduce` safety & Vision attach popover Escape/outside-click accessibility | M2 |
-| `T2_06` | Crisis Safety Guardrail (Core): 0 false positives on benign idioms (`累死了`/`笑死我了`) + pre-LLM `12356` interception (0 LLM calls) | Baseline |
-| `T2_07` | Crisis Safety Guardrail precedence during Offline Demo & Micro-Games | M2 / M4 |
-| `T2_08` | Multimodal graceful degradation when only a text-only model is configured | M1 |
-| `T2_09` | Last-character delete guard & Character Studio empty-name validation | Baseline |
-| `T2_10` | Invalid JSON, tampered ciphertext & wrong-passphrase `.xiaotao.json` atomic rejection | M3 |
-| `T2_11` | Production build gate: `dist/sw.js` build-version non-placeholder check, `deploy.yml` CI guard & `< 500 KiB` bundle chunk-splitting | M3 |
-| `T2_12` | Malformed deep links & empty/whitespace message resilience | Baseline |
-| `T2_13` | Rapid character switching concurrency guard (`A -> B -> A`, zero state bleed) | M1 |
-| `T2_14` | Synchronous local Stop / barge-in responsiveness on slow SSE stream (`<= 250ms` DOM idle, 0 trailing chunks) | Baseline |
-| `T2_15` | Clean `index.html` title & anti-AI-slop / stage caption sanity | M2 |
-
-### Tier 3 — Cross-Feature Pairwise Combinations (`tests/e2e/tier3_combinations.py`, 6 tests)
-| Test ID | Combination Verified | Target Milestone |
-|---|---|---|
-| `T3_01` | Offline Demo + 1-Tap Memory Confirm + Dreaming Consolidation + Atomic Undo | M2 |
-| `T3_02` | Watch-Together active (mandatory toolbar/dock activation) + Mobile `390×844` + Night theme + Focus Pomodoro active (0 control/pairwise-overlay collision, 0px overflow, non-vacuous WCAG AA) | M2 |
-| `T3_03` | Character Studio custom photo + FaceRig calibration save + Memorial Polaroid non-blank shutter + PNG export | M4 |
-| `T3_04` | Dual-Character Living Room + Secret in Character A's `MEMORY.md` -> deterministic poll & `page.route` proves 0% leak in Character B's API payload | M4 |
-| `T3_05` | Micro-Game completion + Dreaming consolidation + Living Chronicle entry items visibility (non-empty-state check) | M5 |
-| `T3_06` | Custom OpenAI-Compat Text Base URL + independent Vision Base URL/Model -> `page.route` dual-channel split proof | M1 |
-
-### Tier 4 — Real-World End-to-End Scenarios (`tests/e2e/tier4_scenarios.py`, 5 tests)
-| Test ID | Scenario | Target Milestone |
-|---|---|---|
-| `T4_01` | Scenario A: Desktop `1440×900` zero-key visitor -> Offline Demo -> confirm memory -> offline 猜词 -> Polaroid PNG -> Night (non-vacuous WCAG AA) -> Dreaming -> Living Chronicle (`初遇纪念拍立得`) | M5 |
-| `T4_02` | Scenario B: Mobile `390×844` commuter evening -> `?action=focus&minutes=25` -> finish Pomodoro -> Late-Night Sleep -> non-vacuous Night contrast & 0 collision | M2 |
-| `T4_03` | Scenario C: Multi-character studio -> import SillyTavern v2 -> FaceRig calibration -> non-vacuous Dual Living Room isolation -> encrypted `.xiaotao.json` zero key leak | M4 |
-| `T4_04` | Scenario D: Power user multimodal -> dual routing -> 12+ turn chat incremental episodic compression verification -> Recall Provenance Pill quote expansion (`早期约定_桂花拿铁`) | M3 |
-| `T4_05` | Scenario E: Local backend pairing -> HTTPS `ws://` diagnostic + live Python FastAPI gateway `/health`, `/api/capabilities`, `/v1/chat/completions` & strict WS `连通测试` (`已连通` / `连通成功`, zero failure wording) | M1 |
+> **Track:** E2E Testing Track (`sub_orch_e2e` — Opaque-Box Requirement-Driven 4-Tier Muse Alignment Suite)
+> **Suite Location:** `tests/e2e_muse/` *(Preserved baseline `tests/e2e/` [33/45] & `tests/release_ui.py` are 100% untouched)*
+> **Total Opaque-Box Cases:** **64** (`Tier 1: 25`, `Tier 2: 25`, `Tier 3: 8`, `Tier 4: 6`) covering **F1–F23 (+ F24)**
+> **Runner CLI:** `python3 tests/e2e_muse/run_muse_e2e.py --tier 1|2|3|4|all [--base-url URL] [--skip-build] [--list] [--case PATTERN] [--workers N] [--timeout-ms MS] [--screenshots-dir DIR] [--json-report PATH]`
+> **E2E Track Verification Gate:** **5/5 UNANIMOUS STRICT AND GATE PASS (Auditor CLEAN, 2/2 Reviewers APPROVE, 2/2 Challengers CONFIRMED) — READY FOR M5 FINAL MILESTONE**
 
 ---
 
-## 2. Parallel-Track Verification Snapshot (Against Isolated `dist/` Snapshot After M2 Implementation)
+## 1. Suite Inventory by Tier
 
-Independently verified by `reviewer_3_1` (full 45-test suite) and the complete 5-agent Iteration-3 Verification Wave (`e2e_orchestrator_r3`) after closing `T4_03`/`T3_03` `close_drawer(page)` after `保存并启用`, removing positive-path hardcoded `timeout_ms=4000`/`5000` caps across `tests/e2e/tier*.py` so waits inherit `session.timeout_ms` (and upgrading higher floors to `max(N, session.timeout_ms)`), stabilizing `T2_12` hydrated assistant-bubble + bubble-count assertions, and stabilizing `T1_08` negative historical-search empty-state wait:
+### Tier 1 — Feature Coverage (`tests/e2e_muse/tier1_features.py`, 25 cases, 5 per core feature group)
 
-| Tier | Total | PASS | FAIL (Strictly Unlanded M3–M5 Features / Tracked `H-11`) | ERROR (Harness Bug) |
-|---|---:|---:|---:|---:|
-| Tier 1 | 19 | 13 | 6 (`T1_09`, `T1_10`, `T1_13`, `T1_14`, `T1_15`, `T1_17`) | **0** |
-| Tier 2 | 15 | 12 | 3 (`T2_07`, `T2_10`, `T2_11`) | **0** |
-| Tier 3 | 6 | 3 | 3 (`T3_03`, `T3_04`, `T3_05`) | **0** |
-| Tier 4 | 5 | 2 | 3 (`T4_01`, `T4_03`, `T4_04`) | **0** |
-| **ALL** | **45** | **30** | **15** | **0** |
+| Case ID | Group | Feature Coverage | Requirement Verified |
+|---|---|---|---|
+| `M1_01` | A: Living Avatar | F2, F3, F8, F11 | Autonomous blink telemetry (`window.__avatarState` v2, `blinkCount`) + real eye-ROI compositor pixel diff |
+| `M1_02` | A: Living Avatar | F2, F4, F9, F11 | Contemplative `thinking` via `DelayedSSEServer`: upward-sideways gaze, head tilt, `thinkingAura` & pixel diff |
+| `M1_03` | A: Living Avatar | F2, F9, F11 | Attentive `listening` state while typing in composer (downward gaze) & return to `idle` |
+| `M1_04` | A: Living Avatar | F6, F9, F11 | Silent streaming text-cadence `speaking` mouth articulation (`mouthOpen > 0.05`, mouth-ROI diff, clean zeroing) |
+| `M1_05` | A: Living Avatar | F2, F3, F11 | Autonomous `ambient_micro` (14s poll covering `5.5–12.5s` spec) & Night + `说晚安` `sleepy` state |
+| `M1_06` | B: Photo & Actions | F5, F11 | Custom offset-eye portrait upload triggers auto-rig without errors & shifts `faceRig` from default |
+| `M1_07` | B: Photo & Actions | F8, F13 | Headpat (`pat`, upper 40% tap): `happySquint`, `cheekBlush`, eye-ROI diff, zero double-trigger |
+| `M1_08` | B: Photo & Actions | F9, F13 | Cheek poke (`poke`, lower 60% tap): localized `cheekSquish`, recoil `headRoll`, cheek-ROI diff & caption |
+| `M1_09` | B: Photo & Actions | F8, F13 | Double-tap (`heart`): single-eye wink (`blinkL != blinkR`), `"比心"` caption, hearts, no stale single-tap |
+| `M1_10` | B: Photo & Actions | F8, F9, F13 | Long-press (`hug`, >=520ms) + all 6 `🎁` `InteractMenu` actions (`摸摸头/戳戳脸/比个心/送花花/举高高/说晚安`) |
+| `M1_11` | C: Muse Layout | F14, F15 | Mobile `390×844` floating scroll-under-glass 3-zone header: 2-bar `=`, stacked `LiveMiniAvatar` + `h1` pill, divider-free `[📞\|🎁]` |
+| `M1_12` | C: Muse Layout | F16 | Desktop `1440×900` Muse cream workbench: far-left `56px` vertical Icon Rail, center chat, stage inspector & mode tabs |
+| `M1_13` | C: Muse Layout | F17 | Mobile stage `小/中/大` ascending sizes (`<=168px` `小`), `<=3` overlay buttons & bottom pill grabber mini-dock collapse |
+| `M1_14` | C: Muse Layout | F18 | In-bubble dashed quick-reply rows ("点一下就可以" / demo beat 2) & inline companion action status card |
+| `M1_15` | C: Muse Layout | F18 | Fused quote-reply composer context strip (`"正在回复 ..."`), `Escape`/dismiss cleanup & clear on send |
+| `M1_16` | D: Cream & Palettes | F20 | Default light cream `#FFF7F0` + peach accent & switching all 8 swatches (`auto` + 6 dopamine + `oat`) |
+| `M1_17` | D: Cream & Palettes | F20 | Display mode switching (`浅色`/`深色`/`系统`) updating `html[data-theme="night"]`, `#161318`, reload persistence |
+| `M1_18` | D: Cream & Palettes | F20 | Spring tactile press & particle burst constraints (`<=12` `.fx-particle`s, auto-cleaned within `<=900ms`, zero `transition: all`) |
+| `M1_19` | D: Cream & Palettes | F21 | `AppearanceSheet` vertical iPhone Silhouette live preview reflecting palette & stage size changes live |
+| `M1_20` | D: Cream & Palettes | F21 | Single-row 8-swatch pill card with Slot 0 `auto` portrait clean outer ring & zero face-covering checkmark |
+| `M1_21` | E: Pet & Nav | F19 | `ComposerPet` perch clearance (`0px` overlap on textarea/buttons/quote strip) & poke squish + kaomoji |
+| `M1_22` | E: Pet & Nav | F19 | `ComposerPet` state sync (`idle/typing/thinking/sleep`) without whole-circle `scaleY` face squash |
+| `M1_23` | E: Pet & Nav | F22 | Muse push-slide `SideSheet` (`77.4%` width / chat peek), `+ 创建空间`/`新建伙伴`, flat rows & `[⚙][搜索][📝]` dock |
+| `M1_24` | E: Pet & Nav | F14, F23 | 5-slot `CharacterStudioDrawer` Profile Hero + 5-slot segmented bar + 3-point `校准五官锚点` (`data-vaul-no-drag`) |
+| `M1_25` | E: Pet & Nav | F7, F23 | P1 Video Loop Pool UI slots (`idle/thinking/speaking/happy`): valid PyAV VP8 WebM bind, telemetry & clear |
 
-*(Independent Primary Reviewer full-suite run on isolated M2 `dist/` snapshot at `--timeout-ms 8000`: **`30 PASS / 15 FAIL / 0 ERROR`** in `415.7s`, valid JSON report schema, `14/14` valid failure PNG screenshots + `T2_11` filesystem-only. All Baseline, M1, and M2 tests — including all 11 M2 feature & craft gates `T1_04`, `T1_06`, `T1_07`, `T2_02`, `T2_03`, `T2_04`, `T2_05`, `T2_15`, `T3_01`, `T3_02`, `T4_02` — pass cleanly.)*
+### Tier 2 — Boundary, Corner & Negative Cases (`tests/e2e_muse/tier2_boundaries.py`, 25 cases, 5 per core area)
 
-### Verification Wave Sign-Off Summary — **5/5 STRICT AND GATE PASS (`2026-12-04T12:14Z`)**
+| Case ID | Area | Feature Coverage | Boundary / Invariant Verified |
+|---|---|---|---|
+| `M2_01` | 1: Craft & AA | F20 | WCAG 2.1 AA (`>=4.5:1`) across ALL 8 palettes in Day mode |
+| `M2_02` | 1: Craft & AA | F20 | WCAG 2.1 AA (`>=4.5:1`) across ALL 8 palettes in Night mode |
+| `M2_03` | 1: Craft & AA | F15–F23 | Strict `{0, 6, 10, 16, 24}px` + pill/circle radii across Shell & all Muse sheets (mobile & desktop) |
+| `M2_04` | 1: Craft & AA | F15–F23 | Zero `transition: all` / `transition-property: all` across stylesheets & computed styles |
+| `M2_05` | 1: Craft & AA | F20, F21 | Bright pastel portrait upload + `auto` palette enforces WCAG AA `>=4.5:1` in Day & Night |
+| `M2_06` | 2: Layout & Budget | F15, F21, F22 | `0px` horizontal overflow at narrow `320×700` across Shell + Appearance + SideSheet |
+| `M2_07` | 2: Layout & Budget | F15, F17 | `0px` horizontal overflow & zero stage-button / Pomodoro `awaiting_review` collision at `390×844` |
+| `M2_08` | 2: Layout & Budget | F16 | `0px` horizontal overflow & visible canvas/composer at `1440×900` and `1024×768` |
+| `M2_09` | 2: Layout & Budget | F15, F18 | Long unbroken 120+ char message & URL wrap cleanly with `0px` mobile overflow |
+| `M2_10` | 2: Layout & Budget | F1, F15 | Mobile header accessible names (`>=36px` hit targets) + `<500 KiB` (`512,000 B`) entry bundle, `>=4` chunks, versioned `dist/sw.js` |
+| `M2_11` | 3: A11y & Stress | F20 | `prefers-reduced-motion: reduce` clamps transitions & animations `<=5ms` |
+| `M2_12` | 3: A11y & Stress | F2, F7, F19, F20 | `prefers-reduced-motion: reduce` pauses autonomous avatar motion, suppresses `.fx-particle` (`0`) & pauses video |
+| `M2_13` | 3: A11y & Stress | F15, F21–F23 | `Escape` & outside-click dismiss InteractMenu, Vision popover, AppearanceSheet, SideSheet, CharacterStudio |
+| `M2_14` | 3: A11y & Stress | F19, F21 | `ComposerPet` toggle OFF/ON persists across reload with clean hide/restore |
+| `M2_15` | 3: A11y & Stress | F13, F20 | Rapid 8× headpat/tap stress throttling (`<=12` simultaneous particles, finite avatar state, 0 errors) |
+| `M2_16` | 4: Media Resilience | F5, F10 | Corrupt/truncated image portrait upload degrades gracefully with zero uncaught errors |
+| `M2_17` | 4: Media Resilience | F7, F10 | Corrupt `.webm` upload to P1 Video Loop Pool fails gracefully (no black freeze, P0 canvas alive) |
+| `M2_18` | 4: Media Resilience | F5, F12 | Tiny/non-human mascot portrait upload keeps `faceRig` finite & clamped in `[0.1, 0.9]` |
+| `M2_19` | 4: Media Resilience | F3, F5 | Closed-eye smiling portrait (`closed_eyes=True`) stays finite/healthy with closed-eye guard |
+| `M2_20` | 4: Media Resilience | F10, F12 | Simulated cancelable `webglcontextlost` (`defaultPrevented === true`) activates non-blank static/Canvas2D fallback |
+| `M2_21` | 5: Safety & Barge-In | F4, F12 | Rapid barge-in Stop mid-`thinking` completes in `<=250ms` & exits `thinking` cleanly |
+| `M2_22` | 5: Safety & Barge-In | F6, F12 | Rapid barge-in Stop mid-`speaking` zeroes mouth (`mouthOpen <= 0.05`) with zero trailing ghost tokens |
+| `M2_23` | 5: Safety & Barge-In | F18 | Empty / whitespace-only composer submit is a clean no-op |
+| `M2_24` | 5: Safety & Barge-In | F13, F19, F20 | Crisis prompt renders `12356` & `400-161-9995`, 0 LLM requests, suppresses pet hop & spawns **0** `.fx-particle`s |
+| `M2_25` | 5: Safety & Barge-In | F13, F19, F20 | Crisis prompt immediately after headpat / during Offline Demo preempts playful reactions & particles |
+
+### Tier 3 — Cross-Feature Pairwise Combinations (`tests/e2e_muse/tier3_combinations.py`, 8 cases)
+
+| Case ID | Pairwise Interaction Verified |
+|---|---|
+| `M3_01` | Custom offset-eye portrait upload + `auto` palette extraction (`>=4.5:1` AA) + live blinking pixel diff |
+| `M3_02` | Night mode (`#161318`) + `说晚安` → `sleepy` avatar + `ComposerPet` synced `sleep` (`Zzz`) |
+| `M3_03` | Quote-reply context strip active + `ComposerPet` zero-overlap perch clearance + send hop & banner clear |
+| `M3_04` | Mobile `390×844` stage sizes (`小` → `中` → `大`) × Pomodoro `awaiting_review` (`0px` overflow & `0` collisions at all 3) |
+| `M3_05` | Desktop `1440×900` Muse workbench (`56px` Icon Rail) × 5-slot `CharacterStudioDrawer` tab sweep + portrait sync |
+| `M3_06` | Rapid multi-palette + Day/Night switching while `AppearanceSheet` open × iPhone Silhouette live pixel diff & reload persistence |
+| `M3_07` | Offline Demo 4-beat choreography (Beat 1→2 dashed chip→1-Tap `记住`→Beat 3 Dream→Beat 4 recall) × Avatar FSM transitions |
+| `M3_08` | P1 Video Loop Pool (`video_idle` + `video_thinking` WebM) × `DelayedSSEServer` `thinking` crossfade (`activeSlot == 'thinking' && data-video-active == 'true'`) × `prefers-reduced-motion` pause × clean clear |
+
+### Tier 4 — Real-World End-User Companion Scenarios (`tests/e2e_muse/tier4_scenarios.py`, 6 cases)
+
+| Case ID | End-to-End Companion Journey |
+|---|---|
+| `M4_01` | First-time companion onboarding + custom photo upload + auto-rig + `pat`/`poke`/`heart` bonding + `DelayedSSEServer` `thinking` → `speaking` → `idle` |
+| `M4_02` | Multi-theme dopamine styling marathon (all 8 palettes AA + iPhone preview + Night + stage `大` + pet toggle + full reload persistence) |
+| `M4_03` | Mobile `390×844` full session (push-slide `SideSheet` search → Offline Demo quick-reply → quote-reply + pet clearance → `🎁` `送花花` → pill grabber mini-dock collapse) |
+| `M4_04` | Desktop `1440×900` Muse workbench productivity & studio workflow (`56px` Icon Rail → 5-slot Profile → 3-point `校准五官锚点` nudge → P1 Video Loop bind & verified clear → `2.5D`/`单图动态` tabs → live chat) |
+| `M4_05` | Late-night soothing ritual (Night `#161318` + `说晚安` sleepy/pet `Zzz`) → crisis guardrail precedence (`12356`/`400-161-9995`, 0 LLM calls, 0 particles, calm avatar) |
+| `M4_06` | Art-director 11-frame visual screenshot capture suite (`8` mobile `390×844` + `3` desktop `1440×900` PNGs validated via Pillow + inter-frame pixel diffs; supports `--screenshots-dir`) |
+
+---
+
+## 2. E2E Track Verification Gate Summary (Iteration 3 — **5/5 UNANIMOUS PASS**)
+
+Independently verified against current pre-M2/M3/M4 `dist/` baseline (`python3 tests/e2e_muse/run_muse_e2e.py --tier all --skip-build --workers 2`):
+- **Bytecode compile (`py_compile`):** `0` errors across all 7 Python modules.
+- **Registry (`--list`):** Exact **64** unique cases (`T1=25, T2=25, T3=8, T4=6`), 1-to-1 ordered match with `TEST_INFRA.md`.
+- **Full 64-case baseline smoke run:** **`PASSED=16  FAILED=48  ERRORED=0  TOTAL=64`** (`244.87s`, exit `1` expected on pre-M2–M4 baseline; **0 `ERROR`s**, **0 orphan preview/browser processes**).
+- **Real baseline defects already caught opaque-box:** `M2_05` (`auto` palette extraction deadlock), `M2_15` (rapid-tap particle burst > 12 cap), `M2_24` & `M2_25` (crisis prompt leaking 5 playful `.fx-particle` heart bursts).
 
 | Verifier | Role | Verdict | Key Independent Evidence |
 |---|---|---|---|
-| `auditor_3_1` | Forensic Integrity Auditor *(Evaluated FIRST — Intermediate Track Audit: `tests/e2e/**`, `TEST_INFRA.md`, `TEST_READY.md`)* | **CLEAN** | 9/9 SHA-256 bit-for-bit match; `0` `src/**`/`server/**` imports (100% opaque-box); `0` skips, vacuous asserts, or swallowed failures; live PASS (`T1_08`, `T2_12`, `T3_01`, `T3_02`, `T4_02`, `T1_04`) & genuine M4 FAIL (`T3_03`, `T4_01`, `T4_03`, `0 ERROR`). |
-| `reviewer_3_1` | Primary E2E Suite Reviewer | **APPROVE** | Full 45-test parallel run (`--skip-build --base-url ... --timeout-ms 8000`): **`30 PASS / 15 FAIL / 0 ERROR`** (`415.7s`), valid JSON report, `14/14` valid non-empty PNGs (`269–505 KB`), all 15 FAILs verified strictly unlanded M3–M5 / tracked `H-11`. |
-| `reviewer_3_2` | Secondary Code, Traceability & Docs Reviewer | **APPROVE** | Line-by-line audit of all Iteration-3 fixes (all 7 `保存并启用` sites, AST scan of all `wait_for_visible` calls with 0 low caps, `T2_12`, `T1_08`), `45 == 45` exact docs sync, live `T1_08`/`T2_12`/`T3_01`/`T1_18` PASS & `T3_03`/`T4_01`/`T4_03` strict M4 FAIL. |
-| `challenger_3_1` | Harness, Timeout Inheritance & Teardown Challenger | **APPROVE** | AST (`82` calls: `75` inherit, `7` `max(N, session.timeout_ms)`, `0` low caps) + live uncapped timing (`1.506s`/`6.016s`/`6.516s`/`9.020s`); live `保存并启用` -> `close_drawer` interactivity proof (`T4_03`/`T3_03`); CLI/`--base-url` (`0` `vite preview`); mid-flight `SIGTERM` (`rc=143` in `1.606s`, `0` surviving PIDs). |
-| `challenger_3_2` | Mutation & Anti-False-Positive Challenger | **APPROVE** | **19/19** adversarial probes verified (`T2_12` whitespace-Enter mutations, `T1_08` stale/missing negative-search mutations, Night Memory Drawer WCAG `2.48:1` & alpha-guard, `T1_15` empty SSE / `正在回应...` rejection, `T1_13` `"揭晓"` button-only rejection, `T2_04` `overlay-vs-control` & pairwise `overlay-vs-overlay` mutations) + live `T2_12`/`T1_08`/`T2_02`/`T2_04` PASS. |
-
-### Remaining Unlanded Gates Tracked for Implementation Track (M3/M4/M5/M6)
-1. **M2 Craft & Feature Gates Verified Live (`30/30` Baseline + M1 + M2 PASS)**: All 11 M2 gates (`T1_04`, `T1_06`, `T1_07`, `T2_02`, `T2_03`, `T2_04`, `T2_05`, `T2_15`, `T3_01`, `T3_02`, `T4_02`) and all Baseline/M1 gates pass end-to-end on the isolated M2 `dist/` snapshot.
-2. **`H-11` Archive Export Defect & M3 Gates (`T1_09`, `T1_10`, `T2_10`, `T2_11`, `T4_04`)**: `App.jsx` archive schema mismatch (`H-11`), Ebbinghaus vitality/Pin inspector & Recall Provenance Pill (Diff #1), and build-versioned `dist/sw.js` + chunk splitting (`< 500 KiB`).
-3. **M4 & M5 Sprint 3 / Frontier Gates (`T1_13`–`T1_15`, `T1_17`, `T2_07`, `T3_03`–`T3_05`, `T4_01`, `T4_03`)**: Cleanly fail with actionable requirement assertions (Micro-Games, Memorial Polaroid, Dual-Character Living Room, Living Chronicle, Reopen Situation Card) until M4–M5 land.
+| `e2e_iter3_auditor_1` | Forensic Anti-Cheating Auditor *(Binary Veto — Intermediate Track Audit)* | **CLEAN** | 0 vacuous asserts, 0 silent `except: pass` in tests, 0 diff on `tests/e2e/*` & `tests/release_ui.py`, `.agents/teamwork/` strictly `.md`-only, honest live runs across all 4 tiers (`0 ERROR`). |
+| `e2e_iter3_reviewer_1` | Primary Full-Suite Verifier | **APPROVE** | Full 64-case live run (`PASSED=16, FAILED=48, ERRORED=0, TOTAL=64`), all 6 Iteration 3 edits verified, 0 orphan processes, clean git boundary. |
+| `e2e_iter3_reviewer_2` | Contract, Coverage & Quality Verifier | **APPROVE** | 1-to-1 `TEST_INFRA.md` ↔ 64-case alignment, full F1–F23 (+ F24) coverage, 4 live Chromium WCAG checks, 8/8 targeted live runs (`0 ERROR`). |
+| `e2e_iter3_challenger_1` | Translucent-CTA & Harness Challenger | **CONFIRMED** | 11/11 adversarial `audit_wcag_aa_ctas` probes PASS under `-W error::DeprecationWarning` (translucent CTAs over light/dark/nested cards, CSS4 syntax, minimal undefined tokens) + `M1_21` PASS (`0` errors). |
+| `e2e_iter3_challenger_2` | Mutation-Sensitivity Challenger | **CONFIRMED** | 5/5 live mutation probes on unmodified `M3_08` (`stuck_idle`, `thinking_slot_but_attr_false`, `video_outside_playing`, `reduced_motion_attr_stuck`, `good`) + strict `M4_03`/`M4_04` code & live checks PASS. |
 
 ---
 
-## 3. Handoff Contract for Final Milestone (M6)
+## 3. Handoff Contract for Final Milestone (M5)
 
-At M6 (after M1–M5 have all landed), execute tier-by-tier until **45/45 PASS (0 FAIL, 0 ERROR)**:
+Once Implementation Track M1–M4 have landed on `codex/companion-conversation-ui`, execute M5 Phase 1 tier-by-tier until **64/64 PASS (`0 FAIL`, `0 ERROR`)**, alongside the preserved baseline gates (`npm run test:core`, `server/tests` 15/15, `tests/release_ui.py`, and 33/33 baseline `tests/e2e/`):
+
 ```bash
 npm run build
-python3 tests/e2e/run_e2e.py --tier 1 --skip-build
-python3 tests/e2e/run_e2e.py --tier 2 --skip-build
-python3 tests/e2e/run_e2e.py --tier 3 --skip-build
-python3 tests/e2e/run_e2e.py --tier 4 --skip-build
-python3 tests/e2e/run_e2e.py --tier all --skip-build --screenshots-dir /tmp/m6_e2e_shots
+python3 tests/e2e_muse/run_muse_e2e.py --tier 1 --skip-build --workers 2
+python3 tests/e2e_muse/run_muse_e2e.py --tier 2 --skip-build --workers 2
+python3 tests/e2e_muse/run_muse_e2e.py --tier 3 --skip-build --workers 2
+python3 tests/e2e_muse/run_muse_e2e.py --tier 4 --skip-build --workers 2 --screenshots-dir /tmp/muse_m5_visual_review
+python3 tests/e2e_muse/run_muse_e2e.py --tier all --skip-build --workers 2 --screenshots-dir /tmp/muse_m5_visual_review --json-report /tmp/muse_m5_report.json
 ```

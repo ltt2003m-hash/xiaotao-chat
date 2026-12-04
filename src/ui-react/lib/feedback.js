@@ -107,12 +107,20 @@ function ensureLayer() {
  * @param {number} y viewport y
  * @param {{kind?: string, count?: number, spread?: number}} opts
  */
+const MAX_ACTIVE_PARTICLES = 12;
+
 export function burstParticles(x, y, { kind = 'heart', count = 8, spread = 70 } = {}) {
   if (typeof document === 'undefined' || prefersReducedMotion()) return;
   const layer = ensureLayer();
   const glyphs = PARTICLE_SETS[kind] || PARTICLE_SETS.heart;
-  const total = Math.min(12, Math.max(1, count));
+  const total = Math.min(MAX_ACTIVE_PARTICLES, Math.max(1, count));
+  while (layer.childElementCount + total > MAX_ACTIVE_PARTICLES && layer.firstElementChild) {
+    layer.firstElementChild.remove();
+  }
   for (let i = 0; i < total; i += 1) {
+    if (layer.childElementCount >= MAX_ACTIVE_PARTICLES && layer.firstElementChild) {
+      layer.firstElementChild.remove();
+    }
     const el = document.createElement('span');
     el.className = 'fx-particle';
     el.textContent = glyphs[i % glyphs.length];
@@ -125,10 +133,11 @@ export function burstParticles(x, y, { kind = 'heart', count = 8, spread = 70 } 
     el.style.setProperty('--fx-rot', `${(Math.random() - 0.5) * 60}deg`);
     el.style.setProperty('--fx-scale', `${0.9 + Math.random() * 0.5}`);
     el.style.setProperty('--fx-size', `${14 + Math.round(Math.random() * 10)}px`);
-    el.style.setProperty('--fx-dur', `${640 + Math.round(Math.random() * 240)}ms`);
+    const dur = 580 + Math.round(Math.random() * 180);
+    el.style.setProperty('--fx-dur', `${dur}ms`);
     el.style.setProperty('--fx-color', i % 3 === 2 ? 'var(--pop)' : 'var(--accent-fill)');
     layer.appendChild(el);
-    setTimeout(() => el.remove(), 950);
+    setTimeout(() => el.remove(), dur + 50);
   }
 }
 
