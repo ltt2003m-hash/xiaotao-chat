@@ -488,7 +488,7 @@ export function MemoryDreamDrawer({
               本地端到端加密档案（PBKDF2 + AES-256-GCM）
             </div>
             <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
-              所有对话与记忆仅存于你自己的设备。导出档案经过 210,000 轮密钥派生加密，且严格剥离所有 API Key。
+              档案包含当前角色的对话和记忆，使用口令加密。恢复会覆盖当前角色的对话和记忆，并保留已永久忘记的记录。
             </p>
             <input
               type="password"

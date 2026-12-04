@@ -27,6 +27,7 @@ export function createChibi25dDriver({
   let figureEl = null;
   let voiceBarEl = null;
   let mounted = false;
+  let renderPaused = false;
 
   let currentPose = 'towel';
   let lastRenderedKey = null;
@@ -79,7 +80,7 @@ export function createChibi25dDriver({
   }
 
   function tick() {
-    if (!mounted) {
+    if (!mounted || renderPaused) {
       rafId = null;
       return;
     }
@@ -108,7 +109,7 @@ export function createChibi25dDriver({
   }
 
   function ensureTick() {
-    if (!mounted) return;
+    if (!mounted || renderPaused) return;
     if (typeof requestAnimationFrame !== 'function') {
       smoothMouth = targetMouth;
       smoothGaze = { ...targetGaze };
@@ -117,6 +118,16 @@ export function createChibi25dDriver({
     }
     if (rafId === null) {
       rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function setRenderPaused(paused) {
+    renderPaused = paused;
+    if (paused) {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = null;
+    } else {
+      ensureTick();
     }
   }
 
@@ -383,6 +394,7 @@ export function createChibi25dDriver({
   return {
     type: 'chibi25d',
     mount,
+    setRenderPaused,
     setPose,
     setExpression,
     setMouthOpen,

@@ -7,6 +7,7 @@ import {
   Maximize2,
   Minimize2,
   Moon,
+  Move,
   Phone,
   PhoneOff,
   RotateCcw,
@@ -16,11 +17,13 @@ import {
   Upload,
   Users,
   Volume2,
-  VolumeX
+  VolumeX,
+  X
 } from 'lucide-react';
 import { AVATAR_MODES } from '../../stage/avatarDriver.js';
 import { resolveCharacterActivity } from '../../core/characterStore.js';
 import { cn } from '../lib/cn.js';
+import { useAvatarDock } from '../lib/useAvatarDock.js';
 
 function useIsDesktop(breakpointPx = 1024) {
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -68,6 +71,7 @@ function ConversationStatus({ activity }) {
 export function StagePanel({
   stageMountRef,
   character,
+  portraitUrl,
   avatarMode,
   avatarStatus,
   conversationActivity,
@@ -87,6 +91,7 @@ export function StagePanel({
   onToggleVoiceOutput,
   onToggleHandsFreeCall,
   onStopPlayback,
+  onStageVisibilityChange,
   onOpenCharacterStudio,
   onTriggerDream,
   onQuickUploadPhoto,
@@ -97,12 +102,21 @@ export function StagePanel({
 }) {
   const isDesktop = useIsDesktop(1024);
   const [mobileExpanded, setMobileExpanded] = useState(true);
+  const [dockHidden, setDockHidden] = useState(false);
+  const dock = useAvatarDock();
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef(null);
   const sectionRef = useRef(null);
   const fullscreenTriggerRef = useRef(null);
   const wasFullscreenRef = useRef(false);
+  const expandRef = useRef(null);
   const activity = resolveCharacterActivity(character);
+  const showsStage = isDesktop || mobileExpanded || isFullscreenCall;
+  const isDocked = !isPetMode && !showsStage && !dockHidden;
+
+  useEffect(() => {
+    onStageVisibilityChange?.(isPetMode || showsStage || isDocked);
+  }, [isPetMode, showsStage, isDocked, onStageVisibilityChange]);
 
   useEffect(() => {
     if (!isFullscreenCall) return undefined;
@@ -196,7 +210,6 @@ export function StagePanel({
   }
 
   const dockOverlayBelowStage = !isDesktop && !isFullscreenCall;
-  const showsStage = isDesktop || mobileExpanded || isFullscreenCall;
 
   return (
     <section
@@ -240,6 +253,14 @@ export function StagePanel({
           isDragOver && 'ring-2 ring-[var(--accent-main)]'
         )}
       >
+        {isFullscreenCall && portraitUrl && (
+          <img
+            src={portraitUrl}
+            alt=""
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 hidden h-full w-full scale-110 object-cover opacity-25 blur-3xl sm:block"
+          />
+        )}
         {/* Top floating controls bar */}
         <div
           className={cn(
@@ -372,8 +393,12 @@ export function StagePanel({
             {/* Mobile collapse toggle */}
             {!isFullscreenCall && (
               <button
+                ref={expandRef}
                 type="button"
-                onClick={() => setMobileExpanded((v) => !v)}
+                onClick={() => {
+                  if (mobileExpanded) setDockHidden(false);
+                  setMobileExpanded((v) => !v);
+                }}
                 aria-label={mobileExpanded ? '收起舞台' : '展开舞台'}
                 aria-expanded={mobileExpanded}
                 className="lg:hidden tx-surface relative inline-flex h-11 w-11 sm:h-9 sm:w-9 items-center justify-center rounded-[10px] bg-[var(--bg-surface)]/86 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-ink)] shadow-[var(--shadow-card)] cursor-pointer"
@@ -390,10 +415,13 @@ export function StagePanel({
 
         {/* Live Avatar Canvas Host (always mounted so switching mobile/fullscreen never loses WebGL context) */}
         <div
-          className={cn(
-            'relative flex-1 w-full min-h-0 flex items-center justify-center',
-            !mobileExpanded && !isFullscreenCall && 'opacity-0 pointer-events-none lg:opacity-100 lg:pointer-events-auto'
-          )}
+          ref={dock.panelRef}
+          data-avatar-dock={isDocked ? `${dock.placement.side}-${dock.placement.edge}` : undefined}
+          data-avatar-dragging={isDocked && dock.dragPosition ? true : undefined}
+          style={isDocked ? dock.dragPosition ?? undefined : undefined}
+          className={isDocked
+            ? 'avatar-dock fixed z-30 flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-strong)] bg-[var(--bg-stage)] shadow-[var(--shadow-stage)]'
+            : cn('relative flex min-h-0 w-full flex-1 items-center justify-center', !showsStage && 'invisible pointer-events-none')}
         >
           <div
             ref={stageMountRef}
@@ -403,14 +431,39 @@ export function StagePanel({
             )}
           />
 
+          {isDocked && (
+            <div className="flex shrink-0 justify-between bg-[var(--bg-surface)] text-[var(--text-ink)]">
+              <button
+                type="button"
+                aria-label="移动头像小窗"
+                title="拖动，或用方向键停靠"
+                {...dock.handleProps}
+                className="inline-flex size-11 touch-none cursor-grab items-center justify-center rounded-[10px] hover:bg-[var(--bg-subtle)] active:cursor-grabbing"
+              >
+                <Move className="size-4" strokeWidth={1.7} />
+              </button>
+              <button
+                type="button"
+                aria-label="隐藏头像小窗"
+                onClick={() => {
+                  setDockHidden(true);
+                  expandRef.current?.focus();
+                }}
+                className="inline-flex size-11 items-center justify-center rounded-[10px] hover:bg-[var(--bg-subtle)]"
+              >
+                <X className="size-4" strokeWidth={1.7} />
+              </button>
+            </div>
+          )}
+
           {/* Subtle gradient scrim ONLY at bottom edge for clean caption contrast */}
-          <div
+          {showsStage && <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-black/52 via-black/18 to-transparent"
-          />
+          />}
 
           {/* Drag-over drop hint */}
-          {isDragOver && (
+          {showsStage && isDragOver && (
             <div className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center rounded-[24px] border-2 border-dashed border-[var(--accent-main)] bg-[var(--bg-surface)]/88 backdrop-blur-sm">
               <Box className="h-7 w-7 text-[var(--accent-main)] mb-2" strokeWidth={1.7} />
               <p className="text-[14px] font-semibold text-[var(--text-ink)]">
@@ -420,7 +473,7 @@ export function StagePanel({
           )}
 
           {/* Avatar driver loading / status pill */}
-          {avatarStatus?.status === 'loading' && avatarStatus?.message && (
+          {showsStage && avatarStatus?.status === 'loading' && avatarStatus?.message && (
             <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 rounded-full bg-[var(--bg-surface)]/90 px-3 py-1 text-[12px] text-[var(--text-ink)] shadow-[var(--shadow-card)]">
               {avatarStatus.message}
             </div>

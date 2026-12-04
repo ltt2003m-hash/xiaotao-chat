@@ -90,6 +90,7 @@ export function createAvatarDriverManager({
     photoSource: null,
     faceRig: null,
     isListening: false,
+    renderPaused: false,
     status: 'idle', // 'idle' | 'loading' | 'ready' | 'fallback' | 'disposed'
     statusMessage: ''
   };
@@ -125,6 +126,7 @@ export function createAvatarDriverManager({
   function applyStateToDriver(driver) {
     if (!driver) return;
     try {
+      driver.setRenderPaused?.(state.renderPaused);
       if (state.photoSource !== null) {
         forwardPhotoSource(driver, state.photoSource);
       }
@@ -280,6 +282,11 @@ export function createAvatarDriverManager({
 
   async function setMode(mode) {
     return activateMode(mode);
+  }
+
+  function setRenderPaused(paused) {
+    state.renderPaused = Boolean(paused);
+    activeDriver?.setRenderPaused?.(state.renderPaused);
   }
 
   function setPose(poseId) {
@@ -507,6 +514,7 @@ export function createAvatarDriverManager({
     registerDriver,
     mount,
     setMode,
+    setRenderPaused,
     getMode,
     getState,
     setPose,

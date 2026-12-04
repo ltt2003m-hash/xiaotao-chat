@@ -8,7 +8,7 @@ import { createId } from './events.js';
 import {
   SENSITIVE_KEY_PATTERN,
   SENSITIVE_VALUE_PATTERN
-} from './archiveCrypto.js';
+} from './sensitivePatterns.js';
 
 export const USER_MD_CHAR_LIMIT = 1375;
 export const MEMORY_MD_CHAR_LIMIT = 2200;
@@ -461,6 +461,28 @@ function buildSessionIndexRecord({ characterId, turnIndex, role, content, ts, me
   };
 }
 
+function preserveForgottenFacts(bundle, existingTombstones) {
+  const tombstonesByFact = new Map(
+    bundle.tombstones.map((item) => [item.normalizedText, item])
+  );
+  for (const item of existingTombstones) tombstonesByFact.set(item.normalizedText, item);
+  const tombstones = Array.from(tombstonesByFact.values());
+  return {
+    ...bundle,
+    tombstones,
+    timeline: {
+      ...bundle.timeline,
+      episodicSummary: filterTextAgainstTombstones(bundle.timeline.episodicSummary, tombstones)
+    },
+    docs: {
+      ...bundle.docs,
+      userMd: truncateWithinLimit(filterTextAgainstTombstones(bundle.docs.userMd, tombstones), USER_MD_CHAR_LIMIT),
+      memoryMd: truncateWithinLimit(filterTextAgainstTombstones(bundle.docs.memoryMd, tombstones), MEMORY_MD_CHAR_LIMIT)
+    },
+    candidates: bundle.candidates.filter((candidate) => !isLineBlockedByTombstone(candidate.text, tombstones))
+  };
+}
+
 function createEmptyTimeline(characterId) {
   return {
     characterId,
@@ -600,7 +622,8 @@ function createInMemoryHermesEngine() {
       return listByCharacter(sessionIndex, characterId);
     },
 
-    async replaceCharacterBundle(characterId, bundle) {
+    async replaceCharacterBundle(characterId, imported) {
+      const bundle = preserveForgottenFacts(imported, listByCharacter(tombstones, characterId));
       timelines.delete(characterId);
       profilesMd.delete(characterId);
       deleteByCharacter(candidates, characterId);
@@ -614,6 +637,7 @@ function createInMemoryHermesEngine() {
       for (const t of bundle.tombstones || []) tombstones.set(t.id, deepClone(t));
       for (const d of bundle.dreamLogs || []) dreamLogs.set(d.id, deepClone(d));
       for (const s of bundle.sessionIndex || []) sessionIndex.set(s.id, deepClone(s));
+      return bundle.tombstones.length;
     },
 
     async clearAll() {
@@ -893,35 +917,39 @@ function createIndexedDbHermesEngine(dbName) {
       });
     },
 
-    replaceCharacterBundle(characterId, bundle) {
+    replaceCharacterBundle(characterId, imported) {
       const database = requireDb();
       return runIdbTransaction(database, ALL_STORES, 'readwrite', (stores, setResult, fail) => {
-        stores[HERMES_STORE_NAMES.TIMELINES].delete(characterId);
-        stores[HERMES_STORE_NAMES.PROFILES_MD].delete(characterId);
+        const tombstoneStore = stores[HERMES_STORE_NAMES.TOMBSTONES];
+        getAllByCharacterIndex(tombstoneStore, characterId, (existing) => {
+          const bundle = preserveForgottenFacts(imported, existing);
+          stores[HERMES_STORE_NAMES.TIMELINES].delete(characterId);
+          stores[HERMES_STORE_NAMES.PROFILES_MD].delete(characterId);
 
-        const indexedStores = [
-          HERMES_STORE_NAMES.CANDIDATES,
-          HERMES_STORE_NAMES.TOMBSTONES,
-          HERMES_STORE_NAMES.DREAM_LOGS,
-          HERMES_STORE_NAMES.SESSION_INDEX
-        ];
+          const indexedStores = [
+            HERMES_STORE_NAMES.CANDIDATES,
+            HERMES_STORE_NAMES.TOMBSTONES,
+            HERMES_STORE_NAMES.DREAM_LOGS,
+            HERMES_STORE_NAMES.SESSION_INDEX
+          ];
 
-        let remaining = indexedStores.length;
-        const onCleared = () => {
-          remaining -= 1;
-          if (remaining > 0) return;
-          if (bundle.timeline) stores[HERMES_STORE_NAMES.TIMELINES].put(deepClone(bundle.timeline));
-          if (bundle.docs) stores[HERMES_STORE_NAMES.PROFILES_MD].put(deepClone(bundle.docs));
-          for (const c of bundle.candidates || []) stores[HERMES_STORE_NAMES.CANDIDATES].put(deepClone(c));
-          for (const t of bundle.tombstones || []) stores[HERMES_STORE_NAMES.TOMBSTONES].put(deepClone(t));
-          for (const d of bundle.dreamLogs || []) stores[HERMES_STORE_NAMES.DREAM_LOGS].put(deepClone(d));
-          for (const s of bundle.sessionIndex || []) stores[HERMES_STORE_NAMES.SESSION_INDEX].put(deepClone(s));
-          setResult(true);
-        };
+          let remaining = indexedStores.length;
+          const onCleared = () => {
+            remaining -= 1;
+            if (remaining > 0) return;
+            stores[HERMES_STORE_NAMES.TIMELINES].put(deepClone(bundle.timeline));
+            stores[HERMES_STORE_NAMES.PROFILES_MD].put(deepClone(bundle.docs));
+            for (const c of bundle.candidates) stores[HERMES_STORE_NAMES.CANDIDATES].put(deepClone(c));
+            for (const t of bundle.tombstones) tombstoneStore.put(deepClone(t));
+            for (const d of bundle.dreamLogs) stores[HERMES_STORE_NAMES.DREAM_LOGS].put(deepClone(d));
+            for (const s of bundle.sessionIndex) stores[HERMES_STORE_NAMES.SESSION_INDEX].put(deepClone(s));
+            setResult(bundle.tombstones.length);
+          };
 
-        for (const storeName of indexedStores) {
-          deleteAllByCharacterIndex(stores[storeName], characterId, onCleared, fail);
-        }
+          for (const storeName of indexedStores) {
+            deleteAllByCharacterIndex(stores[storeName], characterId, onCleared, fail);
+          }
+        }, fail);
       });
     },
 
@@ -1369,13 +1397,12 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
     // Restore USER.md & MEMORY.md to exact pre-dream snapshots (still enforcing limits & zero-key)
     const restoredDocs = await saveMemoryDocs(cid, {
       userMd: log.prevUserMd,
-      memoryMd: log.prevMemoryMd,
-      skipTombstoneFilter: true
+      memoryMd: log.prevMemoryMd
     });
 
     if (typeof log.prevEpisodicSummary === 'string') {
       await updateTimelineSummary(cid, {
-        episodicSummary: log.prevEpisodicSummary
+        episodicSummary: await filterTombstonedLines(cid, log.prevEpisodicSummary)
       });
     }
 
@@ -1452,7 +1479,7 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       ? clean.tombstones
           .filter((t) => isPlainObject(t) && (t.rawText || t.normalizedText))
           .map((t) => ({
-            id: typeof t.id === 'string' && t.id.trim() ? t.id.trim() : createId('tomb'),
+            id: createId('tomb'),
             characterId: cid,
             rawText: sanitizeMemoryText(t.rawText || t.normalizedText || ''),
             normalizedText: normalizeFactForComparison(t.rawText || t.normalizedText || ''),
@@ -1461,19 +1488,10 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
           .filter((t) => t.normalizedText)
       : [];
 
-    const userMd = truncateWithinLimit(
-      filterTextAgainstTombstones(sanitizeMemoryText(clean.docs?.userMd || ''), tombstones),
-      USER_MD_CHAR_LIMIT
-    );
-    const memoryMd = truncateWithinLimit(
-      filterTextAgainstTombstones(sanitizeMemoryText(clean.docs?.memoryMd || ''), tombstones),
-      MEMORY_MD_CHAR_LIMIT
-    );
-
     const docs = {
       characterId: cid,
-      userMd,
-      memoryMd,
+      userMd: sanitizeMemoryText(clean.docs?.userMd || ''),
+      memoryMd: sanitizeMemoryText(clean.docs?.memoryMd || ''),
       updatedAt: now,
       version: typeof clean.docs?.version === 'number' ? clean.docs.version : 1
     };
@@ -1482,7 +1500,7 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       ? clean.candidates
           .filter((c) => isPlainObject(c) && typeof c.text === 'string' && c.text.trim())
           .map((c) => ({
-            id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : createId('cand'),
+            id: createId('cand'),
             characterId: cid,
             target: c.target === 'memory' ? 'memory' : 'user',
             text: sanitizeMemoryText(c.text),
@@ -1498,7 +1516,7 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       ? clean.dreamLogs
           .filter((d) => isPlainObject(d))
           .map((d) => ({
-            id: typeof d.id === 'string' && d.id.trim() ? d.id.trim() : createId('dream'),
+            id: createId('dream'),
             characterId: cid,
             createdAt: typeof d.createdAt === 'number' ? d.createdAt : now,
             dreamNote: sanitizeMemoryText(d.dreamNote || ''),
@@ -1527,7 +1545,7 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       })
     );
 
-    await engine.replaceCharacterBundle(cid, {
+    const tombstoneCount = await engine.replaceCharacterBundle(cid, {
       timeline,
       docs,
       candidates,
@@ -1540,7 +1558,7 @@ export function createHermesMemoryStore({ dbName = 'xiaotao_v4_hermes_memory_db'
       ok: true,
       characterId: cid,
       messageCount: importedMessages.length,
-      tombstoneCount: tombstones.length,
+      tombstoneCount,
       dreamLogCount: dreamLogs.length
     };
   }

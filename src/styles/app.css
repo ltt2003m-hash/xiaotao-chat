@@ -182,6 +182,22 @@
   display: block;
 }
 
+.avatar-dock {
+  inset: auto;
+  width: 112px;
+  height: 144px;
+  transition-property: none;
+}
+
+.avatar-dock[data-avatar-dock^="left"] { left: 12px; }
+.avatar-dock[data-avatar-dock^="right"] { right: 12px; }
+.avatar-dock[data-avatar-dock$="top"] { top: max(120px, env(safe-area-inset-top)); }
+.avatar-dock[data-avatar-dock$="bottom"] { bottom: max(112px, env(safe-area-inset-bottom)); }
+.avatar-dock[data-avatar-dragging] { right: auto; bottom: auto; }
+
+.avatar-dock .stage-canvas-host { flex: 1; min-height: 0; }
+.avatar-dock .stage-canvas-host .chibi25d-stage { padding: 0; }
+
 .stage-canvas-host .chibi25d-stage {
   position: relative;
   width: 100%;

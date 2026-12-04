@@ -309,6 +309,20 @@ async function test4_multiCharacterIsolation() {
   assert.ok(!JSON.stringify(exportedC).includes('sk-bundle-leak'));
   assert.equal((await mem.searchSessions(charC, '卡夫卡')).length, 1);
 
+  await mem.addTombstone(charC, '喜欢村上春树');
+  await mem.importCharacterBundle(charC, {
+    ...bundleB,
+    docs: { userMd: '- 喜欢村上春树\n- 晚上喝茶', memoryMd: '' }
+  });
+  const restoredC = await mem.getMemoryDocs(charC);
+  assert.ok(restoredC.userMd.includes('晚上喝茶'));
+  assert.ok(!restoredC.userMd.includes('村上春树'));
+  assert.equal((await mem.listTombstones(charC)).length, 1);
+  assert.ok((await mem.getMemoryDocs(charB)).userMd.includes('村上春树'));
+  const log = await mem.recordDreamLog(charC, { prevUserMd: '- 喜欢村上春树\n- 晚上喝茶' });
+  const undone = await mem.undoDreamLog(charC, log.id);
+  assert.ok(!undone.docs.userMd.includes('村上春树'));
+
   await mem.close();
   return 'timeline_isolation=ok, docs_isolation=ok, bundle_roundtrip=ok';
 }

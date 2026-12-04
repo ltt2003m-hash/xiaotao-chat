@@ -291,6 +291,7 @@ export function createVrmDriver({
   let rafId = null;
   let lastFrameTs = 0;
   let mounted = false;
+  let renderPaused = false;
   let disposed = false;
 
   const VISEME_KEYS = ['aa', 'ih', 'ou', 'ee', 'oh'];
@@ -770,7 +771,7 @@ export function createVrmDriver({
   }
 
   function animate(ts) {
-    if (!mounted || disposed || !renderer || !scene || !camera) {
+    if (!mounted || disposed || renderPaused || !renderer || !scene || !camera) {
       rafId = null;
       return;
     }
@@ -788,6 +789,19 @@ export function createVrmDriver({
     renderer.render(scene, camera);
 
     rafId = requestAnimationFrame(animate);
+  }
+
+  function setRenderPaused(paused) {
+    renderPaused = paused;
+    if (paused) {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = null;
+      return;
+    }
+    if (mounted && rafId === null && typeof requestAnimationFrame === 'function') {
+      lastFrameTs = 0;
+      rafId = requestAnimationFrame(animate);
+    }
   }
 
   async function initRenderer(container) {
@@ -848,10 +862,7 @@ export function createVrmDriver({
       resizeObserver.observe(canvasWrapEl);
     }
 
-    lastFrameTs = 0;
-    if (typeof requestAnimationFrame === 'function') {
-      rafId = requestAnimationFrame(animate);
-    }
+    setRenderPaused(renderPaused);
   }
 
   async function mount(container) {
@@ -1180,6 +1191,7 @@ export function createVrmDriver({
   return {
     type: 'vrm',
     mount,
+    setRenderPaused,
     loadCustomModel,
     setPose,
     setExpression,

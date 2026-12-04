@@ -1,138 +1,65 @@
-// Lightweight Service Worker for V4 Embodied Companion PWA Shell (Stale-While-Revalidate).
-// Strictly skips all external APIs, DeepSeek requests, WebSockets, and non-GET requests.
-// Compatible with Vite hashed asset bundles in dist/assets/.
-
-const CACHE_NAME = 'xiaotao-shell-v4';
-
-const PRECACHE_URLS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
-  './assets/xiaotao-idle.webp',
-  './assets/xiaotao-idle.jpg',
-  './assets/xiaotao-towel.webp',
-  './assets/xiaotao-towel.jpg',
-  './assets/xiaotao-soft.webp',
-  './assets/xiaotao-soft.jpg'
-];
+const CACHE_NAME = 'xiaotao-shell-__XIAOTAO_SW_VERSION__';
+const PRECACHE_URLS = /* __XIAOTAO_PRECACHE__ */ [];
+const scope = self.registration.scope;
+const scopeSuffix = `:${scope}`;
+const scopedCacheName = CACHE_NAME + scopeSuffix;
+const indexUrl = new URL('index.html', scope).href;
+const scopePath = new URL(scope).pathname;
+const indexPath = new URL(indexUrl).pathname;
+const precached = new Set(PRECACHE_URLS.map((file) => new URL(file, scope).href));
+const shellMatchOptions = { ignoreVary: true };
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.allSettled(
-          PRECACHE_URLS.map((url) =>
-            cache.add(new Request(url, { cache: 'reload' })).catch(() => null)
-          )
-        )
-      )
-      .then(() => self.skipWaiting())
+    caches.open(scopedCacheName).then((cache) =>
+      cache.addAll(PRECACHE_URLS.map((file) => new Request(new URL(file, scope), { cache: 'reload' })))
+    )
   );
 });
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') event.waitUntil(self.skipWaiting());
+});
+
+function olderScopedCaches(keys) {
+  return keys.filter((key) => key.startsWith('xiaotao-shell-') && key.endsWith(scopeSuffix) && key !== scopedCacheName);
+}
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((key) => key !== CACHE_NAME)
-            .map((oldKey) => caches.delete(oldKey))
-        )
-      )
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil(caches.keys().then(async (keys) => {
+    // Keep the previous assets for another tab that has not refreshed yet.
+    await Promise.all(olderScopedCaches(keys).slice(0, -1).map((key) => caches.delete(key)));
+    await self.clients.claim();
+  }));
 });
-
-function shouldBypassRequest(request) {
-  if (!request || request.method !== 'GET') return true;
-
-  let url;
-  try {
-    url = new URL(request.url);
-  } catch {
-    return true;
-  }
-
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    return true;
-  }
-
-  if (url.origin !== self.location.origin) {
-    return true;
-  }
-
-  const lowerPath = url.pathname.toLowerCase();
-  if (
-    lowerPath.includes('/api/') ||
-    lowerPath.includes('/v1/') ||
-    lowerPath.includes('/ws/') ||
-    lowerPath.includes('/deepseek') ||
-    lowerPath.endsWith('/health')
-  ) {
-    return true;
-  }
-
-  return false;
-}
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (shouldBypassRequest(request)) {
-    return;
-  }
+  if (request.method !== 'GET' || request.headers.has('Authorization')) return;
 
-  if (request.mode === 'navigate') {
+  const url = new URL(request.url);
+  const path = url.pathname.toLowerCase();
+  if (url.origin !== self.location.origin || !url.href.startsWith(scope) ||
+      path.includes('/api/') || path.includes('/v1/') || path.includes('/ws/') ||
+      path.endsWith('/health')) return;
+
+  // The active worker serves one shell until its replacement has cached a complete build.
+  if (request.mode === 'navigate' && (url.pathname === scopePath || url.pathname === indexPath)) {
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached =
-          (await cache.match(request, { ignoreSearch: true })) ||
-          (await cache.match('./index.html'));
-
-        const networkPromise = fetch(request)
-          .then((response) => {
-            if (response && response.ok && response.type === 'basic') {
-              cache.put('./index.html', response.clone()).catch(() => {});
-            }
-            return response;
-          })
-          .catch(() => null);
-
-        const live = await networkPromise;
-        if (live) return live;
-        if (cached) return cached;
-
-        return new Response('离线状态下请先联网打开一次以缓存页面外壳。', {
-          status: 503,
-          headers: { 'Content-Type': 'text/plain; charset=utf-8' }
-        });
-      })
+      caches.open(scopedCacheName).then(async (cache) => (await cache.match(indexUrl, shellMatchOptions)) || fetch(request))
     );
-    return;
-  }
-
-  event.respondWith(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(request);
-
-      const networkPromise = fetch(request)
-        .then((response) => {
-          if (response && response.ok && response.type === 'basic') {
-            cache.put(request, response.clone()).catch(() => {});
-          }
-          return response;
-        })
-        .catch(() => null);
-
-      if (cached) {
-        event.waitUntil(networkPromise);
-        return cached;
+  } else if (precached.has(url.href)) {
+    // Build files are identical across request modes, including module requests with an Origin header.
+    event.respondWith(
+      caches.open(scopedCacheName).then(async (cache) => (await cache.match(url.href, shellMatchOptions)) || fetch(request))
+    );
+  } else if (url.pathname.startsWith(`${scopePath}assets/`) && /-[a-z0-9_-]{8,}\.[a-z]+$/.test(path)) {
+    event.respondWith((async () => {
+      for (const key of olderScopedCaches(await caches.keys())) {
+        const cached = await caches.match(url.href, { ...shellMatchOptions, cacheName: key });
+        if (cached) return cached;
       }
-
-      const live = await networkPromise;
-      return live || new Response('', { status: 504 });
-    })
-  );
+      return fetch(request);
+    })());
+  }
 });

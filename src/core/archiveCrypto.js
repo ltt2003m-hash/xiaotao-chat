@@ -3,6 +3,8 @@
 
 import { PERSONA_VERSION } from '../config/persona.js';
 import { createId } from './events.js';
+import { SENSITIVE_KEY_PATTERN, SENSITIVE_VALUE_PATTERN } from './sensitivePatterns.js';
+export { SENSITIVE_KEY_PATTERN, SENSITIVE_VALUE_PATTERN } from './sensitivePatterns.js';
 
 export const ENCRYPTED_ARCHIVE_MAGIC = 'XIAOTAO_ENCRYPTED_ARCHIVE';
 export const ARCHIVE_CRYPTO_VERSION = 1;
@@ -15,12 +17,6 @@ const SALT_BYTE_LENGTH = 16;
 const IV_BYTE_LENGTH = 12;
 const GCM_TAG_BITS = 128;
 const GCM_TAG_BYTES = GCM_TAG_BITS / 8;
-
-export const SENSITIVE_KEY_PATTERN =
-  /(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|bearer|token|secret|password|passwd|authorization|credential|private[_-]?key)/i;
-
-export const SENSITIVE_VALUE_PATTERN =
-  /(?:(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?<![A-Za-z0-9])Basic\s+[A-Za-z0-9+/=]{8,})/i;
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const BASE64_LOOKUP = (() => {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -10,7 +11,13 @@ function copyCompanionStaticAssets() {
     closeBundle() {
       const rootDir = process.cwd();
       const distDir = path.resolve(rootDir, 'dist');
-      const staticFiles = ['manifest.webmanifest', 'sw.js'];
+      const index = path.join(distDir, 'index.html');
+      const generatedHtml = fs.readFileSync(index, 'utf8');
+      fs.writeFileSync(index, generatedHtml.replace(
+        /(<link rel="manifest" href=")\.\/assets\/manifest-[^"]+\.webmanifest(")/,
+        '$1./manifest.webmanifest$2'
+      ));
+      const staticFiles = ['manifest.webmanifest'];
       for (const file of staticFiles) {
         const src = path.resolve(rootDir, file);
         const dest = path.resolve(distDir, file);
@@ -30,6 +37,18 @@ function copyCompanionStaticAssets() {
           }
         }
       }
+      const shell = ['./index.html', './manifest.webmanifest', ...fs.readdirSync(assetsDest).sort()
+        .filter((entry) => fs.statSync(path.join(assetsDest, entry)).isFile())
+        .map((entry) => `./assets/${entry}`)];
+      const worker = fs.readFileSync(path.resolve(rootDir, 'sw.js'), 'utf8');
+      const version = createHash('sha256').update(worker);
+      for (const file of shell) {
+        version.update(file);
+        version.update(fs.readFileSync(path.resolve(distDir, file)));
+      }
+      fs.writeFileSync(path.join(distDir, 'sw.js'), worker
+        .replace('__XIAOTAO_SW_VERSION__', version.digest('hex').slice(0, 16))
+        .replace('/* __XIAOTAO_PRECACHE__ */ []', JSON.stringify(shell)));
     }
   };
 }
@@ -40,6 +59,19 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: false
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalizedId = id.replaceAll('\\', '/');
+          if (!normalizedId.includes('/node_modules/')) return;
+          const vendor = normalizedId.split('/node_modules/').at(-1);
+          if (/^(react|react-dom|scheduler)\//.test(vendor)) return 'vendor-react';
+          if (/^(motion|motion-dom|motion-utils|framer-motion)\//.test(vendor)) return 'vendor-motion';
+          if (vendor.startsWith('lucide-react/')) return 'vendor-icons';
+          return 'vendor-ui';
+        }
+      }
+    }
   }
 });

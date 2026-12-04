@@ -177,6 +177,58 @@ export function TimelineChat({
         className="clean-scroll flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-6"
       >
         <div className="mx-auto max-w-[680px] space-y-4">
+          {/* Calm Quiet Alabaster First-Run Welcome Card (unconfigured & not yet in offline demo) */}
+          {showFirstRunWelcome && (
+            <div
+              data-first-run-welcome="true"
+              className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-[var(--shadow-card)] space-y-3"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-ink)]">
+                  <Sparkles className="h-4 w-4 text-[var(--accent-main)] shrink-0" strokeWidth={1.8} />
+                  <span>无需配置，先和{character?.name || '小涛'}见个面</span>
+                </div>
+                <p className="text-sm leading-relaxed text-[var(--text-muted)]">
+                  先试试聊天、朗读和记忆。也可以上传自己的角色照片。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-offline-demo-start="true"
+                  onClick={onStartOfflineDemo}
+                  className="tx-surface inline-flex items-center gap-1.5 min-h-11 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
+                  一键开启离线体验
+                </button>
+                <button
+                  type="button"
+                  onClick={() => welcomePhotoInputRef.current?.click()}
+                  className="tx-surface inline-flex items-center gap-1.5 min-h-11 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
+                  上传照片秒变化身
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="tx-surface inline-flex items-center gap-1.5 min-h-11 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <Settings2 className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
+                  配置 API / 本地后端
+                </button>
+              </div>
+              <input
+                ref={welcomePhotoInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleWelcomeAvatarPhoto}
+              />
+            </div>
+          )}
+
           {/* Gentle Late-Night Rest Nudge */}
           <AnimatePresence>
             {lateNightNudge?.shouldNudge && (
@@ -369,58 +421,6 @@ export function TimelineChat({
             </div>
           )}
 
-          {/* Calm Quiet Alabaster First-Run Welcome Card (unconfigured & not yet in offline demo) */}
-          {showFirstRunWelcome && (
-            <div
-              data-first-run-welcome="true"
-              className="rounded-[16px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-[var(--shadow-card)] space-y-3"
-            >
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-[14.5px] font-semibold text-[var(--text-ink)]">
-                  <Sparkles className="h-4 w-4 text-[var(--accent-main)] shrink-0" strokeWidth={1.8} />
-                  <span>无需配置，先和{character?.name || '小涛'}见个面</span>
-                </div>
-                <p className="text-[12.5px] leading-relaxed text-[var(--text-muted)]">
-                  零 API Key 即可体验多情绪流式互动、浏览器朗读口型、1-Tap 记忆卡片与 Dreaming 睡眠巩固，或上传 1 张照片秒变化身。
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  data-offline-demo-start="true"
-                  onClick={onStartOfflineDemo}
-                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-4 rounded-[10px] bg-[var(--accent-main)] text-[var(--accent-ink)] text-[13px] font-medium hover:bg-[var(--accent-hover)] cursor-pointer"
-                >
-                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
-                  一键开启离线体验
-                </button>
-                <button
-                  type="button"
-                  onClick={() => welcomePhotoInputRef.current?.click()}
-                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                >
-                  <Upload className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
-                  上传照片秒变化身
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="tx-surface inline-flex items-center gap-1.5 h-10 px-3.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] font-medium text-[var(--text-ink)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                >
-                  <Settings2 className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.8} />
-                  配置 API / 本地后端
-                </button>
-              </div>
-              <input
-                ref={welcomePhotoInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={handleWelcomeAvatarPhoto}
-              />
-            </div>
-          )}
-
           {/* Offline Demo Beat 2: 3 tappable chips triggering real 1-Tap Hermes Memory Candidates */}
           {offlineDemoActive && !isStreaming && offlineDemoBeat === 2 && offlineDemoChips.length > 0 && (
             <div
@@ -537,7 +537,7 @@ export function TimelineChat({
             >
               <div className="flex items-start justify-between gap-2">
                 <p className="text-[12.5px] leading-relaxed text-[var(--text-ink)]">
-                  尚未配置云端 API Key 或本地后端，可以先用「离线体验模式」直接体验完整交互，或前往设置接入模型。
+                  {unconfiguredPrompt.message || '可以先试用离线体验，也可以在设置里连接模型。'}
                 </p>
                 <button
                   type="button"
@@ -711,9 +711,9 @@ export function TimelineChat({
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={`跟${character?.name || 'TA'}说点什么...`}
+              placeholder="说点什么…"
               aria-label="输入消息"
-              className="flex-1 min-w-0 max-h-[132px] resize-none bg-transparent py-2 px-1.5 text-[14.5px] leading-relaxed text-[var(--text-ink)] placeholder:text-[var(--text-muted)]/75 focus:outline-none"
+              className="flex-1 min-w-0 max-h-[132px] resize-none bg-transparent py-2 px-1.5 text-base leading-relaxed text-[var(--text-ink)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-[14.5px]"
             />
 
             {/* Right controls: Voice + Send / Local Stop */}

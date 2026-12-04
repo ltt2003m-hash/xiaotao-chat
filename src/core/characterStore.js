@@ -10,7 +10,7 @@ import { createId } from './events.js';
 import {
   SENSITIVE_KEY_PATTERN,
   SENSITIVE_VALUE_PATTERN
-} from './archiveCrypto.js';
+} from './sensitivePatterns.js';
 
 export const DEFAULT_CHARACTER_ID = 'char_xiaotao';
 

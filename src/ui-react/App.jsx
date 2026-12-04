@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
 import {
   BookOpen,
@@ -46,11 +46,6 @@ import {
   PROACTIVE_WHISPER_PROMPT_DIRECTIVE,
   parseProactiveWhisperResult
 } from '../plugins/watchTogetherPlugin.js';
-import {
-  decryptArchivePayload,
-  encryptArchivePayload
-} from '../core/archiveCrypto.js';
-
 import {
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
@@ -109,12 +104,17 @@ import {
 
 import { StagePanel } from './components/StagePanel.jsx';
 import { TimelineChat } from './components/TimelineChat.jsx';
-import { CharacterStudioDrawer } from './components/CharacterStudioDrawer.jsx';
-import { MemoryDreamDrawer } from './components/MemoryDreamDrawer.jsx';
-import { PluginDockDrawer } from './components/PluginDockDrawer.jsx';
-import { SettingsModal } from './components/SettingsModal.jsx';
 import { PluginSlotRenderer } from './plugins/PluginSlot.jsx';
 import { resolveConversationActivity } from './lib/conversationActivity.js';
+
+const CharacterStudioDrawer = lazy(() => import('./components/CharacterStudioDrawer.jsx')
+  .then(({ CharacterStudioDrawer }) => ({ default: CharacterStudioDrawer })));
+const MemoryDreamDrawer = lazy(() => import('./components/MemoryDreamDrawer.jsx')
+  .then(({ MemoryDreamDrawer }) => ({ default: MemoryDreamDrawer })));
+const PluginDockDrawer = lazy(() => import('./components/PluginDockDrawer.jsx')
+  .then(({ PluginDockDrawer }) => ({ default: PluginDockDrawer })));
+const SettingsModal = lazy(() => import('./components/SettingsModal.jsx')
+  .then(({ SettingsModal }) => ({ default: SettingsModal })));
 
 const THEME_STORAGE_KEY = 'companion_v4_theme';
 const AVATAR_MODE_STORAGE_KEY = 'companion_v4_avatar_mode';
@@ -171,6 +171,7 @@ export function App() {
   const voiceRecRef = useRef(null);
   const handsFreeRef = useRef(null);
   const stageMountRef = useRef(null);
+  const stageVisibleRef = useRef(true);
 
   // Sprint 2 built-in plugin controllers
   const watchTogetherRef = useRef(null);
@@ -212,6 +213,8 @@ export function App() {
 
   // App UI State
   const [ready, setReady] = useState(false);
+  const [bootFailed, setBootFailed] = useState(false);
+  const [browserOnline, setBrowserOnline] = useState(() => navigator.onLine);
   const [characters, setCharacters] = useState([]);
   const [activeCharId, setActiveCharId] = useState(DEFAULT_CHARACTER_ID);
   const [characterPhotoMap, setCharacterPhotoMap] = useState({});
@@ -336,9 +339,9 @@ export function App() {
     [activeCharacter]
   );
 
-  const wsReady = Boolean(wsEnabled && wsUrl);
+  const wsReady = Boolean(wsEnabled && wsUrl && (browserOnline || isLocalEndpoint(wsUrl)));
   const isLocalTextEndpoint = isLocalEndpoint(providerConfig.baseUrl || DEFAULT_BASE_URL);
-  const textRouteReady = Boolean(wsReady || providerConfig.apiKey || isLocalTextEndpoint);
+  const textRouteReady = Boolean(wsReady || isLocalTextEndpoint || (browserOnline && providerConfig.apiKey));
   const visionReadiness = useMemo(
     () => getVisionReadiness(providerConfig, { wsReady }),
     [providerConfig, wsReady]
@@ -433,6 +436,17 @@ export function App() {
     }
   }, []);
 
+  useEffect(() => {
+    const updateOnline = () => setBrowserOnline(navigator.onLine);
+    window.addEventListener('online', updateOnline);
+    window.addEventListener('offline', updateOnline);
+    updateOnline();
+    return () => {
+      window.removeEventListener('online', updateOnline);
+      window.removeEventListener('offline', updateOnline);
+    };
+  }, []);
+
   // Apply day / night theme & pet mode class
   useEffect(() => {
     const root = document.documentElement;
@@ -493,7 +507,7 @@ export function App() {
     setPendingCandidates(Array.isArray(cands) ? cands : []);
     setTombstones(Array.isArray(tombs) ? tombs : []);
     setDreamLogs(Array.isArray(logs) ? logs : []);
-    setLiveSubtitle(charObj.openingMessage || '');
+    setLiveSubtitle('');
 
     // Sync avatar photo / VRM asset
     const resolvedPhoto =
@@ -784,7 +798,7 @@ export function App() {
     async function boot() {
       const charStore = createCharacterStore();
       const hermes = createHermesMemoryStore();
-      const pluginReg = createPluginRegistry({ includeUpcoming: true });
+      const pluginReg = createPluginRegistry();
       const deepseek = createDeepSeekTextAdapter();
       const ambient = createAmbientAudio();
 
@@ -1098,7 +1112,12 @@ export function App() {
 
     let cleanupFn = null;
     boot().then((fn) => {
-      cleanupFn = fn;
+      if (cancelled) fn?.();
+      else cleanupFn = fn;
+    }).catch(() => {
+      if (cancelled) return;
+      setBootFailed(true);
+      setReady(false);
     });
 
     return () => {
@@ -1121,10 +1140,18 @@ export function App() {
     };
   }, []);
 
+  const setStageVisibility = useCallback((visible) => {
+    stageVisibleRef.current = visible;
+    avatarMgrRef.current?.setRenderPaused?.(!visible || document.hidden);
+  }, []);
+
   // Mount AvatarDriverManager once stage container is in DOM
   useEffect(() => {
     if (!ready || !stageMountRef.current || !avatarMgrRef.current) return;
     const mgr = avatarMgrRef.current;
+    const onVisibilityChange = () => setStageVisibility(stageVisibleRef.current);
+    onVisibilityChange();
+    document.addEventListener('visibilitychange', onVisibilityChange);
     mgr.mount(stageMountRef.current, avatarMode).then(() => {
       if (isPetMode) {
         mgr.setTransparentBackground(true);
@@ -1141,6 +1168,7 @@ export function App() {
 
     // Subtle pointer gaze follow across the viewport
     const onPointerMove = (e) => {
+      if (!stageVisibleRef.current) return;
       const nx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
       const ny = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
       mgr.setGaze({ x: nx * 0.85, y: ny * 0.65 });
@@ -1148,8 +1176,9 @@ export function App() {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [ready, isPetMode]);
+  }, [ready, isPetMode, setStageVisibility]);
 
   // Synchronous Local Stop (Redline <= 250ms; Browser TTS stop <5ms)
   const stopCurrentTurn = useCallback(() => {
@@ -1722,6 +1751,14 @@ export function App() {
       return true;
     }
 
+    if (!browserOnline && !textRouteReady) {
+      setUnconfiguredPrompt({
+        pendingText: text,
+        message: '设备当前离线。联网后可以继续发送，也可以先用离线体验。'
+      });
+      return false;
+    }
+
     // 2. Run plugin before-send hooks (isolated)
     let beforeSendHints = [];
     let volatileWatchFrame = null;
@@ -2066,6 +2103,7 @@ export function App() {
     providerConfig,
     wsReady,
     textRouteReady,
+    browserOnline,
     offlineDemoActive,
     offlineDemoBeat,
     messages,
@@ -2379,10 +2417,15 @@ export function App() {
   const handleExportEncryptedArchive = useCallback(async (passphrase) => {
     if (!activeCharacter || !hermesRef.current) return;
     const bundle = await hermesRef.current.exportCharacterBundle(activeCharacter.id);
+    const { DEFAULT_ARCHIVE_SCHEMA_VERSION, encryptArchivePayload } = await import('../core/archiveCrypto.js');
+    const { messages, ...timeline } = bundle.timeline;
     const envelope = await encryptArchivePayload(
       {
-        character: activeCharacter,
-        bundle
+        schemaVersion: DEFAULT_ARCHIVE_SCHEMA_VERSION,
+        confirmedMemories: [],
+        storyJournal: [],
+        history: messages,
+        sceneSnapshot: { hermesBundle: { ...bundle, timeline } }
       },
       passphrase
     );
@@ -2400,16 +2443,23 @@ export function App() {
   }, [activeCharacter]);
 
   const handleImportEncryptedArchive = useCallback(async (rawText, passphrase) => {
-    const parsed = JSON.parse(rawText);
-    const decrypted = await decryptArchivePayload(parsed, passphrase);
-    const payload = decrypted?.payload || decrypted;
-    const bundle = payload?.bundle || payload;
-    if (!bundle || !activeCharacter) {
-      throw new Error('档案格式无法识别');
+    if (!activeCharacter || !hermesRef.current) throw new Error('请先选择要恢复的角色');
+    const { decryptArchivePayload } = await import('../core/archiveCrypto.js');
+    const archive = await decryptArchivePayload(rawText, passphrase);
+    const bundle = archive.sceneSnapshot?.hermesBundle;
+    if (bundle?.schemaVersion !== 'hermes-bundle-v1' || !bundle.timeline || !bundle.docs) {
+      throw new Error('该文件不包含小涛角色档案，当前角色的数据未被覆盖');
     }
-    await hermesRef.current.importCharacterBundle(activeCharacter.id, bundle);
-    await loadCharacterWorkspace(activeCharacter);
-  }, [activeCharacter, loadCharacterWorkspace]);
+    if (activeCharIdRef.current !== activeCharacter.id) {
+      throw new Error('恢复已取消，当前角色已切换');
+    }
+    stopCurrentTurn();
+    await hermesRef.current.importCharacterBundle(activeCharacter.id, {
+      ...bundle,
+      timeline: { ...bundle.timeline, messages: archive.history }
+    });
+    if (activeCharIdRef.current === activeCharacter.id) await loadCharacterWorkspace(activeCharacter);
+  }, [activeCharacter, loadCharacterWorkspace, stopCurrentTurn]);
 
   const outboundSummary = useMemo(() => {
     const userLen = memoryDocs?.userMd?.length || 0;
@@ -2634,6 +2684,23 @@ export function App() {
     ]
   );
 
+  if (!ready) {
+    return (
+      <main className="grid min-h-dvh place-items-center px-6">
+        <div className="w-full max-w-sm space-y-4 text-center">
+          <p role={bootFailed ? 'alert' : 'status'} className="text-base text-[var(--text-ink)]">
+            {bootFailed ? '暂时无法打开小涛的本地档案。' : '正在打开小涛的客厅…'}
+          </p>
+          {bootFailed && (
+            <button type="button" onClick={() => window.location.reload()} className="tx-surface min-h-11 rounded-[10px] bg-[var(--accent-main)] px-4 text-sm font-medium text-[var(--accent-ink)]">
+              重新加载
+            </button>
+          )}
+        </div>
+      </main>
+    );
+  }
+
   if (isPetMode) {
     return (
       <>
@@ -2651,6 +2718,7 @@ export function App() {
           liveSubtitle={liveSubtitle}
           dreamRunning={dreamRunning}
           onToggleHandsFreeCall={handleToggleHandsFreeCall}
+          onStageVisibilityChange={setStageVisibility}
         />
       </>
     );
@@ -2725,7 +2793,7 @@ export function App() {
                 </button>
               ) : (
                 <span className="hidden sm:inline-block rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                  {wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '待填 Key'}
+                  {!browserOnline && !textRouteReady ? '设备离线' : wsReady ? '本地语音后端' : isLocalTextEndpoint ? '本地 Ollama' : apiKey ? '已就绪' : '未连接模型'}
                 </span>
               )}
             </div>
@@ -2788,6 +2856,7 @@ export function App() {
         <StagePanel
           stageMountRef={stageMountRef}
           character={activeCharacter}
+          portraitUrl={characterPhotoMap[activeCharacter?.id] || activeCharacter?.defaultAvatarUrl}
           avatarMode={avatarMode}
           avatarStatus={avatarStatus}
           conversationActivity={conversationActivity}
@@ -2814,6 +2883,7 @@ export function App() {
           onToggleVoiceOutput={handleToggleVoiceOutput}
           onToggleHandsFreeCall={handleToggleHandsFreeCall}
           onStopPlayback={stopCurrentTurn}
+          onStageVisibilityChange={setStageVisibility}
           onOpenCharacterStudio={() => setCharDrawerOpen(true)}
           onTriggerDream={() => handleRunDream({ source: 'stage_button' })}
           onQuickUploadPhoto={handleQuickStagePhoto}
@@ -2968,7 +3038,8 @@ export function App() {
       </div>
 
       {/* Drawers & Modals */}
-      <CharacterStudioDrawer
+      <Suspense fallback={<p role="status" className="fixed bottom-4 left-4 right-4 z-40 mx-auto w-fit rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-sm">正在打开面板…</p>}>
+      {charDrawerOpen && <CharacterStudioDrawer
         open={charDrawerOpen}
         onOpenChange={setCharDrawerOpen}
         characters={characters}
@@ -2997,9 +3068,9 @@ export function App() {
             emotion: 'gentle'
           });
         }}
-      />
+      />}
 
-      <MemoryDreamDrawer
+      {memoryDrawerOpen && <MemoryDreamDrawer
         open={memoryDrawerOpen}
         onOpenChange={setMemoryDrawerOpen}
         initialTab={memoryDrawerTab}
@@ -3040,18 +3111,18 @@ export function App() {
           await loadCharacterWorkspace(activeCharacter);
           toast.success(`已清空「${activeCharacter.name}」的对话时间线`);
         }}
-      />
+      />}
 
-      <PluginDockDrawer
+      {pluginDrawerOpen && <PluginDockDrawer
         open={pluginDrawerOpen}
         onOpenChange={setPluginDrawerOpen}
         initialTab={pluginDrawerTab}
         plugins={plugins}
         pluginSlotContext={pluginSlotContext}
         onTogglePlugin={handleTogglePlugin}
-      />
+      />}
 
-      <SettingsModal
+      {settingsOpen && <SettingsModal
         open={settingsOpen}
         onOpenChange={(nextOpen) => {
           setSettingsOpen(nextOpen);
@@ -3136,7 +3207,8 @@ export function App() {
           setWsEnabledState(false);
           setWsStatus('浏览器直连');
         }}
-      />
+      />}
+      </Suspense>
     </div>
   );
 }

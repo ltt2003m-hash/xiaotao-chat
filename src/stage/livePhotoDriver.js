@@ -496,6 +496,9 @@ export function createLivePhotoDriver({
   let stageWrapEl = null;
   let canvasEl = null;
   let mounted = false;
+  let renderPaused = false;
+  let contextLost = false;
+  let fallbackPhoto = null;
   let disposed = false;
 
   // Renderer handles ('webgl2' | 'canvas2d' | 'headless')
@@ -830,7 +833,8 @@ export function createLivePhotoDriver({
         activeImageReady = true;
         photoFade = reducedMotion ? 0.25 : 0.08;
 
-        if (rendererType === 'webgl2') {
+        if (contextLost || rendererType === 'headless') showStaticFallback();
+        if (rendererType === 'webgl2' && !contextLost) {
           uploadImageToWebGL(img);
         }
 
@@ -847,6 +851,9 @@ export function createLivePhotoDriver({
     }
 
     if (!disposed && seq === loadSeq) {
+      if (!activeImageReady && defaultPhotoUrl && !validUrls.includes(defaultPhotoUrl)) {
+        return loadPhotoCandidateList([defaultPhotoUrl]);
+      }
       try {
         onPhotoError({ reason: 'photo_load_failed', message: lastErr?.message || '角色图片加载失败' });
       } catch {}
@@ -1407,7 +1414,7 @@ export function createLivePhotoDriver({
   }
 
   function tick(nowMs) {
-    if (!mounted || disposed) {
+    if (!mounted || disposed || renderPaused || contextLost) {
       rafId = null;
       return;
     }
@@ -1431,7 +1438,7 @@ export function createLivePhotoDriver({
   }
 
   function requestRenderOrStartLoop() {
-    if (!mounted || disposed || rendererType === 'headless') return;
+    if (!mounted || disposed || renderPaused || contextLost || rendererType === 'headless') return;
     if (typeof requestAnimationFrame !== 'function') {
       renderSingleFrame(0.016);
       return;
@@ -1453,8 +1460,32 @@ export function createLivePhotoDriver({
     stageWrapEl.classList.toggle('is-reduced-motion', reducedMotion);
   }
 
+  function setRenderPaused(paused) {
+    if (renderPaused === paused) return;
+    renderPaused = paused;
+    if (paused) {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = null;
+    } else {
+      requestRenderOrStartLoop();
+    }
+  }
+
+  function showStaticFallback() {
+    if (!stageWrapEl) return;
+    if (!fallbackPhoto) {
+      fallbackPhoto = document.createElement('img');
+      fallbackPhoto.alt = '角色静态头像';
+      fallbackPhoto.className = 'absolute inset-0 h-full w-full object-cover';
+      stageWrapEl.appendChild(fallbackPhoto);
+    }
+    const url = activeImageUrl || resolveCurrentPhotoUrls()[0];
+    if (url && fallbackPhoto.getAttribute('src') !== url) fallbackPhoto.src = url;
+  }
+
   function mount(container) {
     disposed = false;
+    contextLost = false;
     containerEl = container || null;
     mounted = true;
 
@@ -1478,7 +1509,7 @@ export function createLivePhotoDriver({
     stageWrapEl.className = 'livephoto-stage';
     stageWrapEl.dataset.role = 'livephoto-stage';
     stageWrapEl.style.cssText =
-      'position:relative;width:100%;height:100%;min-height:220px;overflow:hidden;border-radius:inherit;display:flex;align-items:center;justify-content:center;';
+      'position:relative;width:100%;height:100%;overflow:hidden;border-radius:inherit;display:flex;align-items:center;justify-content:center;';
 
     canvasEl = document.createElement('canvas');
     canvasEl.className = 'livephoto-canvas';
@@ -1496,6 +1527,7 @@ export function createLivePhotoDriver({
       const c2dReady = initCanvas2D(canvasEl);
       if (!c2dReady) {
         rendererType = 'headless';
+        showStaticFallback();
       }
     }
 
@@ -1509,6 +1541,8 @@ export function createLivePhotoDriver({
     // Context loss resilience
     contextLostHandler = (event) => {
       event?.preventDefault?.();
+      contextLost = true;
+      showStaticFallback();
       if (rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -1519,6 +1553,9 @@ export function createLivePhotoDriver({
       releaseGlResources();
       gl = null;
       if (initWebGL2(canvasEl)) {
+        contextLost = false;
+        fallbackPhoto?.remove();
+        fallbackPhoto = null;
         syncCanvasSize();
         if (activeImage && activeImageReady) {
           uploadImageToWebGL(activeImage);
@@ -1919,6 +1956,7 @@ export function createLivePhotoDriver({
 
     containerEl = null;
     stageWrapEl = null;
+    fallbackPhoto = null;
     canvasEl = null;
     activeImage = null;
     activeImageReady = false;
@@ -1945,6 +1983,7 @@ export function createLivePhotoDriver({
     setListening,
     setNightAmbience,
     setTransparentBackground,
+    setRenderPaused,
     triggerTapReaction,
     captureSnapshot,
     resize,
